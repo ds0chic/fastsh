@@ -3013,7 +3013,7 @@ impl ShellCommand for SliceCommand {
     }
 }
 
-fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usize)> {
+fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, Vec<(usize, usize)>)> {
     // Handles Windows paths like `C:/foo/bar.rs:10-20` by scanning from the right!
     let colon = spec.rfind(':')?;
     let path_part = &spec[..colon];
@@ -3021,27 +3021,193 @@ fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usiz
     if range_part.is_empty() || path_part.is_empty() {
         return None;
     }
-    if let Some((a, b)) = range_part.split_once('-') {
-        let s = a.trim().parse::<usize>().ok()?.max(1);
-        let e = if b.trim().is_empty() {
-            s.saturating_add(50)
-        } else {
-            b.trim().parse::<usize>().ok()?.max(s)
-        };
-        Some((path_part, s, e))
-    } else {
-        let center = range_part.trim().parse::<usize>().ok()?.max(1);
-        Some((
-            path_part,
-            center.saturating_sub(default_ctx).max(1),
-            center.saturating_add(default_ctx),
-        ))
+    let ranges = range_part
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some((a, b)) = part.split_once('-') {
+                let s = a.trim().parse::<usize>().ok()?.max(1);
+                let e = if b.trim().is_empty() {
+                    s.saturating_add(50)
+                } else {
+                    b.trim().parse::<usize>().ok()?.max(s)
+                };
+                Some((s, e))
+            } else {
+                let center = part.parse::<usize>().ok()?.max(1);
+                Some((
+                    center.saturating_sub(default_ctx).max(1),
+                    center.saturating_add(default_ctx),
+                ))
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!ranges.is_empty()).then_some((path_part, ranges))
+}
+
+fn merge_slice_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some((_, last_end)) = merged.last_mut() {
+            if start <= (*last_end).saturating_add(1) {
+                *last_end = (*last_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
     }
+    *ranges = merged;
+}
+
+fn render_slice_file_streaming(
+    file_str: &str,
+    ranges: &[(usize, usize)],
+    full: &Path,
+    show_nums: bool,
+    dedent: bool,
+    max_cols: Option<usize>,
+    ctx: &ExecCtx,
+) -> Result<String, String> {
+    let bytes = workspace_cache::global()
+        .read_file_verified(full)
+        .map_err(|e| format!("slice: {file_str}: {e}"))?;
+    let pref = ctx.fallback_preference();
+    let (enc_mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
+    let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let mut line_count = 0usize;
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut range_idx = 0usize;
+    {
+        let mut on_seg = |seg: &[u8], terminated: bool| {
+            line_count += 1;
+            while range_idx < ranges.len() && line_count > ranges[range_idx].1 {
+                range_idx += 1;
+            }
+            if range_idx < ranges.len() && line_count >= ranges[range_idx].0 {
+                let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+                let clean = line_cow.trim_end_matches('\r');
+                selected.push((line_count, clean.to_string()));
+            }
+        };
+        let mut pump = SegmentPump::new(&mut on_seg, preserve_bom, count_lossy);
+        let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        pump.begin_target(bom);
+        crate::encoding::for_each_decoded_slice_line_terminated(
+            &bytes,
+            enc_mode,
+            fallback_enc,
+            true,
+            |seg, terminated| pump.segment(seg, terminated),
+        );
+        pump.finish_target();
+        pump.finish_all(ctx);
+    }
+
+    let valid_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|&(start, end)| (start <= line_count).then_some((start, end.min(line_count))))
+        .collect();
+    if valid_ranges.is_empty() {
+        let range_label = ranges
+            .iter()
+            .map(|(start, end)| format!("{start}-{end}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Ok(format!(
+            "==> {file_str}:{range_label} (of {line_count}, past EOF) <==\n"
+        ));
+    }
+
+    let range_label = valid_ranges
+        .iter()
+        .map(|(start, end)| format!("{start}-{end}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut out = format!("==> {file_str}:{range_label} (of {line_count}) <==\n");
+
+    let dedents: Vec<&str> = if dedent {
+        let mut dedents = Vec::with_capacity(valid_ranges.len());
+        let mut selected_index = 0usize;
+        for &(start, end) in &valid_ranges {
+            let mut common_indent: Option<&str> = None;
+            while selected_index < selected.len() && selected[selected_index].0 <= end {
+                let (selected_line_number, ref line) = selected[selected_index];
+                if selected_line_number >= start && !line.trim().is_empty() {
+                    let indent_len = line.trim_start_matches([' ', '\t']).len();
+                    let indent = &line[..line.len() - indent_len];
+                    common_indent = Some(match common_indent {
+                        Some(common) => {
+                            let common_len = common
+                                .bytes()
+                                .zip(indent.bytes())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            &common[..common_len]
+                        }
+                        None => indent,
+                    });
+                }
+                selected_index += 1;
+            }
+            dedents.push(common_indent.unwrap_or(""));
+        }
+        dedents
+    } else {
+        vec![""; valid_ranges.len()]
+    };
+
+    let mut current_range = 0usize;
+    let mut previous_range = None;
+    for (line_number, line) in &selected {
+        while current_range < valid_ranges.len() && *line_number > valid_ranges[current_range].1 {
+            current_range += 1;
+        }
+        if current_range >= valid_ranges.len() {
+            break;
+        }
+        if previous_range.is_some_and(|previous| previous != current_range) {
+            out.push('\n');
+        }
+        let line = line
+            .strip_prefix(dedents[current_range])
+            .unwrap_or(line.as_str());
+        let (line, truncated) = match max_cols {
+            Some(limit) if line.chars().count() > limit => {
+                if limit == 0 {
+                    ("", true)
+                } else {
+                    let end = line
+                        .char_indices()
+                        .nth(limit - 1)
+                        .map_or(line.len(), |(index, _)| index);
+                    (&line[..end], true)
+                }
+            }
+            _ => (line, false),
+        };
+        if show_nums {
+            out.push_str(&format!("{line_number}: "));
+        }
+        out.push_str(line);
+        if truncated && max_cols != Some(0) {
+            out.push('…');
+        }
+        out.push('\n');
+        previous_range = Some(current_range);
+    }
+    Ok(out)
 }
 
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+    FlagSpec::flag("dedent", None, Some("dedent")),
+    FlagSpec::usize_range("max_cols", None, Some("max-cols"), 0, usize::MAX),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -3059,7 +3225,7 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end | file:line> [...]",
+                "[OPTIONS] <file:start-end[,start-end] | file:line> [...]",
                 "View line ranges from one or more files.",
                 SLICE_SPECS,
             ),
@@ -3068,27 +3234,44 @@ pub(crate) fn run_slice_sync(
     }
     let context = parsed.last_usize("context").unwrap_or(10);
     let show_nums = !parsed.has("no_line_number");
+    let dedent = parsed.has("dedent");
+    let max_cols = parsed.last_usize("max_cols");
     let specs = parsed.into_positionals();
 
     if specs.is_empty() {
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end | file:line> [...]\n".to_string(),
+            "slice: usage: slice <file:start-end[,start-end] | file:line> [...]\n".to_string(),
         );
     }
 
-    let mut out = String::new();
+    let mut requests: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
     let mut err = String::new();
     let mut code = 0;
-    for (idx, raw) in specs.iter().enumerate() {
-        let Some((file_str, start_l, end_l)) = parse_slice_spec(raw, context) else {
+    for raw in &specs {
+        let Some((file_str, mut ranges)) = parse_slice_spec(raw, context) else {
             err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end or file:line)\n"
+                "slice: invalid spec '{raw}' (expected file:start-end[,start-end] or file:line)\n"
             ));
             code = 1;
             continue;
         };
+        if let Some(index) = requests
+            .iter()
+            .position(|(existing_file, _)| *existing_file == file_str)
+        {
+            requests[index].1.append(&mut ranges);
+        } else {
+            requests.push((file_str, ranges));
+        }
+    }
+    for (_, ranges) in &mut requests {
+        merge_slice_ranges(ranges);
+    }
+
+    let mut out = String::new();
+    for (file_str, ranges) in requests {
         let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
@@ -3097,62 +3280,15 @@ pub(crate) fn run_slice_sync(
                 continue;
             }
         };
-        match workspace_cache::global().read_file_verified(&full) {
-            Ok(bytes) => {
-                if idx > 0 {
+        match render_slice_file_streaming(file_str, &ranges, &full, show_nums, dedent, max_cols, ctx) {
+            Ok(file_out) => {
+                if !out.is_empty() {
                     out.push('\n');
                 }
-                // Stream lines from the cached bytes in one pass: count every line
-                // for the header while keeping only the requested range. This avoids
-                // decoding the whole file to a String and collecting line refs.
-                let pref = ctx.fallback_preference();
-                let (enc_mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
-                let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
-                let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
-                let mut lnum = 0usize;
-                let mut kept: Vec<(usize, String)> = Vec::new();
-                {
-                    let mut on_seg = |seg: &[u8], terminated: bool| {
-                        lnum += 1;
-                        if lnum >= start_l && lnum <= end_l {
-                            let line_cow =
-                                crate::encoding::line_segment_lossy(seg, terminated);
-                            let clean = line_cow.trim_end_matches('\r');
-                            kept.push((lnum, clean.to_string()));
-                        }
-                    };
-                    let mut pump = SegmentPump::new(&mut on_seg, preserve_bom, count_lossy);
-                    let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-                    pump.begin_target(bom);
-                    crate::encoding::for_each_decoded_slice_line_terminated(
-                        &bytes,
-                        enc_mode,
-                        fallback_enc,
-                        true,
-                        |seg, terminated| pump.segment(seg, terminated),
-                    );
-                    pump.finish_target();
-                    pump.finish_all(ctx);
-                }
-                if lnum == 0 || start_l > lnum {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {lnum}, past EOF) <==\n"
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lnum);
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {lnum}) <==\n"));
-                for (n, line) in kept {
-                    if show_nums {
-                        out.push_str(&format!("{n}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
-                    }
-                }
+                out.push_str(&file_out);
             }
-            Err(e) => {
-                err.push_str(&format!("slice: {file_str}: {e}\n"));
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
                 code = 1;
             }
         }
@@ -3900,5 +4036,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice_merges_ranges_dedents_and_truncates_utf8_safely() {
+        assert_eq!(
+            parse_slice_spec("C:/tmp/m.rs:1-2,5", 1),
+            Some(("C:/tmp/m.rs", vec![(1, 2), (4, 6)]))
+        );
+        assert!(parse_slice_spec("m.rs:1-2,", 10).is_none());
+
+        let base =
+            std::env::temp_dir().join(format!("fastsh_slice_tests_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("m.rs"),
+            "    éabcdef\n    other\nskip\n    last\n",
+        )
+        .unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let args = vec![
+            "--dedent".into(),
+            "--max-cols".into(),
+            "5".into(),
+            "m.rs:1-2,2-2".into(),
+            "m.rs:4-4".into(),
+        ];
+        let (code, out, err) = run_slice_sync(&args, &base, &ctx);
+
+        assert_eq!(code, 0, "err: {err}");
+        assert_eq!(out.matches("==>").count(), 1);
+        assert_eq!(
+            out,
+            "==> m.rs:1-2,4-4 (of 4) <==\n1: éabc…\n2: other\n\n4: last\n"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

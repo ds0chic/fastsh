@@ -405,23 +405,19 @@ impl WorkspaceWalk {
         let cache_filters_ok = cfg.standard_filters || cfg.no_ignore;
         let mut lead_guard: Option<TreeBuildGuard> = None;
         if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
-            let hot_tree = if ov.is_none() {
-                match cache.get_or_lead_tree(
-                    &cfg.roots[0],
-                    cfg.hidden,
-                    cfg.no_ignore,
-                    cfg.max_depth,
-                    Some(&ctx.stats.abort_flag),
-                ) {
-                    TreeLookup::Hit(tree) => Some(tree),
-                    TreeLookup::Lead(guard) => {
-                        lead_guard = Some(guard);
-                        None
-                    }
-                    TreeLookup::Bypass => None,
+            let hot_tree = match cache.get_or_lead_tree(
+                &cfg.roots[0],
+                cfg.hidden,
+                cfg.no_ignore,
+                cfg.max_depth,
+                Some(&ctx.stats.abort_flag),
+            ) {
+                TreeLookup::Hit(tree) => Some(tree),
+                TreeLookup::Lead(guard) => {
+                    lead_guard = Some(guard);
+                    None
                 }
-            } else {
-                cache.get_tree(&cfg.roots[0], cfg.hidden, cfg.no_ignore, cfg.max_depth)
+                TreeLookup::Bypass => None,
             };
             if let Some(tree) = hot_tree {
                 let entries = &tree.entries;
@@ -708,8 +704,9 @@ impl WorkspaceWalk {
             .as_ref()
             .map(|(dw, _)| dw.snapshot_epochs())
             .unwrap_or((0, 0));
-        // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
-        let record_tree = walk_ticket.is_some() && ov.is_none();
+        // Cache the unfiltered tree when this walk owns the cold-cache build, including globbed walks.
+        let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
+        let defer_override = lead_guard.is_some();
         let record_any_tree = record_tree || record_tree_multi;
         let root_is_canonical = record_tree
             && canonicalize_clean(&cfg.roots[0])
@@ -726,7 +723,9 @@ impl WorkspaceWalk {
             permit.threads(),
         );
         if let Some(ov_ref) = ov {
-            wb.overrides(ov_ref.clone());
+            if !defer_override {
+                wb.overrides(ov_ref.clone());
+            }
         }
 
         let collected_tree: Arc<Mutex<Vec<CachedFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1157,7 +1156,9 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
+    FlagSpec::flag("heading", None, Some("heading")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
@@ -1196,7 +1197,9 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
+    FlagSpec::flag("heading", None, Some("heading")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
@@ -1266,6 +1269,9 @@ impl ShellCommand for SearchCommand {
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
+    heading: bool,
+    header_written: bool,
+    max_columns: Option<usize>,
     invert_match: bool,
     only_matching: bool,
     quiet: bool,
@@ -1277,6 +1283,86 @@ struct SearchSink<'a> {
     found_any: Option<&'a AtomicBool>,
     abort_flag: Option<&'a AtomicBool>,
     binary_offset: Option<u64>,
+}
+
+fn limit_search_columns(text: &str, max_columns: Option<usize>) -> std::borrow::Cow<'_, str> {
+    let Some(max_columns) = max_columns else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if text.char_indices().nth(max_columns).is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if max_columns == 0 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    let end = text
+        .char_indices()
+        .nth(max_columns - 1)
+        .map_or(text.len(), |(index, _)| index);
+    std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+}
+
+#[derive(Clone, Copy)]
+struct SearchLineFormat<'a> {
+    prefix_name: Option<&'a str>,
+    heading: bool,
+    line_nums: bool,
+}
+
+fn append_search_line(
+    out: &mut String,
+    format: SearchLineFormat<'_>,
+    header_written: &mut bool,
+    line_number: u64,
+    text: &str,
+    context: bool,
+) {
+    if format.heading {
+        if !*header_written {
+            if let Some(path) = format.prefix_name {
+                let _ = writeln!(out, "{path}");
+            }
+            *header_written = true;
+        }
+        match (format.line_nums, context) {
+            (true, false) => {
+                let _ = writeln!(out, "{line_number}:{text}");
+            }
+            (true, true) => {
+                let _ = writeln!(out, "{line_number}-{text}");
+            }
+            (false, _) => {
+                let _ = writeln!(out, "{text}");
+            }
+        }
+        return;
+    }
+    match (format.prefix_name, format.line_nums, context) {
+        (Some(path), true, false) => {
+            let _ = writeln!(out, "{path}:{line_number}:{text}");
+        }
+        (Some(path), false, false) => {
+            let _ = writeln!(out, "{path}:{text}");
+        }
+        (None, true, false) => {
+            let _ = writeln!(out, "{line_number}:{text}");
+        }
+        (None, false, false) => {
+            let _ = writeln!(out, "{text}");
+        }
+        (Some(path), true, true) => {
+            let _ = writeln!(out, "{path}-{line_number}-{text}");
+        }
+        (Some(path), false, true) => {
+            let _ = writeln!(out, "{path}-{text}");
+        }
+        (None, true, true) => {
+            let _ = writeln!(out, "{line_number}-{text}");
+        }
+        (None, false, true) => {
+            let _ = writeln!(out, "{text}");
+        }
+    }
 }
 
 fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
@@ -1310,40 +1396,46 @@ impl Sink for SearchSink<'_> {
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
-            let _ = self.matcher.find_iter(line_bytes, |m| {
+            let matcher = self.matcher;
+            let prefix_name = self.prefix_name;
+            let heading = self.heading;
+            let mut header_written = self.header_written;
+            let max_columns = self.max_columns;
+            let line_nums = self.line_nums;
+            let out = &mut *self.out;
+            let _ = matcher.find_iter(line_bytes, |m| {
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
-                match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => {
-                        let _ = writeln!(self.out, "{p}:{lnum}:{snip}");
-                    }
-                    (Some(p), false) => {
-                        let _ = writeln!(self.out, "{p}:{snip}");
-                    }
-                    (None, true) => {
-                        let _ = writeln!(self.out, "{lnum}:{snip}");
-                    }
-                    (None, false) => {
-                        let _ = writeln!(self.out, "{snip}");
-                    }
-                }
+                let snip = limit_search_columns(&snip, max_columns);
+                append_search_line(
+                    out,
+                    SearchLineFormat {
+                        prefix_name,
+                        heading,
+                        line_nums,
+                    },
+                    &mut header_written,
+                    lnum,
+                    &snip,
+                    false,
+                );
                 true
             });
+            self.header_written = header_written;
         } else {
             let text = String::from_utf8_lossy(line_bytes);
-            match (self.prefix_name, self.line_nums) {
-                (Some(p), true) => {
-                    let _ = writeln!(self.out, "{p}:{lnum}:{text}");
-                }
-                (Some(p), false) => {
-                    let _ = writeln!(self.out, "{p}:{text}");
-                }
-                (None, true) => {
-                    let _ = writeln!(self.out, "{lnum}:{text}");
-                }
-                (None, false) => {
-                    let _ = writeln!(self.out, "{text}");
-                }
-            }
+            let text = limit_search_columns(&text, self.max_columns);
+            append_search_line(
+                self.out,
+                SearchLineFormat {
+                    prefix_name: self.prefix_name,
+                    heading: self.heading,
+                    line_nums: self.line_nums,
+                },
+                &mut self.header_written,
+                lnum,
+                &text,
+                false,
+            );
         }
         Ok(true)
     }
@@ -1361,21 +1453,20 @@ impl Sink for SearchSink<'_> {
         }
         let line_bytes = trim_crlf_bytes(ctx.bytes());
         let text = String::from_utf8_lossy(line_bytes);
+        let text = limit_search_columns(&text, self.max_columns);
         let lnum = ctx.line_number().unwrap_or(0);
-        match (self.prefix_name, self.line_nums) {
-            (Some(p), true) => {
-                let _ = writeln!(self.out, "{p}-{lnum}-{text}");
-            }
-            (Some(p), false) => {
-                let _ = writeln!(self.out, "{p}-{text}");
-            }
-            (None, true) => {
-                let _ = writeln!(self.out, "{lnum}-{text}");
-            }
-            (None, false) => {
-                let _ = writeln!(self.out, "{text}");
-            }
-        }
+        append_search_line(
+            self.out,
+            SearchLineFormat {
+                prefix_name: self.prefix_name,
+                heading: self.heading,
+                line_nums: self.line_nums,
+            },
+            &mut self.header_written,
+            lnum,
+            &text,
+            true,
+        );
         Ok(true)
     }
 
@@ -1413,11 +1504,15 @@ fn search_slice_matches(
     files_with_matches: bool,
     line_nums: bool,
     prefix_name: Option<&str>,
+    max_columns: Option<usize>,
 ) -> Result<(u64, String, Option<u64>), String> {
     let mut out = String::new();
     let mut sink = SearchSink {
         matcher,
         prefix_name,
+        heading: false,
+        header_written: false,
+        max_columns,
         invert_match,
         only_matching,
         quiet,
@@ -1507,6 +1602,8 @@ fn search_one_file(
     count_only: bool,
     files_with_matches: bool,
     show_prefix: bool,
+    heading: bool,
+    max_columns: Option<usize>,
     line_nums: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
@@ -1519,6 +1616,9 @@ fn search_one_file(
     let mut sink = SearchSink {
         matcher,
         prefix_name: prefix_opt,
+        heading,
+        header_written: false,
+        max_columns,
         invert_match,
         only_matching,
         quiet,
@@ -1663,6 +1763,12 @@ pub(super) fn run_search_sync(
         Some("with_filename") => Some(true),
         Some("no_filename") => Some(false),
         _ => None,
+    };
+    let heading = is_rg && parsed.last_of(&["heading", "no_heading"]) == Some("heading");
+    let max_columns = if is_rg {
+        parsed.last_usize("max_columns")
+    } else {
+        None
     };
     let max_count = parsed.last_u64("max_count");
     let max_depth = parsed.last_usize("max_depth");
@@ -1841,6 +1947,7 @@ pub(super) fn run_search_sync(
             files_with_matches,
             line_nums,
             None,
+            max_columns,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
         if quiet {
@@ -1863,7 +1970,7 @@ pub(super) fn run_search_sync(
     }
 
     let single_file = roots.len() == 1 && roots[0].is_file();
-    let show_prefix = force_heading.unwrap_or(!single_file);
+    let show_prefix = force_heading.unwrap_or(heading || !single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
     let walk_cfg = WalkConfig {
@@ -1975,6 +2082,8 @@ pub(super) fn run_search_sync(
                 count_only,
                 files_with_matches,
                 show_prefix,
+                heading,
+                max_columns,
                 line_nums,
                 text_mode,
                 encoding_mode,
@@ -2179,6 +2288,8 @@ pub(super) fn search_cached_tree(
                             count_only,
                             files_with_matches,
                             show_prefix,
+                            false,
+                            None,
                             line_nums,
                             text_mode,
                             encoding_mode,
@@ -2514,11 +2625,14 @@ pub(super) const FD_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("full_path", Some('p'), Some("full-path")),
     FlagSpec::flag("absolute_path", Some('a'), Some("absolute-path")),
     FlagSpec::flag("print0", Some('0'), Some("print0")),
+    FlagSpec::flag("grouped", None, Some("grouped")),
+    FlagSpec::flag("grouped", None, Some("compact")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("extension", Some('e'), Some("extension")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("max_results", None, Some("max-results"), 1, usize::MAX),
+    FlagSpec::usize_range("limit", None, Some("limit"), 0, usize::MAX),
     FlagSpec::flag("max_one", Some('1'), None),
     FlagSpec::str("exclude", Some('E'), Some("exclude")),
 ];
@@ -2576,9 +2690,15 @@ pub(super) fn run_fd_sync(
     let full_path = parsed.has("full_path");
     let absolute_path = parsed.has("absolute_path");
     let null_sep = parsed.has("print0");
+    let grouped = parsed.has("grouped");
+    let limit_won = matches!(
+        parsed.last_of(&["max_results", "max_one", "limit"]),
+        Some("limit")
+    );
     let max_depth = parsed.last_usize("max_depth");
-    let max_results = match parsed.last_of(&["max_results", "max_one"]) {
+    let max_results = match parsed.last_of(&["max_results", "max_one", "limit"]) {
         Some("max_results") => parsed.last_usize("max_results"),
+        Some("limit") => parsed.last_usize("limit"),
         Some("max_one") => Some(1),
         _ => None,
     };
@@ -2747,16 +2867,40 @@ pub(super) fn run_fd_sync(
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
     list.sort();
-    if let Some(limit) = max_results {
+    let more = if let Some(limit) = max_results {
+        let more = list.len().saturating_sub(limit);
         list.truncate(limit);
-    }
-    let mut out = if null_sep {
+        more
+    } else {
+        0
+    };
+    let terminator = if null_sep { '\0' } else { '\n' };
+    let mut out = if grouped && !null_sep {
+        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for path in &list {
+            let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+            groups.entry(dir).or_default().push(file);
+        }
+        let mut out = String::new();
+        for (dir, files) in groups {
+            let _ = writeln!(out, "{dir}/: {}", files.join(", "));
+        }
+        out
+    } else if null_sep {
         list.join("\0")
     } else {
         list.join("\n")
     };
-    if !out.is_empty() {
-        out.push(if null_sep { '\0' } else { '\n' });
+    if !out.is_empty() && !out.ends_with(terminator) {
+        out.push(terminator);
+    }
+    if more > 0 && limit_won {
+        if null_sep {
+            let _ = write!(out, "... (+{more} more)\0");
+        } else {
+            let _ = writeln!(out, "... (+{more} more)");
+        }
     }
     Ok((0, out))
 }

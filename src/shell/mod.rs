@@ -5378,4 +5378,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn pr92_rg_fd_cat_tail_enhancements() {
+        let dir = std::env::temp_dir().join(format!("fastsh_pr92_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.rs"), "fn alpha_very_long_line_here() {}\nfn beta() {}\n").unwrap();
+        fs::write(dir.join("sub/b.rs"), "fn alpha_second() {}\nline2\nline3\nline4\n").unwrap();
+        let cwd_s = dir.to_string_lossy().replace('\\', "/");
+
+        let rg_h = run_command("rg -n --heading -M 12 alpha", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(rg_h.exit_code, 0, "stderr={}", rg_h.stderr);
+        assert!(rg_h.stdout.contains("1:fn alpha_ve…"), "out={}", rg_h.stdout);
+
+        let fd_g = run_command("fd --grouped --limit 1 -e rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(fd_g.exit_code, 0, "stderr={}", fd_g.stderr);
+        assert!(fd_g.stdout.contains("... (+1 more)"), "out={}", fd_g.stdout);
+
+        let cat_c = run_command("cat -n --compact-nums --max-lines 2 sub/b.rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(cat_c.exit_code, 0, "stderr={}", cat_c.stderr);
+        assert_eq!(cat_c.stdout, "1\tfn alpha_second() {}\n2\tline2\n");
+
+        let tail_c = run_command("tail -n 2 --max-cols 5 sub/b.rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(tail_c.exit_code, 0, "stderr={}", tail_c.stderr);
+        assert_eq!(tail_c.stdout, "line3\nline4\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
