@@ -3452,7 +3452,12 @@ fn run_test_sync(
             }
         }
         3 => {
-            if slice[0] == "!" {
+            if matches!(
+                slice[1].as_str(),
+                "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            ) {
+                eval_test_binary(&slice[0], &slice[1], &slice[2])
+            } else if slice[0] == "!" {
                 eval_test_unary(&slice[1], &slice[2], cwd, ctx).map(|b| !b)
             } else {
                 eval_test_binary(&slice[0], &slice[1], &slice[2])
@@ -4942,7 +4947,7 @@ async fn try_direct_builtin_named(
             let ctx_ext = ctx.clone();
             let lower_owned = lower.clone();
             let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let ext_res = tokio::task::spawn_blocking(move || {
+            let mut ext_handle = tokio::task::spawn_blocking(move || {
                 runner_win::run_external::<std::io::Empty>(
                     &exe,
                     &os_args,
@@ -4953,9 +4958,73 @@ async fn try_direct_builtin_named(
                     &ctx_ext.stats.abort_flag,
                     ctx_ext.abort_event.as_deref(),
                 )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
+            });
+            let ext_res = if cancel.is_none() && timeout_ms.is_none() {
+                ext_handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+            } else {
+                enum ExtRaceOutcome {
+                    Done(
+                        Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>,
+                    ),
+                    Cancelled,
+                    TimedOut,
+                }
+                let cancel_fut = async {
+                    match cancel {
+                        Some(c) => c.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let timeout_fut = async {
+                    match ext_deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            tokio::time::sleep(rem).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let outcome = tokio::select! {
+                    res = &mut ext_handle => ExtRaceOutcome::Done(res),
+                    _ = cancel_fut => ExtRaceOutcome::Cancelled,
+                    _ = timeout_fut => ExtRaceOutcome::TimedOut,
+                };
+                match outcome {
+                    ExtRaceOutcome::Done(res) => {
+                        res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+                    }
+                    aborted @ (ExtRaceOutcome::Cancelled | ExtRaceOutcome::TimedOut) => {
+                        let is_timeout = matches!(aborted, ExtRaceOutcome::TimedOut);
+                        if is_timeout {
+                            stats.timed_out.store(true, Ordering::Release);
+                        }
+                        stats.abort_flag.store(true, Ordering::Release);
+                        if let Some(ref ev) = abort_event {
+                            runner_win::signal_event(ev);
+                        }
+                        match tokio::time::timeout(Duration::from_millis(120), &mut ext_handle)
+                            .await
+                        {
+                            Ok(Ok(Ok(mut r))) => {
+                                r.exit_code = 124;
+                                r.timed_out = is_timeout;
+                                Ok(r)
+                            }
+                            Ok(Ok(Err(e))) => Err(e),
+                            Ok(Err(join_err)) => return Err(join_err.into()),
+                            Err(_elapsed) => Ok(runner_win::ExternalResult {
+                                exit_code: 124,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                timed_out: is_timeout,
+                                reaped_helpers: 0,
+                            }),
+                        }
+                    }
+                }
+            };
             if !readonly_ext {
                 workspace_cache::global().invalidate_tree_external(&invalidate_root);
             }

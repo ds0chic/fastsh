@@ -115,14 +115,15 @@ impl SessionOutputState {
     /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
     /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
+        let floor = floor_offset.max(self.base_offset);
         let raw_from = cursor
             .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
-            .max(self.base_offset);
+            .max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
             .min(self.buf.len() as u64) as usize;
@@ -1032,9 +1033,10 @@ fn wait_for_session_condition(
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
-            let mut scan_cursor = start_cursor
+            let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
                 .max(guard.base_offset);
+            let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
                 if is_cancelled(cancel) {
@@ -1044,7 +1046,7 @@ fn wait_for_session_condition(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor);
+                        guard.snapshot_window_from(scan_cursor, floor_offset);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
@@ -1964,7 +1966,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -1974,7 +1976,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 

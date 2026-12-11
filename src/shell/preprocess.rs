@@ -1762,7 +1762,14 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
-            return Ok(input.to_string());
+            if bytes.get(i + 2) == Some(&b'<') {
+                seg.push_str("<<<");
+                i += 3;
+                continue;
+            }
+            out.push_str(&seg);
+            out.push_str(&input[i..]);
+            return Ok(out);
         }
         if b == b';' || b == b'\n' {
             mr_flush_segment(&mut out, &mut seg, table)?;
@@ -1771,7 +1778,7 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             continue;
         }
         if b == b'&' {
-            if seg.ends_with('>') || bytes.get(i + 1) == Some(&b'>') {
+            if seg.ends_with('>') || seg.ends_with('<') || bytes.get(i + 1) == Some(&b'>') {
                 seg.push('&');
                 i += 1;
             } else if bytes.get(i + 1) == Some(&b'&') {
@@ -2725,11 +2732,22 @@ impl<'a> ArithParser<'a> {
             let cond = self.parse_log_or()?;
             if matches!(self.peek(), Some(ArithTok::Question)) {
                 self.next();
-                let t_val = self.parse_expr()?;
+                let saved_syntax = self.syntax_only;
+                if cond == 0 {
+                    self.syntax_only = true;
+                }
+                let t_val = self.parse_expr();
+                self.syntax_only = saved_syntax;
+                let t_val = t_val?;
                 if !matches!(self.next(), Some(ArithTok::Colon)) {
                     return Err("expected `:` in ternary arithmetic expression".to_string());
                 }
-                let f_val = self.parse_ternary()?;
+                if cond != 0 {
+                    self.syntax_only = true;
+                }
+                let f_val = self.parse_ternary();
+                self.syntax_only = saved_syntax;
+                let f_val = f_val?;
                 Ok(if cond != 0 { t_val } else { f_val })
             } else {
                 Ok(cond)
@@ -2743,7 +2761,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_log_and()?;
         while matches!(self.peek(), Some(ArithTok::LogOr)) {
             self.next();
-            let rhs = self.parse_log_and()?;
+            let saved_syntax = self.syntax_only;
+            if lhs != 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_log_and();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 || rhs != 0);
         }
         Ok(lhs)
@@ -2753,7 +2777,13 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_bit_or()?;
         while matches!(self.peek(), Some(ArithTok::LogAnd)) {
             self.next();
-            let rhs = self.parse_bit_or()?;
+            let saved_syntax = self.syntax_only;
+            if lhs == 0 {
+                self.syntax_only = true;
+            }
+            let rhs = self.parse_bit_or();
+            self.syntax_only = saved_syntax;
+            let rhs = rhs?;
             lhs = i64::from(lhs != 0 && rhs != 0);
         }
         Ok(lhs)
