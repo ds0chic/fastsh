@@ -1153,7 +1153,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
     FlagSpec::flag("no_filename", Some('I'), None),
     FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
+    FlagSpec::flag("recursive", None, Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
     FlagSpec::flag("heading", None, Some("heading")),
@@ -1743,7 +1743,9 @@ pub(super) fn run_search_sync(
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
     let only_matching = parsed.has("only_matching");
-    let text_mode = parsed.last_of(&["text", "ignore_binary"]) == Some("text");
+    let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
+    let text_mode = binary_mode == Some("text");
+    let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
     let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
         resolve_encoding_mode(enc_name).map_err(|e| (2, format!("{cmd_name}: {e}")))?
     } else {
@@ -1910,6 +1912,8 @@ pub(super) fn run_search_sync(
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
+        } else if ignore_binary {
+            BinaryDetection::quit(b'\x00')
         } else {
             BinaryDetection::convert(b'\x00')
         };
@@ -2021,7 +2025,7 @@ pub(super) fn run_search_sync(
                 explicit_grep_enc.clone(),
                 bom_sniffing,
             );
-            let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
+            let explicit_searcher = if !text_mode && !ignore_binary && !explicit_files.is_empty() {
                 Some(build_searcher(
                     BinaryDetection::convert(b'\x00'),
                     invert_match,

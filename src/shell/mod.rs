@@ -5414,4 +5414,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn tier1_dq_escapes_heredoc_and_rg_r_fixes() {
+        // #95: double-quoted \(, \), \~ preserve backslashes while \[, \d do not double-escape
+        let r95 = run_command(r#"echo "drop\(close\)\~ \[a\] \d+""#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r95.exit_code, 0, "stderr={}", r95.stderr);
+        assert_eq!(r95.stdout.trim_end(), r"drop\(close\)\~ \[a\] \d+");
+
+        // #94: quoted heredoc with ${...} template literal and Windows paths executes cleanly
+        let r94 = run_command(
+            "echo pre && cat <<'EOF'\n${foo.bar}\nC:\\Users\\demo\nit's ok\nEOF",
+            None,
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r94.exit_code, 0, "stderr={}", r94.stderr);
+        assert_eq!(r94.stdout, "pre\n${foo.bar}\nC:\\Users\\demo\nit's ok\n");
+
+        // rg -r no longer misparses replacement as search pattern
+        let dir = std::env::temp_dir().join(format!("fastsh_rg_r_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_f = dir.join("sample.txt");
+        fs::write(&target_f, "foo_word\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r_rg = run_command("rg -r bar_word foo_word sample.txt", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert!(
+            (r_rg.exit_code == 0 && r_rg.stdout.contains("bar_word"))
+                || (r_rg.exit_code != 0 && r_rg.stderr.contains("unsupported flag '-r'")),
+            "unexpected rg -r behavior: code={} out={} err={}",
+            r_rg.exit_code,
+            r_rg.stdout,
+            r_rg.stderr
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // cmd /c preserves embedded quotes
+        let r_cmd = run_command(r#"cmd /c 'echo "hello world"'"#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_cmd.exit_code, 0, "stderr={}", r_cmd.stderr);
+        assert!(r_cmd.stdout.contains("\"hello world\""), "out={}", r_cmd.stdout);
+    }
 }

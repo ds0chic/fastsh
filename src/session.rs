@@ -891,13 +891,24 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
 }
 
 fn build_regex_matcher(wait_for: &str) -> Result<RegexMatcher, String> {
-    RegexMatcherBuilder::new()
+    let primary = RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
-        .build(wait_for)
-        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))
+        .build(wait_for);
+    match primary {
+        Ok(m) => Ok(m),
+        Err(e) if wait_for.contains("\\r") || wait_for.contains('\r') => RegexMatcherBuilder::new()
+            .multi_line(true)
+            .crlf(false)
+            .line_terminator(None)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .build(wait_for)
+            .map_err(|_| format!("invalid wait_for regex '{wait_for}': {e}")),
+        Err(e) => Err(format!("invalid wait_for regex '{wait_for}': {e}")),
+    }
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -2112,5 +2123,17 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_wait_for_allows_regex_with_cr_escape() {
+        let spec = parse_wait_for(r"DONE_STEP\r?\nPS ").expect("should allow \\r?\\n");
+        match spec {
+            WaitForSpec::Regex(m) => {
+                use grep_matcher::Matcher;
+                assert!(m.is_match(b"hello\r\nDONE_STEP\r\nPS >").unwrap());
+            }
+            WaitForSpec::Port(_) => panic!("expected regex"),
+        }
     }
 }

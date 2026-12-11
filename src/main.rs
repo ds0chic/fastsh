@@ -360,6 +360,9 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
     if by_env != "other" {
         return by_env;
     }
+    if let Some(parent_client) = agents::detect_parent_process_client() {
+        return parent_client.to_string();
+    }
     let by_name = metrics::normalize_client(&info.name);
     if by_name != "other" {
         return by_name;

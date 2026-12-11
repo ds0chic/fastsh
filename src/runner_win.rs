@@ -700,18 +700,54 @@ fn has_embedded_nul(s: &OsStr) -> bool {
     s.encode_wide().any(|u| u == 0)
 }
 
+fn is_cmd_exe_program(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"))
+}
+
+fn append_cmd_exe_payload_arg(out: &mut String, arg: &OsStr) {
+    let s = arg.to_string_lossy();
+    let needs_quotes = s.is_empty() || s.chars().any(|c| matches!(c, ' ' | '\t' | '"'));
+    if !needs_quotes {
+        out.push_str(&s);
+        return;
+    }
+    // cmd.exe /c strips a single outer pair of quotes without interpreting \" escapes.
+    if s.starts_with('"') && s.ends_with('"') && s.bytes().filter(|&b| b == b'"').count() == 2 {
+        out.push_str(&s);
+    } else {
+        out.push('"');
+        out.push_str(&s);
+        out.push('"');
+    }
+}
+
 fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
+    let is_cmd = is_cmd_exe_program(program);
+    let mut after_cmd_exec_flag = false;
     for a in args {
         if has_embedded_nul(a.as_os_str()) {
             return Err("process argument contains embedded NUL".to_string());
         }
         cmdline.push(' ');
-        append_quoted_arg(&mut cmdline, a);
+        if is_cmd && after_cmd_exec_flag {
+            append_cmd_exe_payload_arg(&mut cmdline, a);
+        } else {
+            append_quoted_arg(&mut cmdline, a);
+            if is_cmd {
+                let s = a.to_string_lossy();
+                if s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k") {
+                    after_cmd_exec_flag = true;
+                }
+            }
+        }
     }
     let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
@@ -1115,15 +1151,15 @@ fn spawn_into_job_with_stdio(
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
     let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
 
-    let is_python = actual_prog
+    let is_python_or_shim = actual_prog
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| {
             let low = s.to_ascii_lowercase();
-            low == "python" || low == "python3" || low == "pythonw" || low == "py"
+            low == "python" || low == "python3" || low == "pythonw" || low == "py" || low == "cmd"
         })
         .unwrap_or(false);
-    let eff_env: Cow<'_, HashMap<OsString, OsString>> = if is_python {
+    let eff_env: Cow<'_, HashMap<OsString, OsString>> = if is_python_or_shim {
         let has_utf8 = env
             .keys()
             .any(|k| k.to_string_lossy().eq_ignore_ascii_case("PYTHONUTF8"));
@@ -1699,6 +1735,7 @@ impl ManagedChild {
         }
 
         let mut primary_exited = false;
+        let mut primary_exited_at: Option<Instant> = None;
         let mut primary_exit_code: Option<i32> = None;
         let mut job_zero = false;
         let mut helper_pids: HashSet<u32> = HashSet::new();
@@ -1707,6 +1744,8 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
+        const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
 
         loop {
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
@@ -1748,7 +1787,9 @@ impl ManagedChild {
                             TerminateJobObject(self.job.raw(), 1);
                         }
                     } else if reap_deadline.is_none() {
-                        reap_deadline = Some(Instant::now() + Duration::from_millis(10));
+                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                        let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                        reap_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
                     }
                 } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
                     reaped_done = true;
@@ -1757,7 +1798,9 @@ impl ManagedChild {
                         TerminateJobObject(self.job.raw(), 1);
                     }
                 } else if zero_fallback_deadline.is_none() {
-                    zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
+                    let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                    let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                    zero_fallback_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
                 }
             }
 
@@ -1810,6 +1853,7 @@ impl ManagedChild {
                             if msg_pid == self.pid {
                                 if !primary_exited {
                                     primary_exited = true;
+                                    primary_exited_at = Some(Instant::now());
                                     let code = read_primary_exit_code(&self.process);
                                     primary_exit_code = Some(code);
                                     hooks.notify_primary_exit(code);
@@ -1825,6 +1869,7 @@ impl ManagedChild {
                             zero_fallback_deadline = None;
                             if !primary_exited {
                                 primary_exited = true;
+                                primary_exited_at = Some(Instant::now());
                                 let code = read_primary_exit_code(&self.process);
                                 primary_exit_code = Some(code);
                                 hooks.notify_primary_exit(code);
@@ -1840,6 +1885,17 @@ impl ManagedChild {
                     } else {
                         (&mut stderr_slot, &mut *stderr_sink)
                     };
+                    if ok != 0 && bytes_transferred > 0 && primary_exited && !reaped_done {
+                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                        let ext = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                        let ext = deadline.map_or(ext, |d| ext.min(d));
+                        if reap_deadline.is_some() {
+                            reap_deadline = Some(ext);
+                        }
+                        if zero_fallback_deadline.is_some() {
+                            zero_fallback_deadline = Some(ext);
+                        }
+                    }
                     handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, true);
                 }
                 _ => {}

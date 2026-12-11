@@ -380,6 +380,8 @@ fn contains_cjk_error_outside_zero(trimmed: &str, kw: &str) -> bool {
 }
 
 fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
+    let msbuild_artifact = trimmed.contains(" -> ")
+        && (trimmed.ends_with(".dll") || trimmed.ends_with(".exe"));
     let prefix_match = trimmed.starts_with("Compiling ")
         || trimmed.starts_with("Downloading ")
         || trimmed.starts_with("Downloaded ")
@@ -387,29 +389,41 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("Blocking waiting for file lock")
         || trimmed.starts_with("Locking ")
         || trimmed.starts_with("Fresh ")
-        || trimmed.starts_with("Checking ");
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Determining projects to restore...")
+        || trimmed.starts_with("All projects are up-to-date for restore.")
+        || trimmed.starts_with("Restored ")
+        || trimmed.starts_with("MSBuild version ")
+        || trimmed.starts_with("collecting ")
+        || msbuild_artifact;
     prefix_match
         && !lower.contains("error:")
+        && !lower.contains(": error ")
         && !lower.contains("error[")
         && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
         && !has_signal_word(trimmed, lower, "fatal", &[""])
         && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
         && !lower.contains("warning:")
+        && !lower.contains(": warning ")
 }
 
 fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
     let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("PASSED ")
+        || trimmed.starts_with("Passed ")
+        || trimmed.starts_with("Skipped ")
         || trimmed.ends_with(" PASSED")
         || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
         || trimmed.starts_with("--- PASS")
         || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
+        || (trimmed.starts_with("?   ") && trimmed.contains("[no test files]"))
         || trimmed.starts_with("✓ ");
     pass_shape
         && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
         && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
         && !lower.contains("error:")
+        && !lower.contains(": error ")
         && !has_signal_word(trimmed, lower, "traceback", &[""])
         && !has_signal_word(trimmed, lower, "assertion", &["", "s"])
 }
@@ -4696,5 +4710,31 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             rendered.contains("continue: slice minified.js:2-2"),
             "expected continuation at line 2: {rendered}"
         );
+    }
+
+    #[test]
+    fn fold_compact_handles_dotnet_msbuild_go_and_pytest_chatter() {
+        let input = [
+            "Determining projects to restore...",
+            "  Restored C:\\proj\\a.csproj (10 ms).",
+            "  Restored C:\\proj\\b.csproj (12 ms).",
+            "  a -> C:\\proj\\bin\\a.dll",
+            "  b -> C:\\proj\\bin\\b.dll",
+            "  c -> C:\\proj\\bin\\c.exe",
+            "  Passed TestAlpha [12 ms]",
+            "  Passed TestBeta [8 ms]",
+            "  Passed TestGamma [5 ms]",
+            "  Passed TestDelta [4 ms]",
+            "  Passed TestEpsilon [3 ms]",
+            "?   example.com/pkg\t[no test files]",
+            "  Failed TestBroken [2 ms]",
+            "C:\\proj\\a.cs(10,5): error CS1002: ; expected",
+        ]
+        .join("\n");
+        let folded = fold_compact(&input);
+        assert!(folded.contains("[folded 6 build/compile progress lines]"), "out={folded}");
+        assert!(folded.contains("[folded 6 passing test lines]"), "out={folded}");
+        assert!(folded.contains("Failed TestBroken"), "out={folded}");
+        assert!(folded.contains("error CS1002"), "out={folded}");
     }
 }

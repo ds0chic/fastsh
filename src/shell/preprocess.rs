@@ -233,7 +233,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
-                "echo" | "printf" | "jq" => CmdRole::LiteralArgs,
+                "echo" | "printf" | "jq" | "cmd" | "powershell" | "pwsh" => CmdRole::LiteralArgs,
                 _ => CmdRole::Other,
             };
         }
@@ -739,10 +739,11 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
 
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if next_ch == '\'' {
-                        // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
-                        // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
-                        out.push_str("\\\\'");
+                    if matches!(next_ch, '\'' | '(' | ')' | '~') {
+                        // `deno_task_shell` 0.33 mistakenly treats `\'`, `\(`, `\)`, `\~`
+                        // as escapes inside double quotes instead of POSIX literal `\<ch>`.
+                        out.push_str("\\\\");
+                        out.push(next_ch);
                     } else {
                         out.push('\\');
                         out.push(next_ch);
@@ -909,6 +910,203 @@ impl ShellScanFrame {
             ),
         }
     }
+}
+
+/// Lowers standalone/simple quoted heredocs (`cmd <<'DELIM'\nbody\nDELIM`,
+/// `<<"DELIM"`, `<<\DELIM`, `<<-'DELIM'`) into `{ printf '%s' '<body>' | cmd; }`
+/// before `preprocess_command` so `deno_task_shell` executes them natively and
+/// `${...}` / `$((...))` / `C:\...` inside quoted heredoc bodies are never expanded.
+pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
+    if !cmd.contains("<<") {
+        return std::borrow::Cow::Borrowed(cmd);
+    }
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut stmt_start = 0usize;
+    let mut in_pipe = false;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut found: Option<(usize, usize, usize, String, bool, usize)> = None;
+    // (stmt_start, redir_start, header_line_end, delim, strip_tabs, delim_token_end)
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if b == b';' || b == b'\n' {
+            stmt_start = i + 1;
+            in_pipe = false;
+            i += 1;
+            continue;
+        }
+        if b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            stmt_start = i + 2;
+            in_pipe = false;
+            i += 2;
+            continue;
+        }
+        if b == b'|' {
+            if bytes.get(i + 1) == Some(&b'|') {
+                stmt_start = i + 2;
+                in_pipe = false;
+                i += 2;
+            } else {
+                in_pipe = true;
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') {
+            if in_pipe {
+                return std::borrow::Cow::Borrowed(cmd);
+            }
+            let redir_start = i;
+            let mut p = i + 2;
+            let strip_tabs = bytes.get(p) == Some(&b'-');
+            if strip_tabs {
+                p += 1;
+            }
+            while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                break;
+            }
+            let (delim, delim_end, is_quoted) = match bytes[p] {
+                b'\'' => {
+                    let s = p + 1;
+                    let Some(rel) = bytes[s..].iter().position(|&c| c == b'\'') else {
+                        break;
+                    };
+                    (cmd[s..s + rel].to_string(), s + rel + 1, true)
+                }
+                b'"' => {
+                    let s = p + 1;
+                    let Some(rel) = bytes[s..].iter().position(|&c| c == b'"') else {
+                        break;
+                    };
+                    (cmd[s..s + rel].to_string(), s + rel + 1, true)
+                }
+                b'\\' => {
+                    let s = p + 1;
+                    let mut e = s;
+                    while e < bytes.len()
+                        && !matches!(bytes[e], b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&')
+                    {
+                        e += 1;
+                    }
+                    (cmd[s..e].to_string(), e, true)
+                }
+                _ => break,
+            };
+            if !is_quoted || delim.is_empty() {
+                break;
+            }
+            let Some(nl_rel) = bytes[delim_end..].iter().position(|&c| c == b'\n') else {
+                break;
+            };
+            let header_line_end = delim_end + nl_rel;
+            found = Some((stmt_start, redir_start, header_line_end, delim, strip_tabs, delim_end));
+            break;
+        }
+        i += 1;
+    }
+
+    let Some((stmt_start, redir_start, header_line_end, delim, strip_tabs, delim_end)) = found else {
+        return std::borrow::Cow::Borrowed(cmd);
+    };
+    // Only lower when the remainder of the header line has no second heredoc or trailing pipe/chain complexity
+    let header_rest = cmd[delim_end..header_line_end].trim();
+    if header_rest.contains("<<") {
+        return std::borrow::Cow::Borrowed(cmd);
+    }
+
+    let body_start = header_line_end + 1;
+    let mut cursor = body_start;
+    let mut body = String::new();
+    let mut closed_end: Option<usize> = None;
+    while cursor <= bytes.len() {
+        let line_end = bytes[cursor..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .map(|rel| cursor + rel)
+            .unwrap_or(bytes.len());
+        let raw_line = &cmd[cursor..line_end];
+        let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let check_line = if strip_tabs {
+            trimmed_cr.trim_start_matches('\t')
+        } else {
+            trimmed_cr
+        };
+        if check_line == delim {
+            closed_end = Some(if line_end < bytes.len() { line_end + 1 } else { line_end });
+            break;
+        }
+        let body_line = if strip_tabs {
+            raw_line.trim_start_matches('\t')
+        } else {
+            raw_line
+        };
+        body.push_str(body_line);
+        if line_end < bytes.len() {
+            body.push('\n');
+            cursor = line_end + 1;
+        } else {
+            break;
+        }
+    }
+    let Some(after_heredoc) = closed_end else {
+        return std::borrow::Cow::Borrowed(cmd);
+    };
+
+    let leading = &cmd[..stmt_start];
+    let cmd_prefix = format!("{}{}", cmd[stmt_start..redir_start].trim_end(), &cmd[delim_end..header_line_end]);
+    let mut sq_body = String::with_capacity(body.len() + 8);
+    sq_body.push('\'');
+    for ch in body.chars() {
+        if ch == '\'' {
+            sq_body.push_str("'\"'\"'");
+        } else {
+            sq_body.push(ch);
+        }
+    }
+    sq_body.push('\'');
+    let tail = cmd[after_heredoc..].trim_start_matches(['\r', '\n']);
+    let lowered = if tail.is_empty() {
+        format!("{leading}( printf '%s' {sq_body} | {} )", cmd_prefix.trim())
+    } else {
+        format!("{leading}( printf '%s' {sq_body} | {} )\n{tail}", cmd_prefix.trim())
+    };
+    std::borrow::Cow::Owned(lowered)
 }
 
 /// Scans an unquoted heredoc body for shell expansions (`$((`, `$(`, `${`, backticks)

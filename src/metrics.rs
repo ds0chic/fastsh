@@ -814,7 +814,7 @@ fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
     prev.is_multiple_of(64) || (prev / 64) != (prev.saturating_add(count).saturating_sub(1) / 64)
 }
 
-const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 struct LedgerLockGuard {
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1264,7 +1264,10 @@ fn maybe_rotate_ledger(path: &Path) {
         }
         if let Ok(line_str) = std::str::from_utf8(trimmed) {
             if serde_json::from_str::<MetricEvent>(line_str).is_ok() {
-                if kept_rev.len() < ROTATE_KEEP_LINES {
+                if kept_rev.is_empty()
+                    || (kept_rev.len() < ROTATE_KEEP_LINES
+                        && kept_bytes + trimmed.len() < MAX_LEDGER_BYTES as usize)
+                {
                     kept_bytes = kept_bytes.saturating_add(trimmed.len() + 1);
                     kept_rev.push(trimmed);
                 } else {

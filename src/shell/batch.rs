@@ -208,10 +208,18 @@ pub async fn run_batch_with_opts_cancel(
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| format!("semaphore error: {e}"))?;
+                let _permit = match cancel.as_ref() {
+                    Some(c) => {
+                        tokio::select! {
+                            p = sem.acquire() => p.map_err(|e| format!("semaphore error: {e}"))?,
+                            _ = c.cancelled() => return Err("cancelled".to_string()),
+                        }
+                    }
+                    None => sem
+                        .acquire()
+                        .await
+                        .map_err(|e| format!("semaphore error: {e}"))?,
+                };
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
@@ -375,26 +383,41 @@ pub async fn run_batch_with_opts_cancel(
             } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                 Err("skipped: fail_fast aborted batch".to_string())
             } else {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| format!("semaphore error: {e}"))?;
-                if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
-                    Err("cancelled".to_string())
+                let maybe_permit = match job_cancel.as_ref() {
+                    Some(jc) => {
+                        tokio::select! {
+                            p = sem.acquire() => Some(p.map_err(|e| format!("semaphore error: {e}"))?),
+                            _ = jc.cancelled() => None,
+                        }
+                    }
+                    None => Some(
+                        sem.acquire()
+                            .await
+                            .map_err(|e| format!("semaphore error: {e}"))?,
+                    ),
+                };
+                if let Some(_permit) = maybe_permit {
+                    if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                        Err("cancelled".to_string())
+                    } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
+                        Err("skipped: fail_fast aborted batch".to_string())
+                    } else {
+                        run_command_with_root_env_and_files_cancel(
+                            &job.cmd,
+                            job.cwd.as_deref(),
+                            job.timeout_ms,
+                            root,
+                            if dep_env.is_empty() { None } else { Some(&dep_env) },
+                            dep_allowed_files,
+                            job_cancel.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    }
                 } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
-                    run_command_with_root_env_and_files_cancel(
-                        &job.cmd,
-                        job.cwd.as_deref(),
-                        job.timeout_ms,
-                        root,
-                        if dep_env.is_empty() { None } else { Some(&dep_env) },
-                        dep_allowed_files,
-                        job_cancel.clone(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
+                    Err("cancelled".to_string())
                 }
             };
 
