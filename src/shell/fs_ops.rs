@@ -1,14 +1,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
-    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
+    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader,
 };
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
@@ -22,7 +22,7 @@ use super::fence::{
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
-use super::ExecStats;
+use super::{ExecStats, ShellPipeWriterAdapter, ShellWriteLine};
 
 pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
 
@@ -208,13 +208,13 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if s.is_empty() { ".".to_string() } else { s }
 }
 
-pub(crate) fn read_text_inputs(
+pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     files: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: &ShellPipeReader,
+    stdin: &mut R,
     cmd_name: &str,
-    stderr: &mut ShellPipeWriter,
+    stderr: &mut W,
 ) -> Result<Vec<String>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
@@ -225,7 +225,7 @@ pub(crate) fn read_text_inputs(
     for f in targets {
         let data: Arc<Vec<u8>> = if f == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+            if let Err(e) = stdin.read_to_end(&mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
                 return Err(2);
             }
@@ -367,13 +367,13 @@ fn peek_saw_utf8_bom(state: &BomPeekState) -> bool {
 /// and read from the workspace cache up front so resolve/read errors surface
 /// before any output, matching `read_text_inputs` error behavior.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn for_each_input_line<F>(
+pub(crate) fn for_each_input_line<R: Read + ?Sized, W: Write + ?Sized, F>(
     files: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: &ShellPipeReader,
+    stdin: &mut R,
     cmd_name: &str,
-    stderr: &mut ShellPipeWriter,
+    stderr: &mut W,
     mode: crate::encoding::EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
     preserve_bom: bool,
@@ -435,7 +435,7 @@ where
                     seen: std::cell::Cell::new(0),
                 });
                 let reader = PeekFirstBytes {
-                    inner: PipeReadAdapter(stdin.clone()),
+                    inner: &mut *stdin,
                     state: state.clone(),
                 };
                 let mut begun = false;
@@ -898,11 +898,11 @@ impl ShellCommand for CatCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_cat_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_cat_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -912,13 +912,13 @@ impl ShellCommand for CatCommand {
     }
 }
 
-pub(super) fn run_cat_sync(
+pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("cat", CAT_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -942,7 +942,7 @@ pub(super) fn run_cat_sync(
     for path_str in files {
         if !number_all && !number_nonblank && !squeeze_blank {
             if path_str == "-" {
-                if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
+                if let Err(e) = io::copy(&mut *stdin, &mut *stdout) {
                     let _ = stderr.write_line(&format!("cat: {e}"));
                     exit_code = 1;
                 }
@@ -984,7 +984,7 @@ pub(super) fn run_cat_sync(
         }
 
         let reader: Box<dyn BufRead> = if path_str == "-" {
-            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+            Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         } else {
             let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -1105,11 +1105,11 @@ fn execute_head_or_tail(
     async move {
         let args = arg_strings(&context.args);
         let cwd = context.state.cwd().clone();
-        let stdin = context.stdin;
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
+        let mut stdin = PipeReadAdapter(context.stdin);
+        let mut stdout = ShellPipeWriterAdapter(context.stdout);
+        let mut stderr = ShellPipeWriterAdapter(context.stderr);
         let code = tokio::task::spawn_blocking(move || {
-            run_head_or_tail_sync(is_head, &args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+            run_head_or_tail_sync(is_head, &args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
         })
         .await
         .unwrap_or(1);
@@ -1118,10 +1118,10 @@ fn execute_head_or_tail(
     .boxed_local()
 }
 
-fn stream_file_tail_from<R: Read>(
+fn stream_file_tail_from<R: Read, W: Write + ?Sized>(
     file: &mut R,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
     cmd_name: &str,
     abort_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), i32> {
@@ -1145,12 +1145,12 @@ fn stream_file_tail_from<R: Read>(
     }
 }
 
-fn try_tail_seek_regular_file(
+fn try_tail_seek_regular_file<W: Write + ?Sized>(
     file: &mut File,
     count: &SliceCount,
     abort_flag: &std::sync::atomic::AtomicBool,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> Option<i32> {
     let file_len = file.seek(SeekFrom::End(0)).ok()?;
     match count {
@@ -1221,14 +1221,14 @@ fn try_tail_seek_regular_file(
     }
 }
 
-pub(super) fn run_head_or_tail_sync(
+pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
     is_head: bool,
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let cmd_name = if is_head { "head" } else { "tail" };
     let parsed = match PosixArgParser::parse(
@@ -1287,7 +1287,7 @@ pub(super) fn run_head_or_tail_sync(
         }
         let mut wrote_header = false;
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
-            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+            Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         } else {
             let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -1518,11 +1518,11 @@ impl ShellCommand for WcCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_wc_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_wc_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1532,13 +1532,13 @@ impl ShellCommand for WcCommand {
     }
 }
 
-pub(super) fn run_wc_sync(
+pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("wc", WC_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1630,9 +1630,8 @@ pub(super) fn run_wc_sync(
                 return 124;
             }
             let counts = if f == "-" {
-                let mut r = PipeReadAdapter(stdin.clone());
                 match count_wc_reader(
-                    &mut r,
+                    stdin,
                     f,
                     show_w,
                     show_m,
@@ -1855,7 +1854,7 @@ impl WcCounter {
     }
 }
 
-fn count_wc_reader<R: Read>(
+fn count_wc_reader<R: Read + ?Sized>(
     reader: &mut R,
     display: &str,
     need_words: bool,

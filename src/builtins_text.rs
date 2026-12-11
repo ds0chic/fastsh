@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -21,13 +21,14 @@ use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
     raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
     validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
-    RegexClassState,
+    RegexClassState, ShellPipeWriterAdapter, ShellWriteLine,
 };
+use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
 
-fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &[u8], err: &[u8]) {
+fn pipe_bytes<W: Write + ?Sized>(stdout: &mut W, stderr: &mut W, out: &[u8], err: &[u8]) {
     if !out.is_empty() {
         let _ = stdout.write_all(out);
     }
@@ -38,13 +39,13 @@ fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &
 
 /// Bounded stdout buffer for streaming line consumers. Flushes at 64 KiB so output
 /// never materializes the whole result the way the old collect-then-write path did.
-struct ChunkWriter<'a> {
-    out: &'a mut ShellPipeWriter,
+struct ChunkWriter<'a, W: Write + ?Sized> {
+    out: &'a mut W,
     buf: Vec<u8>,
 }
 
-impl<'a> ChunkWriter<'a> {
-    fn new(out: &'a mut ShellPipeWriter) -> Self {
+impl<'a, W: Write + ?Sized> ChunkWriter<'a, W> {
+    fn new(out: &'a mut W) -> Self {
         Self {
             out,
             buf: Vec::with_capacity(64 * 1024),
@@ -107,11 +108,11 @@ impl ShellCommand for CutCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_cut_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_cut_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -186,6 +187,7 @@ impl RangeSpec {
     }
 }
 
+
 pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
     FlagSpec::flag("complement", None, Some("complement")),
@@ -196,13 +198,13 @@ pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_cut_sync(
+pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("cut", CUT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -281,7 +283,7 @@ pub(crate) fn run_cut_sync(
                     &files,
                     cwd,
                     ctx,
-                    &stdin,
+                    stdin,
                     "cut",
                     stderr,
                     crate::encoding::EncodingMode::None,
@@ -348,7 +350,7 @@ pub(crate) fn run_cut_sync(
             &files,
             cwd,
             ctx,
-            &stdin,
+            stdin,
             "cut",
             stderr,
             enc_mode,
@@ -380,10 +382,10 @@ impl ShellCommand for TrCommand {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         async move {
             let args = arg_strings(&context.args);
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
-            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, stdin, &mut stdout, &mut stderr))
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
+            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, &mut stdin, &mut stdout, &mut stderr))
                 .await
                 .unwrap_or(1);
             ExecuteResult::from_exit_code(code)
@@ -532,11 +534,11 @@ pub(crate) const TR_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_tr_sync(
+pub(crate) fn run_tr_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("tr", TR_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -583,7 +585,7 @@ pub(crate) fn run_tr_sync(
     };
 
     let mut raw = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut raw) {
+    if let Err(e) = stdin.read_to_end(&mut raw) {
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
@@ -659,11 +661,11 @@ impl ShellCommand for TeeCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_tee_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_tee_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -679,13 +681,13 @@ const TEE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_tee_sync(
+pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("tee", TEE_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -707,7 +709,7 @@ pub(crate) fn run_tee_sync(
     let append = parsed.has("append");
     let files = parsed.into_positionals();
     let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
+    if let Err(e) = stdin.read_to_end(&mut data) {
         let _ = stderr.write_line(&format!("tee: {e}"));
         return 1;
     }
@@ -764,11 +766,11 @@ impl ShellCommand for XargsCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_xargs_sync(&args, &cwd, &env, &ctx, stdin, &mut stdout, &mut stderr)
+                run_xargs_sync(&args, &cwd, &env, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -878,14 +880,14 @@ pub(crate) const XARGS_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_xargs_sync(
+pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "xargs",
@@ -935,7 +937,7 @@ pub(crate) fn run_xargs_sync(
     let pos = parsed.into_positionals();
 
     let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
+    if let Err(e) = stdin.read_to_end(&mut data) {
         let _ = stderr.write_line(&format!("xargs: {e}"));
         return 1;
     }
@@ -1081,11 +1083,11 @@ impl ShellCommand for NlCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_nl_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_nl_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1103,13 +1105,13 @@ pub(crate) const NL_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_nl_sync(
+pub(crate) fn run_nl_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("nl", NL_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1179,7 +1181,7 @@ pub(crate) fn run_nl_sync(
             &files,
             cwd,
             ctx,
-            &stdin,
+            stdin,
             "nl",
             stderr,
             enc_mode,
@@ -1209,8 +1211,8 @@ impl ShellCommand for StatCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 let (c, out, err) = run_stat_sync(&args, &cwd, &ctx);
                 pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
@@ -1415,8 +1417,8 @@ impl ShellCommand for DuCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 let (c, out, err) = run_du_sync(&args, &cwd, &ctx);
                 pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
@@ -1597,8 +1599,8 @@ fn exec_blocking_triple<F>(
 where
     F: FnOnce() -> (i32, String, String) + Send + 'static,
 {
-    let mut stdout = context.stdout;
-    let mut stderr = context.stderr;
+    let mut stdout = ShellPipeWriterAdapter(context.stdout);
+    let mut stderr = ShellPipeWriterAdapter(context.stderr);
     async move {
         let code = tokio::task::spawn_blocking(move || {
             let (c, out, err) = f();
@@ -2416,8 +2418,8 @@ impl ShellCommand for EnvCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 run_env_sync(&args, &cwd, &env_orig, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
@@ -2435,14 +2437,14 @@ const ENV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_env_sync(
+pub(crate) fn run_env_sync<W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env_orig: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "env",
@@ -2746,8 +2748,8 @@ impl ShellCommand for PrintenvCommand {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let env_map = context.state.env_vars().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
+        let mut stdout = ShellPipeWriterAdapter(context.stdout);
+        let mut stderr = ShellPipeWriterAdapter(context.stderr);
         async move {
             let code = tokio::task::spawn_blocking(move || {
                 run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr)
@@ -2765,11 +2767,11 @@ const PRINTENV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_printenv_sync(
+pub(crate) fn run_printenv_sync<W: Write + ?Sized>(
     args: &[String],
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("printenv", PRINTENV_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -2833,8 +2835,8 @@ impl ShellCommand for TimeCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 run_time_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
@@ -2851,14 +2853,14 @@ const TIME_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_time_sync(
+pub(crate) fn run_time_sync<W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "time",
@@ -2919,11 +2921,11 @@ impl ShellCommand for FoldCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_fold_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_fold_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -2933,7 +2935,7 @@ impl ShellCommand for FoldCommand {
     }
 }
 
-fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut ChunkWriter) {
+fn wrap_fold_line<W: Write + ?Sized>(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut ChunkWriter<'_, W>) {
     if line.is_empty() {
         out.write(b"\n");
         return;
@@ -2988,13 +2990,13 @@ const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_fold_sync(
+pub(crate) fn run_fold_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -3030,7 +3032,7 @@ pub(crate) fn run_fold_sync(
             &files,
             cwd,
             ctx,
-            &stdin,
+            stdin,
             "fold",
             stderr,
             enc_mode,
@@ -3060,11 +3062,11 @@ impl ShellCommand for CompactCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_compact_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_compact_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -3076,13 +3078,13 @@ impl ShellCommand for CompactCommand {
 
 const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
-pub(crate) fn run_compact_sync(
+pub(crate) fn run_compact_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("compact", COMPACT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -3102,7 +3104,6 @@ pub(crate) fn run_compact_sync(
         return 0;
     }
     let files = parsed.into_positionals();
-
     let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
     let mut fold = CompactFold::new(ChunkWriter::new(stdout));
     // Hold one cleaned segment back: the old join-then-split pipeline dropped a
@@ -3129,7 +3130,7 @@ pub(crate) fn run_compact_sync(
             &files,
             cwd,
             ctx,
-            &stdin,
+            stdin,
             "compact",
             stderr,
             enc_mode,
@@ -3156,8 +3157,8 @@ pub(crate) fn run_compact_sync(
 /// Streaming equivalent of `output::fold_compact`: folds build chatter runs,
 /// passing-test runs, and exact repeat runs with the same thresholds and marker
 /// text, emitting lines as runs resolve instead of collecting every line.
-struct CompactFold<'a> {
-    writer: ChunkWriter<'a>,
+struct CompactFold<'a, W: Write + ?Sized> {
+    writer: ChunkWriter<'a, W>,
     lower_buf: String,
     run_kind: u8,
     run_count: usize,
@@ -3172,8 +3173,8 @@ const CF_CHATTER: u8 = 1;
 const CF_PASSING: u8 = 2;
 const CF_REPEAT: u8 = 3;
 
-impl<'a> CompactFold<'a> {
-    fn new(writer: ChunkWriter<'a>) -> Self {
+impl<'a, W: Write + ?Sized> CompactFold<'a, W> {
+    fn new(writer: ChunkWriter<'a, W>) -> Self {
         Self {
             writer,
             lower_buf: String::with_capacity(128),
@@ -3328,11 +3329,11 @@ impl ShellCommand for AwkCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_awk_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_awk_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -5919,13 +5920,13 @@ fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
     }
 }
 
-pub(crate) fn run_awk_sync(
+pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "awk",
@@ -6046,7 +6047,7 @@ pub(crate) fn run_awk_sync(
             }
             let data_arc: Arc<Vec<u8>> = if f == "-" {
                 let mut raw = Vec::new();
-                if let Err(e) = stdin.clone().pipe_to(&mut raw) {
+                if let Err(e) = stdin.read_to_end(&mut raw) {
                     let _ = stderr.write_line(&format!("awk: {f}: {e}"));
                     return 2;
                 }
@@ -6220,13 +6221,13 @@ mod tests {
     #[test]
     fn fold_wraps_spaces_and_multibyte_utf8() {
         let wrap = |line: &str, width: usize, spaces: bool, bytes: bool| -> String {
-            let (r, mut w) = deno_task_shell::pipe();
+            let (r, w) = deno_task_shell::pipe();
             {
-                let mut cw = ChunkWriter::new(&mut w);
+                let mut ad = ShellPipeWriterAdapter(w);
+                let mut cw = ChunkWriter::new(&mut ad);
                 wrap_fold_line(line, width, spaces, bytes, &mut cw);
                 cw.flush();
             }
-            drop(w);
             let mut out = Vec::new();
             r.pipe_to(&mut out).unwrap();
             String::from_utf8(out).unwrap()
@@ -6248,17 +6249,20 @@ mod tests {
         let (in_r, mut in_w) = deno_task_shell::pipe();
         in_w.write_all(stdin_bytes).unwrap();
         drop(in_w);
-        let (out_r, mut out_w) = deno_task_shell::pipe();
-        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let (out_r, out_w) = deno_task_shell::pipe();
+        let (err_r, err_w) = deno_task_shell::pipe();
         let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let mut in_ad = PipeReaderAdapter(in_r);
+        let mut out_ad = ShellPipeWriterAdapter(out_w);
+        let mut err_ad = ShellPipeWriterAdapter(err_w);
         let code = match tool {
-            "cut" => run_cut_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
-            "nl" => run_nl_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
-            "fold" => run_fold_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
-            _ => run_compact_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
+            "cut" => run_cut_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            "nl" => run_nl_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            "fold" => run_fold_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            _ => run_compact_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
         };
-        drop(out_w);
-        drop(err_w);
+        drop(out_ad);
+        drop(err_ad);
         let mut out = Vec::new();
         out_r.pipe_to(&mut out).unwrap();
         let mut err = Vec::new();
@@ -6475,18 +6479,21 @@ mod tests {
         let run = |prog: &str, file: &str| -> (i32, String) {
             let (in_r, in_w) = deno_task_shell::pipe();
             drop(in_w);
-            let (out_r, mut out_w) = deno_task_shell::pipe();
-            let (_err_r, mut err_w) = deno_task_shell::pipe();
+            let (out_r, out_w) = deno_task_shell::pipe();
+            let (_err_r, err_w) = deno_task_shell::pipe();
+            let mut in_ad = PipeReaderAdapter(in_r);
+            let mut out_ad = ShellPipeWriterAdapter(out_w);
+            let mut err_ad = ShellPipeWriterAdapter(err_w);
             let code = run_awk_sync(
                 &[prog.to_string(), file.to_string()],
                 &base,
                 &ctx,
-                in_r,
-                &mut out_w,
-                &mut err_w,
+                &mut in_ad,
+                &mut out_ad,
+                &mut err_ad,
             );
-            drop(out_w);
-            drop(err_w);
+            drop(out_ad);
+            drop(err_ad);
             let mut out = Vec::new();
             out_r.pipe_to(&mut out).unwrap();
             (code, String::from_utf8(out).unwrap())
@@ -6911,14 +6918,17 @@ mod tests {
             allowed_read_files: Arc::new(Vec::new()),
         };
         let (tr_r, tr_w) = deno_task_shell::pipe();
-        let (out_r, mut out_w) = deno_task_shell::pipe();
-        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let (out_r, out_w) = deno_task_shell::pipe();
+        let (err_r, err_w) = deno_task_shell::pipe();
         let mut writer = tr_w;
         writer.write_all(&[0x8a, 0xbf, b'a', b'b', 0xff]).unwrap();
         drop(writer);
-        let tr_code = run_tr_sync(&["a".into(), "A".into()], tr_r, &mut out_w, &mut err_w);
-        drop(out_w);
-        drop(err_w);
+        let mut tr_in = PipeReaderAdapter(tr_r);
+        let mut out_ad = ShellPipeWriterAdapter(out_w);
+        let mut err_ad = ShellPipeWriterAdapter(err_w);
+        let tr_code = run_tr_sync(&["a".into(), "A".into()], &mut tr_in, &mut out_ad, &mut err_ad);
+        drop(out_ad);
+        drop(err_ad);
         let mut tr_out = Vec::new();
         out_r.pipe_to(&mut tr_out).unwrap();
         let mut tr_err = Vec::new();
@@ -6930,20 +6940,23 @@ mod tests {
         // 5. cut: true -b byte slicing (non-UTF-8 safe) & error on -f 0 / inverted range -f 5-2
         let bin_file = repo.join("raw.bin");
         fs::write(&bin_file, [0x8a, 0xbf, b'X', b'Y', b'\n']).unwrap();
-        let (cut_out_r, mut cut_out_w) = deno_task_shell::pipe();
-        let (_cut_err_r, mut cut_err_w) = deno_task_shell::pipe();
+        let (cut_out_r, cut_out_w) = deno_task_shell::pipe();
+        let (_cut_err_r, cut_err_w) = deno_task_shell::pipe();
         let (_empty_in_r, empty_in_w) = deno_task_shell::pipe();
         drop(empty_in_w);
+        let mut empty_in = PipeReaderAdapter(_empty_in_r);
+        let mut cut_out_ad = ShellPipeWriterAdapter(cut_out_w);
+        let mut cut_err_ad = ShellPipeWriterAdapter(cut_err_w);
         let cut_code = run_cut_sync(
             &["-b1-3".into(), "raw.bin".into()],
             &repo,
             &ctx_plain,
-            _empty_in_r,
-            &mut cut_out_w,
-            &mut cut_err_w,
+            &mut empty_in,
+            &mut cut_out_ad,
+            &mut cut_err_ad,
         );
-        drop(cut_out_w);
-        drop(cut_err_w);
+        drop(cut_out_ad);
+        drop(cut_err_ad);
         let mut cut_bytes = Vec::new();
         cut_out_r.pipe_to(&mut cut_bytes).unwrap();
         assert_eq!(cut_code, 0);
@@ -7033,16 +7046,19 @@ mod tests {
         let (xin_r, mut xin_w) = deno_task_shell::pipe();
         xin_w.write_all(b"a\nb\nc\nd\n").unwrap();
         drop(xin_w);
-        let (_xout_r, mut xout_w) = deno_task_shell::pipe();
-        let (_xerr_r, mut xerr_w) = deno_task_shell::pipe();
+        let (_xout_r, xout_w) = deno_task_shell::pipe();
+        let (_xerr_r, xerr_w) = deno_task_shell::pipe();
+        let mut xin_ad = PipeReaderAdapter(xin_r);
+        let mut xout_ad = ShellPipeWriterAdapter(xout_w);
+        let mut xerr_ad = ShellPipeWriterAdapter(xerr_w);
         let x_code = run_xargs_sync(
             &["-P".into(), "2".into(), "-n1".into(), "echo".into()],
             &repo,
             &HashMap::new(),
             &aborted_ctx,
-            xin_r,
-            &mut xout_w,
-            &mut xerr_w,
+            &mut xin_ad,
+            &mut xout_ad,
+            &mut xerr_ad,
         );
         assert_eq!(x_code, 124);
 
