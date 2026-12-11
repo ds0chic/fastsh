@@ -205,18 +205,17 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             if *env_wrapper && (word == "-i" || word == "--ignore-environment" || word == "-") {
                 return;
             }
-            let base = word
+            let raw_base = word
                 .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(word)
-                .strip_suffix(".exe")
-                .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(word))
                 .to_ascii_lowercase();
+            let base = raw_base.strip_suffix(".exe").unwrap_or(&raw_base);
             if base == "env" {
                 *env_wrapper = true;
                 return;
             }
-            state.role = match base.as_str() {
+            state.role = match base {
                 "sed" => CmdRole::Sed {
                     need_script: true,
                     next_arg: SedNextArg::None,
@@ -939,7 +938,8 @@ pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
         }
         if in_dq {
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                let n = cmd[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + n;
                 continue;
             }
             if b == b'"' {
@@ -949,7 +949,14 @@ pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            let n = cmd[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + n;
+            continue;
+        }
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b';')) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
         if b == b'\'' {
@@ -1104,7 +1111,15 @@ pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
     let lowered = if tail.is_empty() {
         format!("{leading}( printf '%s' {sq_body} | {} )", cmd_prefix.trim())
     } else {
-        format!("{leading}( printf '%s' {sq_body} | {} )\n{tail}", cmd_prefix.trim())
+        let rest = if tail.contains("<<") {
+            lower_quoted_heredocs(tail)
+        } else {
+            std::borrow::Cow::Borrowed(tail)
+        };
+        format!(
+            "{leading}( printf '%s' {sq_body} | {} )\n{rest}",
+            cmd_prefix.trim()
+        )
     };
     std::borrow::Cow::Owned(lowered)
 }

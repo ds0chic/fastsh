@@ -2962,6 +2962,9 @@ fn head_tail_sample(streams: &StreamBody, budget: usize) -> String {
         }
         tail_parts.push(&seg[start..]);
         taken += seg.len() - start;
+        if seg.len() - start < want {
+            break;
+        }
     }
     for part in tail_parts.iter().rev() {
         sample.push_str(part);

@@ -1357,7 +1357,7 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
         match reader.read_until(b'\n', &mut raw) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => continue,
+            Err(_) => break,
         }
         let line = trim_ascii_slice(&raw);
         if line.is_empty() {

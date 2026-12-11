@@ -1155,10 +1155,10 @@ fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if stamp_secs != 0 && now_secs.saturating_sub(stamp_secs) < 300 {
-        WEB_CACHE_LAST_GC_SECS.store(stamp_secs, Ordering::Relaxed);
+        WEB_CACHE_LAST_GC_SECS.store(stamp_secs.min(now_unix_secs()), Ordering::Relaxed);
         return;
     }
-    WEB_CACHE_LAST_GC_SECS.store(now_secs, Ordering::Relaxed);
+    WEB_CACHE_LAST_GC_SECS.store(now_secs.min(now_unix_secs()), Ordering::Relaxed);
     let _ = fs::write(&stamp_path, now_secs.to_string());
     gc_web_cache_with_limits(
         cache_dir,

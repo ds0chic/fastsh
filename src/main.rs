@@ -331,7 +331,12 @@ impl FastshMcp {
             return resolved;
         }
         self.client_name.get().cloned().unwrap_or_else(|| {
-            let resolved = metrics::resolve_mcp_client("");
+            let mut resolved = metrics::resolve_mcp_client("");
+            if resolved == "other" {
+                if let Some(parent) = agents::detect_parent_process_client() {
+                    resolved = parent.to_string();
+                }
+            }
             let _ = self.client_name.set(resolved.clone());
             resolved
         })

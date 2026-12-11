@@ -732,22 +732,50 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     append_quoted_arg(&mut cmdline, program.as_os_str());
     let is_cmd = is_cmd_exe_program(program);
     let mut after_cmd_exec_flag = false;
-    for a in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
         if has_embedded_nul(a.as_os_str()) {
             return Err("process argument contains embedded NUL".to_string());
         }
-        cmdline.push(' ');
         if is_cmd && after_cmd_exec_flag {
-            append_cmd_exe_payload_arg(&mut cmdline, a);
-        } else {
-            append_quoted_arg(&mut cmdline, a);
-            if is_cmd {
-                let s = a.to_string_lossy();
-                if s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k") {
-                    after_cmd_exec_flag = true;
+            let mut payload = String::new();
+            for (j, pa) in args[i..].iter().enumerate() {
+                if has_embedded_nul(pa.as_os_str()) {
+                    return Err("process argument contains embedded NUL".to_string());
+                }
+                if j > 0 {
+                    payload.push(' ');
+                }
+                if args.len() - i == 1 {
+                    append_cmd_exe_payload_arg(&mut payload, pa);
+                } else {
+                    append_quoted_arg(&mut payload, pa.as_os_str());
                 }
             }
+            cmdline.push(' ');
+            if args.len() - i > 1
+                && payload.starts_with('"')
+                && payload.ends_with('"')
+                && payload.bytes().filter(|&b| b == b'"').count() > 2
+            {
+                cmdline.push('"');
+                cmdline.push_str(&payload);
+                cmdline.push('"');
+            } else {
+                cmdline.push_str(&payload);
+            }
+            break;
         }
+        cmdline.push(' ');
+        append_quoted_arg(&mut cmdline, a);
+        if is_cmd {
+            let s = a.to_string_lossy();
+            if s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k") {
+                after_cmd_exec_flag = true;
+            }
+        }
+        i += 1;
     }
     let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
