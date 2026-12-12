@@ -146,10 +146,7 @@ pub fn format_budgeted_batch_measured_opt(
             .iter()
             .map(|item| item.body.combined_len())
             .sum::<usize>();
-    // Preserve the historical one-byte-per-job allowance in the budget and
-    // cap notice, but report the actual byte count to metrics.
-    let raw_len = raw_bytes + items.len();
-    if total_budget == 0 || raw_len <= total_budget {
+    if total_budget == 0 || raw_bytes <= total_budget {
         let mut text = String::with_capacity(raw_bytes);
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
@@ -183,6 +180,7 @@ pub fn format_budgeted_batch_measured_opt(
         }
         out.write_all(footer.as_bytes())
     });
+    let spilled = spill.is_ok();
     let (hint, spill_note) = match spill {
         Ok(path) => {
             let note = format!("full batch saved to: {}", path.display());
@@ -196,7 +194,10 @@ pub fn format_budgeted_batch_measured_opt(
         }
         Err(e) => (JumpHint::None, format!("failed to save batch: {e}")),
     };
-    let notice = format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
+    let notice =
+        format!("[batch output capped at {total_budget}B from {raw_bytes}B — {spill_note}]");
+    // A shortened job body may need a newline before its footer. Reserve
+    // this only for the digest, never when measuring the original bytes.
     let allowance = items.len() + notice.len() + 8;
     let mut overhead = fixed + allowance;
     if overhead.saturating_mul(2) > total_budget && items.len() >= 8 {
@@ -241,6 +242,6 @@ pub fn format_budgeted_batch_measured_opt(
         sent_bytes: text.len(),
         text,
         raw_bytes,
-        spilled: true,
+        spilled,
     }
 }

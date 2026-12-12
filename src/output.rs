@@ -1730,6 +1730,7 @@ pub struct FormattedOutput {
     pub text: String,
     pub raw_bytes: usize,
     pub sent_bytes: usize,
+    /// True only when a complete spill file was written and flushed.
     pub spilled: bool,
 }
 
@@ -1795,7 +1796,6 @@ pub fn format_capped_run_measured_for_cmd_opt(
         return FormattedOutput::verbatim(text);
     }
 
-    let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
     } else {
@@ -1803,53 +1803,36 @@ pub fn format_capped_run_measured_for_cmd_opt(
     };
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
-    let digested_body = if body_budget >= 32 {
+    let (mut body, spilled) = if body_budget >= 32 {
         digest_for_run_with_codec(out, &streams, &codec, body_budget)
     } else {
-        String::new()
+        (String::new(), false)
     };
-
-    let cut_mode = if codec.is_exact() {
+    if body.is_empty() && body_budget > 0 {
+        body = streams.render_combined();
+    }
+    let body = body.trim_end_matches('\n');
+    let footer = if body.is_empty() {
+        timing_footer.as_str()
+    } else {
+        reserved_footer.as_str()
+    };
+    let mode = if codec.is_exact() {
         CutMode::Head
     } else {
         CutMode::HeadTail
     };
-
-    let text = if !digested_body.is_empty() {
-        let body_trimmed = digested_body.trim_end_matches('\n');
-        let frame_footer = if body_trimmed.is_empty() {
-            timing_footer.as_str()
-        } else {
-            reserved_footer.as_str()
-        };
-        BudgetFrame {
-            header: "",
-            body: body_trimmed,
-            footer: frame_footer,
-        }
-        .render(max_bytes, cut_mode)
-    } else {
-        let full_body = streams.render_combined();
-        let body_trimmed = full_body.trim_end_matches('\n');
-        let frame_footer = if body_trimmed.is_empty() {
-            timing_footer.as_str()
-        } else {
-            reserved_footer.as_str()
-        };
-        BudgetFrame {
-            header: "",
-            body: body_trimmed,
-            footer: frame_footer,
-        }
-        .render(max_bytes, cut_mode)
-    };
-
-    let sent_bytes = text.len();
+    let text = BudgetFrame {
+        header: "",
+        body,
+        footer,
+    }
+    .render(max_bytes, mode);
     FormattedOutput {
+        sent_bytes: text.len(),
         text,
         raw_bytes,
-        sent_bytes,
-        spilled: !is_web_source,
+        spilled,
     }
 }
 
@@ -2568,8 +2551,8 @@ fn digest_local_output_with_codec(
         let stdout_part: &str = &streams.stdout;
         let stderr_part: &str = &streams.stderr;
         let marker = "\n[stderr]\n";
-        let stdout_newlines = stdout_part.bytes().filter(|&b| b == b'\n').count()
-            + usize::from(!stdout_part.ends_with('\n'));
+        let stdout_newlines =
+            layout::line_breaks(stdout_part) + usize::from(!stdout_part.ends_with('\n'));
         let stderr_line_offset = line_offset + stdout_newlines + 1;
 
         let (stdout_errs, _) = count_stream_diagnostics(stdout_part);
@@ -2787,22 +2770,7 @@ fn append_spill_note(mut rendered: String, budget: usize, path: &str) -> String 
 }
 
 fn head_tail_sample(streams: &StreamBody, budget: usize) -> String {
-    let mut segments: Vec<&str> = Vec::with_capacity(4);
-    if !streams.stdout.is_empty() {
-        segments.push(&streams.stdout);
-        if !streams.stdout.ends_with('\n') {
-            segments.push("\n");
-        }
-    }
-    if !streams.stderr.is_empty() {
-        if !streams.stdout.is_empty() {
-            segments.push("[stderr]\n");
-        }
-        segments.push(&streams.stderr);
-        if !streams.stderr.ends_with('\n') {
-            segments.push("\n");
-        }
-    }
+    let segments = streams.parts();
     let head_cap = budget / 2;
     let tail_cap = budget.saturating_sub(head_cap);
     let mut sample = String::with_capacity(budget);
@@ -2850,10 +2818,16 @@ fn digest_for_run_with_codec(
     streams: &StreamBody,
     codec: &OutputCodec,
     body_budget: usize,
-) -> String {
+) -> (String, bool) {
     if body_budget == 0 {
-        return String::new();
+        return (String::new(), false);
     }
+    let mode = if codec.is_exact() {
+        CutMode::Head
+    } else {
+        CutMode::HeadTail
+    };
+    let mut spilled = false;
     let rendered = if let Some(ref src) = out.source_ref {
         let body = streams.render_combined();
         render_source_ref(src, &body, body_budget)
@@ -2867,7 +2841,7 @@ fn digest_for_run_with_codec(
         };
         let combined_len = streams.combined_len();
         let huge_threshold = (1024 * 1024).max(body_budget.saturating_mul(32));
-        if combined_len > huge_threshold && !codec.is_exact() {
+        let rendered = if combined_len > huge_threshold && !codec.is_exact() {
             let mut rendered = head_tail_sample(streams, body_budget);
             if let JumpHint::SpillFile {
                 path,
@@ -2879,18 +2853,25 @@ fn digest_for_run_with_codec(
             rendered
         } else {
             digest_local_output_with_codec(streams, codec, out.failed(), body_budget, 0, &hint)
+        };
+        spilled = matches!(hint, JumpHint::SpillFile { .. });
+        if spilled {
+            rendered
+        } else {
+            BudgetFrame {
+                header: "",
+                body: rendered.trim_end_matches('\n'),
+                footer: "\n[failed to save full output]",
+            }
+            .render(body_budget, mode)
         }
     };
-    let mode = if codec.is_exact() {
-        CutMode::Head
-    } else {
-        CutMode::HeadTail
-    };
-    if rendered.len() > body_budget {
+    let rendered = if rendered.len() > body_budget {
         fit_utf8_fence_safe(&rendered, body_budget, mode)
     } else {
         rendered
-    }
+    };
+    (rendered, spilled)
 }
 
 /// Formats `run_batch` output while enforcing an optional total byte budget across all jobs
@@ -3033,7 +3014,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_spill_threshold_includes_one_byte_per_job_but_metrics_do_not() {
+    fn batch_spills_only_when_the_actual_bytes_exceed_the_budget() {
         let job = BatchJob {
             id: None,
             cmd: "echo ok".into(),
@@ -3049,7 +3030,7 @@ mod tests {
         };
         let render = |cap| format_budgeted_batch_measured(&batch, &jobs, cap, false);
         let full = render(0);
-        let threshold = full.text.len() + jobs.len();
+        let threshold = full.text.len();
         let exact = render(threshold);
         assert_eq!(exact.text, full.text);
         assert!(!exact.spilled);
@@ -3060,6 +3041,19 @@ mod tests {
         assert_eq!(capped.raw_bytes, full.text.len());
         assert_eq!(capped.sent_bytes, capped.text.len());
         assert!(capped.sent_bytes < threshold);
+        assert!(capped.text.contains(&format!("from {threshold}B")));
+    }
+
+    #[test]
+    fn a_tiny_run_can_be_truncated_without_a_spill() {
+        let run = mk_run(&"αβ".repeat(400));
+        for budget in [1, 16, 24, 32] {
+            let out = format_capped_run_measured(&run, budget, false);
+            assert!(!out.spilled);
+            assert!(out.sent_bytes <= budget);
+            assert_eq!(out.sent_bytes, out.text.len());
+            assert!(out.raw_bytes > out.sent_bytes);
+        }
     }
 
     #[test]
@@ -3075,7 +3069,10 @@ mod tests {
         assert!(stdout.len() > 1024 * 1024);
         let out = mk_run(&stdout);
         let streams = StreamBody::from_run_for_codec(&out, false, &OutputCodec::Auto);
-        let rendered = digest_for_run_with_codec(&out, &streams, &OutputCodec::Auto, 4096);
+        let (rendered, spilled) =
+            digest_for_run_with_codec(&out, &streams, &OutputCodec::Auto, 4096);
+        assert!(spilled);
+        cleanup_test_spill(&rendered);
         assert!(rendered.len() <= 4096, "rendered {} bytes", rendered.len());
         assert!(rendered.contains("line 0 "), "missing head line");
         assert!(
@@ -3095,7 +3092,9 @@ mod tests {
         let out = mk_run(&stdout);
         let codec = OutputCodec::Slice;
         let streams = StreamBody::from_run_for_codec(&out, false, &codec);
-        let rendered = digest_for_run_with_codec(&out, &streams, &codec, 4096);
+        let (rendered, spilled) = digest_for_run_with_codec(&out, &streams, &codec, 4096);
+        assert!(spilled);
+        cleanup_test_spill(&rendered);
         assert!(rendered.contains("line 0 "), "missing head line");
         assert!(
             !rendered.contains("TAIL_SENTINEL_UNIQUE_END"),
@@ -3249,7 +3248,9 @@ mod tests {
             keep_links: false,
             filtered: false,
         });
-        let formatted = format_capped_run(&run, 2_200, false);
+        let measured = format_capped_run_measured(&run, 2_200, false);
+        assert!(!measured.spilled);
+        let formatted = measured.text;
         assert!(formatted.len() <= 2_200, "got {}B", formatted.len());
         assert!(formatted.contains("https://docs.example.test/guide"));
         assert!(!formatted.contains("full output saved to:"));

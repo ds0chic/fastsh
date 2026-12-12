@@ -58,7 +58,7 @@ impl<'a> StreamBody<'a> {
 
     /// One layout for display, spill bytes, budgets and source line offsets.
     /// Every nonempty stream ends in a newline; stderr alone has no marker.
-    fn parts(&self) -> [&str; 5] {
+    pub(super) fn parts(&self) -> [&str; 5] {
         fn terminator(text: &str) -> &'static str {
             if text.is_empty() || text.ends_with('\n') {
                 ""
