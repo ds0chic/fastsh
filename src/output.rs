@@ -1108,6 +1108,16 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     fit_head_tail_with_note(text, max_bytes, note)
 }
 
+/// Errors have no spill payload. Keep the leading diagnostic within the
+/// same byte budget as a successful response; zero still means unlimited.
+pub(crate) fn cap_error(text: String, max_bytes: usize) -> String {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        text
+    } else {
+        fit_utf8_fence_safe(&text, max_bytes, CutMode::Head)
+    }
+}
+
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     let cleaned = strip_ansi_cow(&text);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
@@ -3205,6 +3215,18 @@ mod tests {
             let rest = &out[start + "full batch saved to: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
+        }
+    }
+
+    #[test]
+    fn errors_respect_positive_budgets_without_cutting_utf8() {
+        let msg = "shell parse error: 日🦀\n[0ms · error]";
+        assert_eq!(cap_error(msg.into(), 0), msg);
+        assert_eq!(cap_error(msg.into(), msg.len()), msg);
+        for budget in 1..msg.len() {
+            let capped = cap_error(msg.into(), budget);
+            assert!(capped.len() <= budget);
+            assert!(msg.starts_with(&capped));
         }
     }
 

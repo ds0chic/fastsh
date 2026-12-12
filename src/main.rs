@@ -451,7 +451,8 @@ impl FastshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let msg =
+                    output::cap_error(format!("{e}\n[{}ms · error]", elapsed.as_millis()), cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
@@ -523,14 +524,16 @@ impl FastshMcp {
                 });
             }
         }
-        if jobs.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
-            )]));
-        }
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
+        if jobs.is_empty() {
+            let msg = output::cap_error(
+                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".into(),
+                budget,
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        }
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
