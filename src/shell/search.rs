@@ -211,15 +211,9 @@ pub(crate) struct WalkConfig<'a> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
     pub rel_path: String,
-    pub file_name: String,
-    pub ext_lower: String,
-    pub is_dir: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
     pub watched: bool,
 }
 
@@ -239,11 +233,6 @@ impl WalkedEntryRef<'_> {
         WalkedFile {
             abs_path: self.abs_path.to_path_buf(),
             rel_path: self.rel_path.as_ref().to_string(),
-            file_name: self.file_name.to_string(),
-            ext_lower: self.ext_lower.to_string(),
-            is_dir: self.is_dir,
-            is_file: self.is_file,
-            is_symlink: self.is_symlink,
             watched: self.watched,
         }
     }
@@ -325,7 +314,7 @@ impl WorkspaceWalk {
         }
     }
 
-    /// Unified file/entry collector used by `rg --files`, `fd`, and Phase 2C `outline`.
+    /// Collect only the paths and watch state needed by `rg --files` and `outline`.
     pub(crate) fn collect_files(
         cfg: &WalkConfig<'_>,
         ctx: &ExecCtx,
