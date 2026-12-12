@@ -3164,7 +3164,6 @@ pub(crate) fn run_outline_sync(
             let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
             let roots = [walk_root];
             let walk_cfg = WalkConfig {
-                hot_metadata: None,
                 roots: &roots,
                 cwd,
                 standard_filters: true,

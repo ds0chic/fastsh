@@ -199,39 +199,74 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
 // Unified `WorkspaceWalk`
 // ============================================================================
 
-/// Request-local intent. Other callers (including quiet content searches and
-/// outline) must not inherit a previous command's hot-tree dispatch policy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HotMetadata {
-    RgFiles,
-    Fd,
+/// A single request's projection, never stored on a cached tree. None means the
+/// ordinary visitor must run (e.g. a non-canonical display key).
+struct FlatListing<'a> {
+    accepts: &'a dyn Fn(&CachedFileEntry) -> bool,
+    separator: char,
+    limit: Option<usize>,
+    rendered: Option<(String, usize)>,
 }
 
-impl HotMetadata {
-    fn for_command(command: &str, args: &[String]) -> Option<Self> {
-        match (command, args) {
-            ("rg", [flag]) if flag == "--files" => Some(Self::RgFiles),
-            ("fd", []) => Some(Self::Fd),
-            _ => None,
+impl FlatListing<'_> {
+    fn render(
+        &self,
+        entries: &[CachedFileEntry],
+        display: &DisplayPrefix,
+        abort: &AtomicBool,
+        visible: impl Fn(&CachedFileEntry) -> bool,
+    ) -> Option<(String, usize)> {
+        let mut keys = Vec::with_capacity(entries.len());
+        {
+            let _permit = WalkPermit::acquire();
+            for entry in entries {
+                if abort.load(Ordering::Relaxed) {
+                    return Some((String::new(), 0));
+                }
+                if !visible(entry) {
+                    continue;
+                }
+                let key = entry.rel_path.trim_start_matches('/');
+                if key.is_empty() || key == "." || entry.file_name.is_empty() {
+                    // Use the original display/filename fallback on the very same hit.
+                    return None;
+                }
+                if (self.accepts)(entry) {
+                    keys.push(key);
+                }
+            }
         }
-    }
 
-    /// Experimental selector: keep the measured trial boundaries, not a
-    /// universal tuning claim. Count cached entries, not just output files.
-    fn inline(self, entries: usize, workers: usize, chunk: usize) -> bool {
-        workers == 1
-            || entries <= chunk
-            || entries <= 1_072
-            || (entries <= 3_184
-                && match self {
-                    Self::RgFiles => workers > 4,
-                    Self::Fd => workers >= 4,
-                })
+        // All display keys have the same prefix, and ties emit identical bytes.
+        // Only output keys are shortened; filters always see the original entry.
+        keys.sort_unstable();
+        let total = keys.len();
+        if let Some(limit) = self.limit {
+            keys.truncate(limit);
+        }
+        let prefix = match display {
+            DisplayPrefix::SameAsCwd => None,
+            DisplayPrefix::UnderCwd(s) | DisplayPrefix::External(s) => Some(s.as_str()),
+        };
+        let overhead = prefix.map_or(0, |p| p.len() + 1) + self.separator.len_utf8();
+        let bytes = keys.iter().map(|s| s.len() + overhead).sum();
+        let mut out = String::with_capacity(bytes);
+        for key in &keys {
+            if abort.load(Ordering::Relaxed) {
+                return Some((String::new(), 0));
+            }
+            if let Some(prefix) = prefix {
+                out.push_str(prefix);
+                out.push('/');
+            }
+            out.push_str(key);
+            out.push(self.separator);
+        }
+        Some((out, total - keys.len()))
     }
 }
 
 pub(crate) struct WalkConfig<'a> {
-    pub hot_metadata: Option<HotMetadata>,
     pub roots: &'a [PathBuf],
     pub cwd: &'a Path,
     pub standard_filters: bool,
@@ -353,6 +388,16 @@ impl WorkspaceWalk {
         files_only: bool,
         include_root_dir: bool,
     ) -> Result<WalkOutcome, String> {
+        Self::collect_files_or_list(cfg, ctx, files_only, include_root_dir, None)
+    }
+
+    fn collect_files_or_list(
+        cfg: &WalkConfig<'_>,
+        ctx: &ExecCtx,
+        files_only: bool,
+        include_root_dir: bool,
+        listing: Option<&mut FlatListing<'_>>,
+    ) -> Result<WalkOutcome, String> {
         let ov_base = Self::override_base(cfg.roots, cfg.cwd);
         let ov = Self::compile_overrides(ov_base, cfg.globs)?;
         let out_entries: Mutex<Vec<WalkedFile>> = Mutex::new(Vec::new());
@@ -364,6 +409,7 @@ impl WorkspaceWalk {
             false,
             files_only,
             include_root_dir,
+            listing,
             Vec::<WalkedFile>::new,
             |local, entry, _bytes| {
                 local.push(entry.to_owned_file());
@@ -394,6 +440,7 @@ impl WorkspaceWalk {
         cache_small_bytes: bool,
         files_only: bool,
         include_root_dir: bool,
+        listing: Option<&mut FlatListing<'_>>,
         init_worker: Init,
         visit: Visit,
         flush_worker: Flush,
@@ -446,13 +493,50 @@ impl WorkspaceWalk {
                 let entries = &tree.entries;
                 let tree_root = tree.root.as_path();
                 if !entries.is_empty() {
+                    let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
+                    let visible = |e: &CachedFileEntry| {
+                        if files_only && !e.is_file {
+                            return false;
+                        }
+                        if ctx.root.is_some()
+                            && e.is_symlink
+                            && ctx
+                                .resolve_path(
+                                    cfg.cwd,
+                                    &e.abs_path.to_string_lossy(),
+                                    PathAccess::Read,
+                                )
+                                .is_err()
+                        {
+                            return false;
+                        }
+                        matches_types(&e.ext_lower, cfg.types)
+                            && ov.is_none_or(|rules| {
+                                Self::override_allows(rules, &e.abs_path, e.is_dir)
+                            })
+                    };
+
+                    // Use this exact hit. A miss or a concurrent build continues through
+                    // the original lead/bypass path without probing the cache twice.
+                    if let Some(listing) = listing {
+                        listing.rendered = listing.render(
+                            entries,
+                            &display_prefix,
+                            &ctx.stats.abort_flag,
+                            visible,
+                        );
+                        if listing.rendered.is_some() {
+                            return Ok(VisitOutcome {
+                                errors: Vec::new(),
+                                skipped_ignored: tree.skipped_ignored,
+                                aborted: ctx.stats.abort_flag.load(Ordering::Relaxed),
+                            });
+                        }
+                    }
                     const STEAL_CHUNK: usize = 16;
                     let _permit = WalkPermit::acquire();
                     let workers = _permit.threads().min(entries.len()).max(1);
                     let next_idx = AtomicUsize::new(0);
-                    // Root-hoisted display formatter resolved ONCE for the entire tree (0 syscalls/entry).
-                    let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
-                    // Both paths run the same chunk loop, checks and one flush per worker.
                     let worker = || {
                         let mut state = init_worker();
                         loop {
@@ -465,28 +549,8 @@ impl WorkspaceWalk {
                                 if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                if files_only && !e.is_file {
+                                if !visible(e) {
                                     continue;
-                                }
-                                if ctx.root.is_some()
-                                    && e.is_symlink
-                                    && ctx
-                                        .resolve_path(
-                                            cfg.cwd,
-                                            &e.abs_path.to_string_lossy(),
-                                            PathAccess::Read,
-                                        )
-                                        .is_err()
-                                {
-                                    continue;
-                                }
-                                if !matches_types(&e.ext_lower, cfg.types) {
-                                    continue;
-                                }
-                                if let Some(ov_ref) = ov {
-                                    if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir) {
-                                        continue;
-                                    }
                                 }
                                 let rel = if !e.rel_path.is_empty() {
                                     display_prefix.format_rel(&e.rel_path)
@@ -511,19 +575,11 @@ impl WorkspaceWalk {
                         }
                         flush_worker(state);
                     };
-                    if cfg
-                        .hot_metadata
-                        .is_some_and(|kind| kind.inline(entries.len(), workers, STEAL_CHUNK))
-                    {
-                        // The synchronous builtin already runs on a blocking thread.
-                        worker();
-                    } else {
-                        std::thread::scope(|scope| {
-                            for _ in 0..workers {
-                                scope.spawn(&worker);
-                            }
-                        });
-                    }
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(&worker);
+                        }
+                    });
                 }
                 return Ok(VisitOutcome {
                     errors: Vec::new(),
@@ -1952,7 +2008,6 @@ pub(super) fn run_search_sync(
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
         let walk_cfg = WalkConfig {
-            hot_metadata: HotMetadata::for_command(cmd_name, args),
             roots: &roots,
             cwd,
             standard_filters: true,
@@ -2120,7 +2175,6 @@ pub(super) fn run_search_sync(
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
     let walk_cfg = WalkConfig {
-        hot_metadata: None,
         roots: &roots,
         cwd,
         standard_filters: is_rg,
@@ -2153,6 +2207,7 @@ pub(super) fn run_search_sync(
         !quiet,
         true,
         true,
+        None,
         || {
             let walk_bin_det = if text_mode {
                 BinaryDetection::none()
@@ -2594,7 +2649,6 @@ fn run_rg_counts(
         }
     } else if !roots.is_empty() {
         let walk_cfg = WalkConfig {
-            hot_metadata: None,
             roots,
             cwd,
             standard_filters: true,
@@ -2623,6 +2677,7 @@ fn run_rg_counts(
             true,
             true,
             true,
+            None,
             || CountsWorkerState {
                 local: vec![0usize; n_pats],
                 seen: vec![false; n_pats],
@@ -2726,9 +2781,25 @@ fn run_rg_files(
     walk_cfg: &WalkConfig<'_>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let outcome = WorkspaceWalk::collect_files(walk_cfg, ctx, true, true).map_err(|e| (2, e))?;
+    let mut listing = FlatListing {
+        accepts: &|_| true,
+        separator: '\n',
+        limit: None,
+        rendered: None,
+    };
+    let outcome =
+        WorkspaceWalk::collect_files_or_list(walk_cfg, ctx, true, true, Some(&mut listing))
+            .map_err(|e| (2, e))?;
     if outcome.aborted {
         return Ok((124, String::new(), String::new()));
+    }
+    emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "--hidden --no-ignore");
+    if let Some((out, _)) = listing.rendered {
+        return Ok((
+            search_exit_code(!out.is_empty(), false, false),
+            out,
+            String::new(),
+        ));
     }
     let mut err_out = String::new();
     for e in outcome.errors {
@@ -2736,7 +2807,6 @@ fn run_rg_files(
     }
     let mut list: Vec<String> = outcome.files.into_iter().map(|f| f.rel_path).collect();
     list.sort();
-    emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "--hidden --no-ignore");
     let code = search_exit_code(!list.is_empty(), false, !err_out.is_empty());
     let mut out = list.join("\n");
     if !out.is_empty() {
@@ -2921,7 +2991,6 @@ pub(super) fn run_fd_sync(
     };
 
     let walk_cfg = WalkConfig {
-        hot_metadata: HotMetadata::for_command("fd", args),
         roots: &roots,
         cwd,
         standard_filters: true,
@@ -2933,8 +3002,47 @@ pub(super) fn run_fd_sync(
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
-    // Filter inside the visit closure so rejected entries never allocate
-    // owned path strings; only matches are pushed.
+    let matches = |target: &str, ext: &str, file: bool, dir: bool, link: bool| {
+        if !types.is_empty()
+            && !types.iter().any(|t| match t {
+                'f' => file,
+                'd' => dir,
+                'l' => link,
+                _ => false,
+            })
+        {
+            return false;
+        }
+        if !exts.is_empty() && (!file || !exts.iter().any(|e| e == ext)) {
+            return false;
+        }
+        if let Some(ref gp) = glob_ov {
+            if !gp.matched(target, false).is_whitelist() {
+                return false;
+            }
+        }
+        regex_matcher
+            .as_ref()
+            .is_none_or(|rm| matches!(rm.is_match(target.as_bytes()), Ok(true)))
+    };
+    let terminator = if null_sep { '\0' } else { '\n' };
+    let mut listing = FlatListing {
+        accepts: &|e| {
+            matches(
+                &e.file_name,
+                &e.ext_lower,
+                e.is_file,
+                e.is_dir,
+                e.is_symlink,
+            )
+        },
+        separator: terminator,
+        limit: max_results,
+        rendered: None,
+    };
+    // Full-path matching must see the rendered prefix. Absolute and grouped
+    // output use different projections and stay on the general path too.
+    let allow_flat = !full_path && !absolute_path && !grouped;
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let outcome = WorkspaceWalk::visit_entries_parallel(
         &walk_cfg,
@@ -2943,43 +3051,22 @@ pub(super) fn run_fd_sync(
         false,
         false,
         false,
+        allow_flat.then_some(&mut listing),
         Vec::<String>::new,
         |local, entry, _bytes| {
-            if !types.is_empty() {
-                let matches_t = types.iter().any(|t| match t {
-                    'f' => entry.is_file,
-                    'd' => entry.is_dir,
-                    'l' => entry.is_symlink,
-                    _ => false,
-                });
-                if !matches_t {
-                    return;
-                }
-            }
-            if !exts.is_empty()
-                && (!entry.is_file || !exts.iter().any(|e| e == entry.ext_lower))
-            {
-                return;
-            }
-            let fname_or_rel: &str = if entry.file_name.is_empty() {
+            let target = if full_path || entry.file_name.is_empty() {
                 entry.rel_path.as_ref()
             } else {
                 entry.file_name
             };
-            let target_str: &str = if full_path {
-                entry.rel_path.as_ref()
-            } else {
-                fname_or_rel
-            };
-            if let Some(ref gp) = glob_ov {
-                if !gp.matched(target_str, false).is_whitelist() {
-                    return;
-                }
-            }
-            if let Some(ref rm) = regex_matcher {
-                if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
-                    return;
-                }
+            if !matches(
+                target,
+                entry.ext_lower,
+                entry.is_file,
+                entry.is_dir,
+                entry.is_symlink,
+            ) {
+                return;
             }
             local.push(if absolute_path {
                 entry.abs_path.to_string_lossy().replace('\\', "/")
@@ -2998,38 +3085,41 @@ pub(super) fn run_fd_sync(
     if outcome.aborted {
         return Ok((124, String::new()));
     }
-    let mut list = matched.into_inner().unwrap_or_default();
-
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
-    list.sort();
-    let more = if let Some(limit) = max_results {
-        let more = list.len().saturating_sub(limit);
-        list.truncate(limit);
-        more
+    let (mut out, more) = if let Some(rendered) = listing.rendered {
+        rendered
     } else {
-        0
-    };
-    let terminator = if null_sep { '\0' } else { '\n' };
-    let mut out = if grouped && !null_sep {
-        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
-            std::collections::BTreeMap::new();
-        for path in &list {
-            let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
-            groups.entry(dir).or_default().push(file);
+        let mut list = matched.into_inner().unwrap_or_default();
+        list.sort();
+        let more = if let Some(limit) = max_results {
+            let more = list.len().saturating_sub(limit);
+            list.truncate(limit);
+            more
+        } else {
+            0
+        };
+        let mut out = if grouped && !null_sep {
+            let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+                std::collections::BTreeMap::new();
+            for path in &list {
+                let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+                groups.entry(dir).or_default().push(file);
+            }
+            let mut out = String::new();
+            for (dir, files) in groups {
+                let _ = writeln!(out, "{dir}/: {}", files.join(", "));
+            }
+            out
+        } else if null_sep {
+            list.join("\0")
+        } else {
+            list.join("\n")
+        };
+        if !out.is_empty() && !out.ends_with(terminator) {
+            out.push(terminator);
         }
-        let mut out = String::new();
-        for (dir, files) in groups {
-            let _ = writeln!(out, "{dir}/: {}", files.join(", "));
-        }
-        out
-    } else if null_sep {
-        list.join("\0")
-    } else {
-        list.join("\n")
+        (out, more)
     };
-    if !out.is_empty() && !out.ends_with(terminator) {
-        out.push(terminator);
-    }
     if more > 0 && limit_won {
         if null_sep {
             let _ = write!(out, "... (+{more} more)\0");
@@ -3436,38 +3526,110 @@ pub(super) fn run_find_sync(
 const _: Option<NoError> = None;
 
 #[cfg(test)]
-mod hot_metadata_tests {
-    use super::HotMetadata::{self, Fd, RgFiles};
+mod flat_listing_tests {
+    use super::*;
 
-    #[test]
-    fn only_plain_metadata_commands_opt_in() {
-        let policy = |cmd: &str, args: &[&str]| {
-            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-            HotMetadata::for_command(cmd, &args)
-        };
-        assert_eq!(policy("fd", &[]), Some(Fd));
-        assert_eq!(policy("rg", &["--files"]), Some(RgFiles));
-        assert_eq!(policy("rg", &["-q", "needle"]), None);
-        assert_eq!(policy("rg", &["needle"]), None);
-        assert_eq!(policy("rg", &["--files", "."]), None);
-        assert_eq!(policy("rg", &["--files", "--hidden"]), None);
-        assert_eq!(policy("grep", &["--files"]), None);
-        assert_eq!(policy("fd", &["-t", "f"]), None);
-        assert_eq!(policy("fd", &["."]), None);
-        assert_eq!(policy("outline", &[]), None);
+    fn entry(rel: &str) -> CachedFileEntry {
+        CachedFileEntry {
+            abs_path: PathBuf::from(rel),
+            rel_path: rel.to_owned(),
+            file_name: rel.rsplit('/').next().unwrap().to_owned(),
+            ext_lower: "rs".into(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        }
     }
 
     #[test]
-    fn selector_respects_entry_and_worker_boundaries() {
-        for workers in 1..=16 {
-            for mode in [Fd, RgFiles] {
-                assert!(mode.inline(16, workers, 16));
-                assert!(mode.inline(1_072, workers, 16));
-                let mid = workers == 1 || workers >= if mode == Fd { 4 } else { 5 };
-                assert_eq!(mode.inline(1_073, workers, 16), mid);
-                assert_eq!(mode.inline(3_184, workers, 16), mid);
-                assert_eq!(mode.inline(3_185, workers, 16), workers == 1);
+    fn borrowed_keys_match_formatted_stable_sort_and_limits() {
+        let entries = [
+            "z/x.rs",
+            "naïve.rs",
+            "a.rs",
+            "/a.rs",
+            "目录/b.rs",
+            "a/foo.rs",
+        ]
+        .map(entry);
+        for display in [
+            DisplayPrefix::SameAsCwd,
+            DisplayPrefix::UnderCwd("src/sub".into()),
+            DisplayPrefix::External("C:/other".into()),
+            DisplayPrefix::External("D:".into()),
+        ] {
+            for separator in ['\n', '\0'] {
+                for limit in [None, Some(0), Some(1), Some(2), Some(100)] {
+                    let listing = FlatListing {
+                        accepts: &|e| e.file_name != "x.rs",
+                        separator,
+                        limit,
+                        rendered: None,
+                    };
+                    let mut expected: Vec<_> = entries
+                        .iter()
+                        .filter(|e| (listing.accepts)(e))
+                        .map(|e| display.format_rel(&e.rel_path).into_owned())
+                        .collect();
+                    expected.sort();
+                    let n = expected.len();
+                    expected.truncate(limit.unwrap_or(n));
+                    let mut body = expected.join(&separator.to_string());
+                    if !body.is_empty() {
+                        body.push(separator);
+                    }
+                    let result =
+                        listing.render(&entries, &display, &AtomicBool::new(false), |_| true);
+                    assert_eq!(result, Some((body, n - expected.len())));
+                }
             }
         }
+    }
+
+    #[test]
+    fn unusual_keys_defer_to_original_visitor_and_abort_never_returns_partial_data() {
+        let listing = FlatListing {
+            accepts: &|_| true,
+            separator: '\n',
+            limit: None,
+            rendered: None,
+        };
+        let abort = AtomicBool::new(false);
+        let display = DisplayPrefix::SameAsCwd;
+        for key in ["", ".", "/", "/."] {
+            assert!(listing
+                .render(&[entry(key)], &display, &abort, |_| true)
+                .is_none());
+        }
+        let mut missing_name = entry("file");
+        missing_name.file_name.clear();
+        assert!(listing
+            .render(&[missing_name], &display, &abort, |_| true)
+            .is_none());
+        assert_eq!(
+            listing.render(&[], &display, &abort, |_| true),
+            Some((String::new(), 0))
+        );
+        let result = listing.render(&[entry("a"), entry("b")], &display, &abort, |_| {
+            abort.store(true, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(result, Some((String::new(), 0)));
+    }
+
+    #[test]
+    fn cancelled_metadata_commands_report_timeout() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+        let cwd = std::env::current_dir().unwrap();
+        let fd = run_fd_sync(&[], &cwd, &ctx).unwrap();
+        assert_eq!(fd, (124, String::new()));
+        let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, &ctx).unwrap();
+        assert_eq!(rg, (124, String::new(), String::new()));
     }
 }
