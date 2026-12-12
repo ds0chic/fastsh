@@ -58,15 +58,63 @@ impl Drop for DependencyFile {
     }
 }
 
-/// Match a complete Windows environment name, not FILE_a inside FILE_aa.
-/// This also covers braced expansions, printenv and native %FILE_a% callers.
+fn variable_delimiter(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '_'
+}
+
+/// Generate files conservatively so native programs can read the environment.
 fn references_file(cmd: &str, id: &str) -> bool {
-    cmd.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| {
-            word.len() == 5 + id.len()
-                && word[..5].eq_ignore_ascii_case("FILE_")
-                && word[5..].eq_ignore_ascii_case(id)
-        })
+    cmd.split(variable_delimiter).any(|word| {
+        word.len() == 5 + id.len()
+            && word[..5].eq_ignore_ascii_case("FILE_")
+            && word[5..].eq_ignore_ascii_case(id)
+    })
+}
+
+/// A failed save is not grounds to skip a literal filename or quoted text.
+/// Recognize explicit expansions and simple printenv lookups, not dynamic commands.
+fn needs_file(cmd: &str, id: &str) -> bool {
+    let key = format!("FILE_{id}");
+    let mut words = cmd.split_ascii_whitespace();
+    if words
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("printenv"))
+        && words
+            .take_while(|s| !s.contains([';', '|', '&', '#']))
+            .any(|s| s.trim_matches(['\'', '"']).eq_ignore_ascii_case(&key))
+    {
+        return true;
+    }
+    let mut chars = cmd.char_indices();
+    let mut double_quoted = false;
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '"' => double_quoted = !double_quoted,
+            '\'' if !double_quoted => {
+                chars.find(|&(_, c)| c == '\'');
+            }
+            '#' if !double_quoted && (i == 0 || cmd.as_bytes()[i - 1].is_ascii_whitespace()) => {
+                chars.find(|&(_, c)| c == '\n');
+            }
+            '$' | '%' => {
+                let rest = chars.as_str();
+                let (name, end) = match ch {
+                    '%' => (rest, "%"),
+                    _ if rest.starts_with('{') => (&rest[1..], "}"),
+                    _ => (rest, ""),
+                };
+                let word = name.split(variable_delimiter).next().unwrap_or_default();
+                if word.eq_ignore_ascii_case(&key) && name[word.len()..].starts_with(end) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// OUT_<id> receives a trimmed UTF-8 prefix, not a copy of the full file payload.
@@ -130,7 +178,7 @@ fn resolve_ready_deps(
                         dep_allowed_files.push(path.clone());
                     }
                 }
-                DependencyFile::Failed(reason) if references_file(&job.cmd, dep_id) => {
+                DependencyFile::Failed(reason) if needs_file(&job.cmd, dep_id) => {
                     return DepResolution::Skip(format!(
                         "skipped: FILE_{dep_id} unavailable: {reason}"
                     ));
@@ -512,6 +560,7 @@ mod tests {
             "printenv FILE_a",
         ] {
             assert!(references_file(cmd, "a"), "{cmd}");
+            assert!(needs_file(cmd, "a"), "{cmd}");
         }
         for cmd in [
             "cat $FILE_aa",
@@ -520,6 +569,7 @@ mod tests {
             "echo PROFILE_a",
         ] {
             assert!(!references_file(cmd, "a"), "{cmd}");
+            assert!(!needs_file(cmd, "a"), "{cmd}");
         }
     }
 
@@ -540,10 +590,31 @@ mod tests {
             after_any: vec![],
         };
         for _ in 0..2 {
-            assert!(matches!(
-                resolve_ready_deps(&job, &ids, &states),
-                DepResolution::Skip(msg) if msg.contains("FILE_a") && msg.contains("disk full")
-            ));
+            for cmd in [r#"cat "$FILE_a""#, "cat ${file_a}", "printenv 'FILE_a'"] {
+                job.cmd = cmd.into();
+                assert!(matches!(
+                    resolve_ready_deps(&job, &ids, &states),
+                    DepResolution::Skip(msg) if msg.contains("FILE_a") && msg.contains("disk full")
+                ));
+            }
+            for cmd in [
+                "echo 'FILE_a'",
+                "cat FILE_a.txt",
+                "echo '$FILE_a'",
+                r"echo \$FILE_a",
+                "echo ok # $FILE_a",
+                "echo $OUT_a",
+                "cat $FILE_aa",
+            ] {
+                job.cmd = cmd.into();
+                assert!(
+                    matches!(
+                        resolve_ready_deps(&job, &ids, &states),
+                        DepResolution::Ready { .. }
+                    ),
+                    "{cmd}"
+                );
+            }
             std::mem::swap(&mut job.after, &mut job.after_any);
         }
         job.cmd = "echo $OUT_a".into();
