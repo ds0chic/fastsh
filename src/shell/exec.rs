@@ -31,6 +31,7 @@ use crate::builtins_text::{
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
+use crate::capture::{CappedWriter, MAX_PIPE_CAPTURE_BYTES};
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
@@ -5384,10 +5385,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle =
-                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
-                let stderr_handle =
-                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                let stdout_handle = pipe_to_capped_vec_handle(stdout_r, MAX_PIPE_CAPTURE_BYTES);
+                let stderr_handle = pipe_to_capped_vec_handle(stderr_r, MAX_PIPE_CAPTURE_BYTES);
 
                 let user_timed_out = Arc::new(AtomicBool::new(false));
                 let user_cancelled = Arc::new(AtomicBool::new(false));
@@ -5717,52 +5716,6 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
-/// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
-/// first `cap` bytes and silently discards the rest, always reporting full
-/// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
-/// deadlock, no spurious `BrokenPipe`).
-struct CappedWriter {
-    buf: Vec<u8>,
-    cap: usize,
-    truncated: bool,
-}
-
-impl CappedWriter {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            cap,
-            truncated: false,
-        }
-    }
-
-    fn into_vec(mut self) -> Vec<u8> {
-        if self.truncated {
-            runner_win::trim_truncated_utf8_tail(&mut self.buf);
-        }
-        self.buf
-    }
-}
-
-impl std::io::Write for CappedWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let take = if self.buf.len() < self.cap {
-            data.len().min(self.cap - self.buf.len())
-        } else {
-            0
-        };
-        if take < data.len() {
-            self.truncated = true;
-        }
-        self.buf.extend_from_slice(&data[..take]);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn pipe_to_capped_vec_handle(
     reader: ShellPipeReader,
     cap: usize,
@@ -5799,8 +5752,8 @@ fn run_captured_writers<F>(ctx: &ExecCtx, f: F) -> (i32, String, String)
 where
     F: FnOnce(&mut CappedWriter, &mut CappedWriter) -> i32,
 {
-    let mut out_w = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
-    let mut err_w = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+    let mut out_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
+    let mut err_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
     let code = f(&mut out_w, &mut err_w);
     decode_captured(ctx, code, out_w.into_vec(), err_w.into_vec())
 }

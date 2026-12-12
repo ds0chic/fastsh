@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
+pub use batch::run_batch;
+pub(crate) use batch::run_batch_borrowed;
 #[allow(unused_imports)]
-pub use batch::run_batch_with_opts;
+pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel, run_batch_with_root};
 pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
@@ -153,56 +154,8 @@ pub struct RunOutput {
 }
 
 impl RunOutput {
-    pub fn timing_footer(&self) -> String {
-        let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
-            format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
-        } else {
-            format!("{}ms", self.elapsed_ms)
-        };
-        let label = match (&self.web_tag, self.used_builtin, self.used_external) {
-            (Some(tag), _, false) => tag.clone(),
-            (_, _, false) => "built-in".to_string(),
-            (_, false, true) => "external".to_string(),
-            (_, true, true) => "mixed".to_string(),
-        };
-        let mut parts = vec![time_str, label];
-        if self.reaped_helpers == 1 {
-            parts.push("closed 1 background helper".to_string());
-        } else if self.reaped_helpers > 1 {
-            parts.push(format!("closed {} background helpers", self.reaped_helpers));
-        }
-        if let Some(ref h) = self.hint {
-            if !h.is_empty() {
-                parts.push(h.clone());
-            }
-        }
-        if self.timed_out {
-            parts.push("timed out".to_string());
-        } else if self.exit_code != 0 {
-            parts.push(format!("exit {}", self.exit_code));
-        }
-        format!("[{}]", parts.join(" · "))
-    }
-
-    pub fn format_output(&self) -> String {
-        let mut out = String::new();
-        if !self.stdout.is_empty() {
-            out.push_str(&self.stdout);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !out.is_empty() {
-                out.push_str("[stderr]\n");
-            }
-            out.push_str(&self.stderr);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str(&self.timing_footer());
-        out
+    pub(crate) fn failed(&self) -> bool {
+        self.exit_code != 0 || self.timed_out
     }
 }
 
@@ -222,57 +175,6 @@ pub struct BatchJob {
 pub struct BatchOutput {
     pub results: Vec<Result<RunOutput, String>>,
     pub total_elapsed_ms: u128,
-}
-
-impl BatchOutput {
-    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
-        let mut out = String::new();
-        let mut builtin_count = 0usize;
-        let mut external_count = 0usize;
-        let mut error_count = 0usize;
-
-        for (i, (job, res)) in cmds.iter().zip(self.results.iter()).enumerate() {
-            if i > 0 {
-                out.push_str("\n\n");
-            }
-            out.push_str(&format!("=== [{}] {} ===\n", i + 1, job.cmd));
-            match res {
-                Ok(run) => {
-                    if run.used_external {
-                        external_count += 1;
-                    } else {
-                        builtin_count += 1;
-                    }
-                    if run.exit_code != 0 || run.timed_out {
-                        error_count += 1;
-                    }
-                    out.push_str(&run.format_output());
-                }
-                Err(err) => {
-                    error_count += 1;
-                    out.push_str(&format!("error: {err}\n[0ms · error]"));
-                }
-            }
-        }
-
-        let total = self.results.len();
-        let mut footer_parts = vec![
-            format!("{}ms", self.total_elapsed_ms),
-            format!("{total} jobs"),
-        ];
-        if external_count == 0 {
-            footer_parts.push(format!("{builtin_count} built-in"));
-        } else if builtin_count == 0 {
-            footer_parts.push(format!("{external_count} external"));
-        } else {
-            footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
-        }
-        if error_count > 0 {
-            footer_parts.push(format!("{error_count} failed"));
-        }
-        out.push_str(&format!("\n\n[{}]", footer_parts.join(" · ")));
-        out
-    }
 }
 
 #[cfg(test)]
@@ -4030,7 +3932,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fastsh_cap_capture_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let cap = crate::runner_win::MAX_PIPE_CAPTURE_BYTES;
+        let cap = crate::capture::MAX_PIPE_CAPTURE_BYTES;
         let big_len = 18 * 1024 * 1024 + 1;
         {
             let mut f = fs::File::create(base.join("big.txt")).unwrap();

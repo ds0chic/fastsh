@@ -3,6 +3,7 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod capture;
 mod diff;
 mod digest;
 mod encoding;
@@ -470,9 +471,9 @@ impl FastshMcp {
                     web_cached_hits: 0,
                 };
                 let measured = output::FormattedOutput {
-                    text: msg.clone(),
-                    raw_bytes: err_out.stderr.len(),
                     sent_bytes: msg.len(),
+                    text: msg,
+                    raw_bytes: err_out.stderr.len(),
                     spilled: false,
                 };
                 let ev = metrics::build_run_event(
@@ -484,7 +485,9 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    measured.text,
+                )]))
             }
         }
     }
@@ -531,8 +534,8 @@ impl FastshMcp {
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let batch_out = shell::run_batch_with_opts_cancel(
-            jobs.clone(),
+        let batch_out = shell::run_batch_borrowed(
+            &jobs,
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
@@ -1029,14 +1032,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = batch_out.format_output(&jobs);
-            let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: formatted_text.len(),
-                sent_bytes: formatted_text.len(),
-                spilled: false,
-            };
+            let batch_out = shell::run_batch_borrowed(
+                &jobs,
+                max_concurrency,
+                resolved_root.as_deref(),
+                false,
+                None,
+            )
+            .await;
+            let measured = output::FormattedOutput::verbatim(batch_out.format_output(&jobs));
             metrics::record_event(&metrics::build_batch_event(
                 "cli",
                 "batch",
@@ -1044,7 +1048,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &batch_out,
                 &measured,
             ));
-            println!("{formatted_text}");
+            println!("{}", measured.text);
             let mut exit_code = 0i32;
             for r in &batch_out.results {
                 match r {

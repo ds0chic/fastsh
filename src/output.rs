@@ -1,3 +1,6 @@
+mod batch;
+mod layout;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -7,6 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::digest::{self, JumpHint};
 use crate::shell::{BatchJob, BatchOutput, RunOutput, SourceRef};
 use crate::web;
+
+pub use batch::format_budgeted_batch_measured_opt;
+pub(crate) use layout::StreamBody;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
@@ -166,7 +172,7 @@ pub fn strip_ansi(input: &str) -> String {
 /// Cow variant: borrows the input unchanged when it contains no ESC byte,
 /// so the common plain-text path avoids a full copy.
 pub fn strip_ansi_cow(input: &str) -> std::borrow::Cow<'_, str> {
-    if !input.as_bytes().contains(&0x1b) {
+    if memchr::memchr(0x1b, input.as_bytes()).is_none() {
         return std::borrow::Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
@@ -1673,171 +1679,6 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StreamBody<'a> {
-    pub stdout: std::borrow::Cow<'a, str>,
-    pub stderr: std::borrow::Cow<'a, str>,
-}
-
-pub(crate) struct CountingWriter<W: Write> {
-    inner: W,
-    count: usize,
-}
-
-impl<W: Write> Write for CountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.count = self.count.saturating_add(n);
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl<'a> StreamBody<'a> {
-    pub(crate) fn from_run_for_codec(
-        out: &'a RunOutput,
-        compact: bool,
-        codec: &OutputCodec,
-    ) -> Self {
-        let fold_stdout = compact && !codec.is_exact();
-        let clean_stream = |raw: &'a str, do_fold: bool| -> std::borrow::Cow<'a, str> {
-            if raw.is_empty() {
-                return std::borrow::Cow::Borrowed("");
-            }
-            let cleaned = strip_ansi_cow(raw);
-            if do_fold {
-                std::borrow::Cow::Owned(fold_compact(&cleaned))
-            } else {
-                cleaned
-            }
-        };
-        Self {
-            stdout: clean_stream(&out.stdout, fold_stdout),
-            stderr: clean_stream(&out.stderr, compact),
-        }
-    }
-
-    pub(crate) fn from_error(err: &str) -> Self {
-        Self {
-            stdout: std::borrow::Cow::Owned(format!("{err}\n")),
-            stderr: std::borrow::Cow::Borrowed(""),
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.stdout.is_empty() && self.stderr.is_empty()
-    }
-
-    pub(crate) fn has_both_streams(&self) -> bool {
-        !self.stdout.is_empty() && !self.stderr.is_empty()
-    }
-
-    pub(crate) fn ends_with_newline(&self) -> bool {
-        !self.is_empty()
-    }
-
-    pub(crate) fn combined_len(&self) -> usize {
-        let mut len = 0usize;
-        if !self.stdout.is_empty() {
-            len += self.stdout.len();
-            if !self.stdout.ends_with('\n') {
-                len += 1;
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !self.stdout.is_empty() {
-                len += "[stderr]\n".len();
-            }
-            len += self.stderr.len();
-            if !self.stderr.ends_with('\n') {
-                len += 1;
-            }
-        }
-        len
-    }
-
-    pub(crate) fn push_combined_into(&self, out: &mut String) -> usize {
-        let mut lines = 0usize;
-        if !self.stdout.is_empty() {
-            out.push_str(&self.stdout);
-            lines += self.stdout.bytes().filter(|&b| b == b'\n').count();
-            if !self.stdout.ends_with('\n') {
-                out.push('\n');
-                lines += 1;
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !self.stdout.is_empty() {
-                out.push_str("[stderr]\n");
-                lines += 1;
-            }
-            out.push_str(&self.stderr);
-            lines += self.stderr.bytes().filter(|&b| b == b'\n').count();
-            if !self.stderr.ends_with('\n') {
-                out.push('\n');
-                lines += 1;
-            }
-        }
-        lines
-    }
-
-    pub(crate) fn write_combined_to<W: Write + ?Sized>(
-        &self,
-        out: &mut W,
-    ) -> Result<usize, std::io::Error> {
-        let mut lines = 0usize;
-        if !self.stdout.is_empty() {
-            out.write_all(self.stdout.as_bytes())?;
-            lines += self.stdout.bytes().filter(|&b| b == b'\n').count();
-            if !self.stdout.ends_with('\n') {
-                out.write_all(b"\n")?;
-                lines += 1;
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !self.stdout.is_empty() {
-                out.write_all(b"[stderr]\n")?;
-                lines += 1;
-            }
-            out.write_all(self.stderr.as_bytes())?;
-            lines += self.stderr.bytes().filter(|&b| b == b'\n').count();
-            if !self.stderr.ends_with('\n') {
-                out.write_all(b"\n")?;
-                lines += 1;
-            }
-        }
-        Ok(lines)
-    }
-
-    pub(crate) fn combined_line_count(&self) -> usize {
-        let mut lines = 0usize;
-        if !self.stdout.is_empty() {
-            lines += self.stdout.bytes().filter(|&b| b == b'\n').count();
-            if !self.stdout.ends_with('\n') {
-                lines += 1;
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !self.stdout.is_empty() {
-                lines += 1;
-            }
-            lines += self.stderr.bytes().filter(|&b| b == b'\n').count();
-            if !self.stderr.ends_with('\n') {
-                lines += 1;
-            }
-        }
-        lines
-    }
-
-    pub(crate) fn render_combined(&self) -> String {
-        let mut out = String::with_capacity(self.combined_len());
-        self.push_combined_into(&mut out);
-        out
-    }
-}
-
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
@@ -1875,6 +1716,17 @@ pub struct FormattedOutput {
     pub raw_bytes: usize,
     pub sent_bytes: usize,
     pub spilled: bool,
+}
+
+impl FormattedOutput {
+    pub(crate) fn verbatim(text: String) -> Self {
+        Self {
+            raw_bytes: text.len(),
+            sent_bytes: text.len(),
+            text,
+            spilled: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1919,23 +1771,13 @@ pub fn format_capped_run_measured_for_cmd_opt(
     let compact = resolve_compact_for_codec(compact, &codec);
     let streams = StreamBody::from_run_for_codec(out, compact, &codec);
     let timing_footer = out.timing_footer();
-    let body_len = streams.combined_len();
-    let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
-    let raw_bytes = body_len + sep_len + timing_footer.len();
+    let raw_bytes = streams.combined_len() + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let mut text = streams.render_combined();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
+        let mut text = String::with_capacity(raw_bytes);
+        streams.push_combined_into(&mut text);
         text.push_str(&timing_footer);
-        let sent_bytes = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes,
-            sent_bytes,
-            spilled: false,
-        };
+        return FormattedOutput::verbatim(text);
     }
 
     let is_web_source = out.source_ref.is_some();
@@ -3001,10 +2843,7 @@ fn digest_for_run_with_codec(
         let body = streams.render_combined();
         render_source_ref(src, &body, body_budget)
     } else {
-        let hint = match save_overflow_file_with_writer(|w| {
-            streams.write_combined_to(w)?;
-            Ok(())
-        }) {
+        let hint = match save_overflow_file_with_writer(|w| streams.write_combined_to(w)) {
             Ok(p) => JumpHint::SpillFile {
                 path: p.display().to_string(),
                 is_batch: false,
@@ -3024,8 +2863,7 @@ fn digest_for_run_with_codec(
             }
             rendered
         } else {
-            let exit_failed = out.exit_code != 0 || out.timed_out;
-            digest_local_output_with_codec(streams, codec, exit_failed, body_budget, 0, &hint)
+            digest_local_output_with_codec(streams, codec, out.failed(), body_budget, 0, &hint)
         }
     };
     let mode = if codec.is_exact() {
@@ -3061,311 +2899,6 @@ pub fn format_budgeted_batch_measured(
     format_budgeted_batch_measured_opt(batch, jobs, total_budget, Some(compact))
 }
 
-pub fn format_budgeted_batch_measured_opt(
-    batch: &BatchOutput,
-    jobs: &[BatchJob],
-    total_budget: usize,
-    compact: Option<bool>,
-) -> FormattedOutput {
-    let codecs: Vec<OutputCodec> = jobs
-        .iter()
-        .map(|j| classify_command_codec(&j.cmd))
-        .collect();
-    let mut headers = Vec::with_capacity(jobs.len());
-    let mut streams_list: Vec<StreamBody> = Vec::with_capacity(jobs.len());
-    let mut footers = Vec::with_capacity(jobs.len());
-    let mut src_refs: Vec<Option<&SourceRef>> = Vec::with_capacity(jobs.len());
-    let mut exit_failed_flags: Vec<bool> = Vec::with_capacity(jobs.len());
-
-    let mut builtin_count = 0usize;
-    let mut external_count = 0usize;
-    let mut error_count = 0usize;
-    let mut skipped_count = 0usize;
-
-    let build_headers = |limit: usize| -> Vec<String> {
-        jobs.iter()
-            .enumerate()
-            .map(|(i, job)| {
-                let short_cmd = truncate_cmd_header(&job.cmd, limit);
-                match &job.id {
-                    Some(id) => format!("=== [{} · {id}] {short_cmd} ===\n", i + 1),
-                    None => format!("=== [{}] {short_cmd} ===\n", i + 1),
-                }
-            })
-            .collect()
-    };
-    headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
-
-    for (idx, res) in batch.results.iter().enumerate() {
-        let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
-        match res {
-            Ok(run) => {
-                if run.used_external {
-                    external_count += 1;
-                } else {
-                    builtin_count += 1;
-                }
-                let failed = run.exit_code != 0 || run.timed_out;
-                if failed {
-                    error_count += 1;
-                }
-                exit_failed_flags.push(failed);
-                let job_compact = resolve_compact_for_codec(compact, codec);
-                streams_list.push(StreamBody::from_run_for_codec(run, job_compact, codec));
-                footers.push(run.timing_footer());
-                src_refs.push(run.source_ref.as_ref());
-            }
-            Err(err) => {
-                error_count += 1;
-                if err.starts_with("skipped:") {
-                    skipped_count += 1;
-                }
-                exit_failed_flags.push(true);
-                streams_list.push(StreamBody::from_error(err));
-                footers.push("[0ms · error]".to_string());
-                src_refs.push(None);
-            }
-        }
-    }
-
-    let total = batch.results.len();
-    let mut footer_parts = vec![
-        format!("{}ms", batch.total_elapsed_ms),
-        format!("{total} jobs"),
-    ];
-    if external_count == 0 {
-        footer_parts.push(format!("{builtin_count} built-in"));
-    } else if builtin_count == 0 {
-        footer_parts.push(format!("{external_count} external"));
-    } else {
-        footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
-    }
-    if error_count > 0 {
-        footer_parts.push(format!("{error_count} failed"));
-    }
-    if skipped_count > 0 {
-        footer_parts.push(format!("{skipped_count} skipped"));
-    }
-    let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
-
-    let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
-    let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len() + 1).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
-        + batch_footer.len();
-
-    let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
-        let mut out = String::new();
-        for i in 0..jobs.len() {
-            if i > 0 {
-                out.push_str("\n\n");
-            }
-            out.push_str(&hdrs[i]);
-            let b = &cur_bodies[i];
-            if !b.is_empty() {
-                out.push_str(b);
-                if !b.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            out.push_str(&footers[i]);
-        }
-        out.push_str(&batch_footer);
-        if let Some(note) = extra_note {
-            out.push('\n');
-            out.push_str(note);
-        }
-        out
-    };
-
-    if total_budget == 0 || raw_len <= total_budget {
-        let mut text = String::with_capacity(raw_len);
-        for i in 0..jobs.len() {
-            if i > 0 {
-                text.push_str("\n\n");
-            }
-            text.push_str(&headers[i]);
-            streams_list[i].push_combined_into(&mut text);
-            text.push_str(&footers[i]);
-        }
-        text.push_str(&batch_footer);
-        let len = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes: len,
-            sent_bytes: len,
-            spilled: false,
-        };
-    }
-
-    // Record exact 0-based line offset for each job body, then stream the raw
-    // output straight to the spill file (no full-body render copy).
-    let mut job_line_offsets = Vec::with_capacity(jobs.len());
-    let mut cur_lines = 0usize;
-    for i in 0..jobs.len() {
-        if i > 0 {
-            cur_lines += 2;
-        }
-        cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
-        job_line_offsets.push(cur_lines);
-        cur_lines += streams_list[i].combined_line_count();
-        cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
-    }
-
-    let expected_raw_full_bytes = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
-        + batch_footer.len();
-    let mut raw_full_bytes = 0usize;
-    let spill_path = save_overflow_file_with_writer(|w| {
-        let mut cw = CountingWriter { inner: w, count: 0 };
-        for i in 0..jobs.len() {
-            if i > 0 {
-                cw.write_all(b"\n\n")?;
-            }
-            cw.write_all(headers[i].as_bytes())?;
-            streams_list[i].write_combined_to(&mut cw)?;
-            cw.write_all(footers[i].as_bytes())?;
-        }
-        cw.write_all(batch_footer.as_bytes())?;
-        raw_full_bytes = cw.count;
-        Ok(())
-    });
-    if raw_full_bytes == 0 {
-        raw_full_bytes = expected_raw_full_bytes;
-    }
-    let (spill_path_str, spill_note) = match &spill_path {
-        Ok(p) => {
-            let s = p.display().to_string();
-            (Some(s.clone()), format!("full batch saved to: {s}"))
-        }
-        Err(e) => (None, format!("failed to save batch: {e}")),
-    };
-    let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
-
-    let calc_fixed_overhead = |hdrs: &[String]| -> usize {
-        hdrs.iter().map(|h| h.len()).sum::<usize>()
-            + footers.iter().map(|f| f.len() + 1).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
-            + batch_footer.len()
-            + footer_hint.len()
-            + 8
-    };
-
-    let mut fixed_overhead = calc_fixed_overhead(&headers);
-    if fixed_overhead.saturating_mul(2) > total_budget && jobs.len() >= 8 {
-        headers = build_headers(COMPACT_CMD_HEADER_CHARS);
-        fixed_overhead = calc_fixed_overhead(&headers);
-    }
-
-    let body_budget = total_budget.saturating_sub(fixed_overhead);
-
-    // Two-pass water-filling allocation so short outputs never lose bytes to one huge job
-    let mut alloc = vec![None::<usize>; jobs.len()];
-    let mut rem_budget = body_budget;
-    let mut remaining = jobs.len();
-
-    loop {
-        if remaining == 0 {
-            break;
-        }
-        let fair_share = rem_budget / remaining;
-        let mut changed = false;
-        for i in 0..jobs.len() {
-            if alloc[i].is_none() && body_lens[i] <= fair_share {
-                alloc[i] = Some(body_lens[i]);
-                rem_budget = rem_budget.saturating_sub(body_lens[i]);
-                remaining -= 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let capped_bodies: Vec<String> = match rem_budget.checked_div(remaining) {
-        None => streams_list.iter().map(|s| s.render_combined()).collect(),
-        Some(share) => streams_list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if alloc[i].is_some() || body_lens[i] <= share {
-                    s.render_combined()
-                } else if share == 0 {
-                    String::new()
-                } else if let Some(src) = src_refs[i] {
-                    let body = s.render_combined();
-                    render_source_ref(src, &body, share)
-                } else {
-                    let hint = match &spill_path_str {
-                        Some(p) => JumpHint::SpillFile {
-                            path: p.clone(),
-                            is_batch: true,
-                        },
-                        None => JumpHint::None,
-                    };
-                    digest_local_output_with_codec(
-                        s,
-                        codecs.get(i).unwrap_or(&OutputCodec::Auto),
-                        exit_failed_flags[i],
-                        share,
-                        job_line_offsets[i],
-                        &hint,
-                    )
-                }
-            })
-            .collect(),
-    };
-
-    let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
-    if assembled.len() <= total_budget {
-        let sent_bytes = assembled.len();
-        return FormattedOutput {
-            text: assembled,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
-    }
-
-    // Tight budget fallback: preserve short jobs (alloc[i].is_some()) and only shrink oversized bodies
-    let compacted_bodies: Vec<String> = capped_bodies
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| {
-            if alloc[i].is_some() && b.len() <= 256 {
-                b
-            } else if b.len() > 128 {
-                truncate_head_tail_strict(&b, 128, "")
-            } else {
-                b
-            }
-        })
-        .collect();
-    let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
-    if retry.len() <= total_budget {
-        let sent_bytes = retry.len();
-        return FormattedOutput {
-            text: retry,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
-    }
-    let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
-    let sent_bytes = text.len();
-    FormattedOutput {
-        text,
-        raw_bytes: raw_full_bytes,
-        sent_bytes,
-        spilled: true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3389,6 +2922,129 @@ mod tests {
             web_hits: 0,
             web_cached_hits: 0,
         }
+    }
+
+    #[test]
+    fn stream_layout_agrees_for_memory_spill_lengths_and_offsets() {
+        for (stdout, stderr, expected) in [
+            ("", "", ""),
+            ("ok", "", "ok\n"),
+            ("", "warn", "warn\n"),
+            ("a\r\n", "b\n", "a\r\n[stderr]\nb\n"),
+            ("α\nβ", "日", "α\nβ\n[stderr]\n日\n"),
+            ("\n", "\n\n", "\n[stderr]\n\n\n"),
+        ] {
+            let mut run = mk_run(stdout);
+            run.stderr = stderr.into();
+            let body = StreamBody::from_run_for_codec(&run, false, &OutputCodec::Auto);
+            let mut spill = Vec::new();
+            body.write_combined_to(&mut spill).unwrap();
+            assert_eq!(spill, expected.as_bytes());
+            assert_eq!(body.render_combined(), expected);
+            assert_eq!(run.format_output(), format!("{expected}[5ms · built-in]"));
+            assert_eq!(body.combined_len(), expected.len());
+            assert_eq!(body.combined_line_count(), expected.matches('\n').count());
+        }
+    }
+
+    #[test]
+    fn footer_preserves_web_precision_hint_and_timeout_precedence() {
+        let mut run = mk_run("");
+        run.elapsed_us = 420;
+        run.elapsed_ms = 0;
+        run.web_tag = Some("cached".into());
+        run.hint = Some("hint".into());
+        run.reaped_helpers = 1;
+        run.exit_code = 23;
+        assert_eq!(
+            run.timing_footer(),
+            "[0.4ms · cached · closed 1 background helper · hint · exit 23]"
+        );
+        run.used_external = true;
+        run.timed_out = true;
+        run.reaped_helpers = 2;
+        run.hint = Some(String::new());
+        assert_eq!(
+            run.timing_footer(),
+            "[0.4ms · mixed · closed 2 background helpers · timed out]"
+        );
+    }
+
+    #[test]
+    fn batch_cli_and_mcp_keep_distinct_headers_errors_and_summaries() {
+        let jobs: Vec<_> = ["echo α", "other", "next"]
+            .into_iter()
+            .map(|cmd| BatchJob {
+                id: Some(cmd.split_whitespace().next().unwrap().into()),
+                cmd: cmd.into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            })
+            .collect();
+        let mut first = mk_run("α");
+        first.stderr = "warn".into();
+        let mut second = mk_run("");
+        second.used_builtin = false;
+        second.used_external = true;
+        second.exit_code = 1;
+        let batch = BatchOutput {
+            results: vec![Ok(first), Ok(second), Err("skipped: dependency".into())],
+            total_elapsed_ms: 8,
+        };
+        assert_eq!(
+            batch.format_output(&jobs),
+            concat!(
+                "=== [1] echo α ===\nα\n[stderr]\nwarn\n[5ms · built-in]\n\n",
+                "=== [2] other ===\n[5ms · external · exit 1]\n\n",
+                "=== [3] next ===\nerror: skipped: dependency\n[0ms · error]\n\n",
+                "[8ms · 3 jobs · 1 built-in, 1 external · 2 failed]"
+            )
+        );
+        let mcp = format_budgeted_batch_measured(&batch, &jobs, 0, false);
+        assert_eq!(
+            mcp.text,
+            concat!(
+                "=== [1 · echo] echo α ===\nα\n[stderr]\nwarn\n[5ms · built-in]\n\n",
+                "=== [2 · other] other ===\n[5ms · external · exit 1]\n\n",
+                "=== [3 · next] next ===\nskipped: dependency\n[0ms · error]\n\n",
+                "[8ms · 3 jobs · 1 built-in, 1 external · 2 failed · 1 skipped]"
+            )
+        );
+        assert_eq!(mcp.raw_bytes, mcp.text.len());
+        assert_eq!(mcp.sent_bytes, mcp.text.len());
+        assert!(!mcp.spilled);
+    }
+
+    #[test]
+    fn batch_spill_threshold_includes_one_byte_per_job_but_metrics_do_not() {
+        let job = BatchJob {
+            id: None,
+            cmd: "echo ok".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+        };
+        let jobs = [job.clone(), job];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run("ok")), Ok(mk_run(&"line\n".repeat(500)))],
+            total_elapsed_ms: 9,
+        };
+        let render = |cap| format_budgeted_batch_measured(&batch, &jobs, cap, false);
+        let full = render(0);
+        let threshold = full.text.len() + jobs.len();
+        let exact = render(threshold);
+        assert_eq!(exact.text, full.text);
+        assert!(!exact.spilled);
+
+        let capped = render(threshold - 1);
+        cleanup_test_spill(&capped.text);
+        assert!(capped.spilled);
+        assert_eq!(capped.raw_bytes, full.text.len());
+        assert_eq!(capped.sent_bytes, capped.text.len());
+        assert!(capped.sent_bytes < threshold);
     }
 
     #[test]
@@ -4444,10 +4100,13 @@ mod tests {
         for i in 10..=200 {
             boundary.push_str(&format!("{i}: let b = \"{}\";\n", "y".repeat(48)));
         }
-        let b_run = mk_run(&boundary);
-        // Tight budget big enough for all of first.rs (~750B) + header of second.rs, not body of second.rs
-        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
-        cleanup_test_spill(&b_out);
+        // Pin the spill footer so the cut lands on the second header regardless
+        // of TEMP length or PID. The two cases above cover real file creation.
+        let hint = JumpHint::SpillFile {
+            path: "sample.slice".into(),
+            is_batch: false,
+        };
+        let b_out = format_slice_overflow(&boundary, 1_000, &hint);
         assert!(b_out.len() <= 1_000, "got {}", b_out.len());
         assert!(
             b_out.contains("12: let a ="),

@@ -33,6 +33,12 @@ struct JobDone {
     file_val: Option<PathBuf>,
 }
 
+/// OUT_<id> receives a trimmed UTF-8 prefix, not a copy of the full file payload.
+fn dependency_value(stdout: &str) -> &str {
+    let trimmed = stdout.trim_end();
+    &trimmed[..output::floor_char_boundary(trimmed, 16_384)]
+}
+
 enum DepResolution {
     Pending,
     Skip(String),
@@ -188,6 +194,18 @@ pub async fn run_batch_with_opts_cancel(
     fail_fast: bool,
     cancel: Option<CancelHandle>,
 ) -> BatchOutput {
+    run_batch_borrowed(&jobs, max_concurrency, root, fail_fast, cancel).await
+}
+
+/// The CLI and MCP still need the jobs for rendering and metrics. All job
+/// futures are joined here, so they can borrow the original list.
+pub(crate) async fn run_batch_borrowed(
+    jobs: &[BatchJob],
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+) -> BatchOutput {
     let start = Instant::now();
     let default_conc = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -201,7 +219,7 @@ pub async fn run_batch_with_opts_cancel(
 
     if !has_dag && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
-        let futs = jobs.into_iter().map(|job| {
+        let futs = jobs.iter().map(|job| {
             let sem = sem.clone();
             let cancel = cancel.clone();
             async move {
@@ -241,7 +259,7 @@ pub async fn run_batch_with_opts_cancel(
         };
     }
 
-    if let Err(err) = validate_batch_dag(&jobs) {
+    if let Err(err) = validate_batch_dag(jobs) {
         let results = jobs.iter().map(|_| Err(err.clone())).collect();
         return BatchOutput {
             results,
@@ -296,7 +314,7 @@ pub async fn run_batch_with_opts_cancel(
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
-    let futs = jobs.into_iter().map(|job| {
+    let futs = jobs.iter().map(|job| {
         let sem = sem.clone();
         let notify = notify.clone();
         let aborted = aborted.clone();
@@ -327,7 +345,7 @@ pub async fn run_batch_with_opts_cancel(
                     notified.as_mut().enable();
                     let resolution = {
                         let guard = done_states.lock();
-                        resolve_ready_deps(&job, &id_map, &guard)
+                        resolve_ready_deps(job, &id_map, &guard)
                     };
                     match resolution {
                         DepResolution::Ready {
@@ -421,10 +439,7 @@ pub async fn run_batch_with_opts_cancel(
                 }
             };
 
-            let ok = res
-                .as_ref()
-                .map(|r| r.exit_code == 0 && !r.timed_out)
-                .unwrap_or(false);
+            let ok = res.as_ref().is_ok_and(|run| !run.failed());
             if fail_fast && !ok {
                 aborted.store(true, Ordering::Release);
                 batch_cancel.cancel();
@@ -433,7 +448,6 @@ pub async fn run_batch_with_opts_cancel(
             if let Some(idx) = my_idx {
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
-                        let trimmed = r.stdout.trim_end().to_string();
                         let file_opt = if file_referenced_ids.contains(&idx) {
                             let payload = r.stdout.clone();
                             tokio::task::spawn_blocking(move || {
@@ -450,12 +464,7 @@ pub async fn run_batch_with_opts_cancel(
                         } else {
                             None
                         };
-                        let env_val = if trimmed.len() > 16_384 {
-                            trimmed[..output::floor_char_boundary(&trimmed, 16_384)].to_string()
-                        } else {
-                            trimmed
-                        };
-                        (env_val, file_opt)
+                        (dependency_value(&r.stdout).to_owned(), file_opt)
                     }
                     Err(_) => (String::new(), None),
                 };
@@ -477,5 +486,20 @@ pub async fn run_batch_with_opts_cancel(
     BatchOutput {
         results,
         total_elapsed_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dependency_value;
+
+    #[test]
+    fn dependency_value_trims_before_clipping_at_a_utf8_boundary() {
+        assert_eq!(dependency_value("value \t\r\n"), "value");
+        let exact = format!("{}日", "a".repeat(16_381));
+        assert_eq!(dependency_value(&exact), exact);
+        let prefix = format!("{} ", "a".repeat(16_382));
+        let long = format!("{prefix}日\n");
+        assert_eq!(dependency_value(&long), prefix);
     }
 }

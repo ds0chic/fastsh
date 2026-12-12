@@ -47,6 +47,8 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
+use crate::capture::{CappedWriter, MAX_PIPE_CAPTURE_BYTES};
+
 #[link(name = "kernel32")]
 extern "system" {
     fn AllocConsole() -> i32;
@@ -65,18 +67,6 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
-
-/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
-/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
-/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
-pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
-    if let Err(err) = std::str::from_utf8(buf) {
-        if err.error_len().is_none() {
-            buf.truncate(err.valid_up_to());
-        }
-    }
-}
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
@@ -1354,21 +1344,13 @@ pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
 
 /// Sink for IOCP pipe reads (`run_external` uses `Capped`, `session.rs` uses `Stream`).
 pub(crate) enum PipeSink {
-    Capped {
-        buf: Vec<u8>,
-        max_bytes: usize,
-        truncated: bool,
-    },
+    Capped(CappedWriter),
     Stream(StreamChunkCb),
 }
 
 impl PipeSink {
     pub(crate) fn capped(max_bytes: usize) -> Self {
-        Self::Capped {
-            buf: Vec::new(),
-            max_bytes,
-            truncated: false,
-        }
+        Self::Capped(CappedWriter::new(max_bytes))
     }
 
     pub(crate) fn stream<F: FnMut(&[u8]) + Send + 'static>(f: F) -> Self {
@@ -1380,34 +1362,14 @@ impl PipeSink {
             return;
         }
         match self {
-            Self::Capped {
-                buf,
-                max_bytes,
-                truncated,
-            } => {
-                if buf.len() < *max_bytes {
-                    let take = chunk.len().min(*max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        *truncated = true;
-                    }
-                } else {
-                    *truncated = true;
-                }
-            }
+            Self::Capped(writer) => writer.push(chunk),
             Self::Stream(cb) => cb(chunk),
         }
     }
 
-    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+    fn into_bytes(self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, truncated, .. } => {
-                let mut out = std::mem::take(buf);
-                if *truncated {
-                    trim_truncated_utf8_tail(&mut out);
-                }
-                out
-            }
+            Self::Capped(writer) => writer.into_vec(),
             Self::Stream(_) => Vec::new(),
         }
     }
@@ -1415,7 +1377,7 @@ impl PipeSink {
     #[cfg(test)]
     fn was_truncated(&self) -> bool {
         match self {
-            Self::Capped { truncated, .. } => *truncated,
+            Self::Capped(writer) => writer.was_truncated(),
             Self::Stream(_) => false,
         }
     }
@@ -2093,7 +2055,7 @@ pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
 }
 
 fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = CappedWriter::new(max_bytes);
     let mut buf = [0u8; 16 * 1024];
     loop {
         let mut read_bytes: u32 = 0;
@@ -2109,14 +2071,9 @@ fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
         if ok == 0 || read_bytes == 0 {
             break;
         }
-        let n = read_bytes as usize;
-        if out.len() < max_bytes {
-            let take = n.min(max_bytes - out.len());
-            out.extend_from_slice(&buf[..take]);
-        }
-        // Keep draining excess bytes until EOF so the child process does not block on WriteFile.
+        out.push(&buf[..read_bytes as usize]);
     }
-    out
+    out.into_raw_bytes()
 }
 
 /// Writes bytes to a Win32 pipe handle.
@@ -2235,8 +2192,8 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     drop(stdin_thread);
 
     Ok(ExternalResult {
-        stdout: stdout_sink.take_bytes(),
-        stderr: stderr_sink.take_bytes(),
+        stdout: stdout_sink.into_bytes(),
+        stderr: stderr_sink.into_bytes(),
         exit_code: outcome.exit_code,
         reaped_helpers: outcome.reaped_helpers,
         timed_out: outcome.timed_out,
@@ -2625,13 +2582,13 @@ mod tests {
         assert!(!sink.was_truncated());
         sink.push(b"67890");
         assert!(sink.was_truncated());
-        assert_eq!(sink.take_bytes(), b"12345678");
+        assert_eq!(sink.into_bytes(), b"12345678");
 
         // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
         let mut utf8_sink = PipeSink::capped(3);
         utf8_sink.push("a日".as_bytes());
         assert!(utf8_sink.was_truncated());
-        assert_eq!(utf8_sink.take_bytes(), b"a");
+        assert_eq!(utf8_sink.into_bytes(), b"a");
     }
 
     #[test]
