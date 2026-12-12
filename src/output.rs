@@ -2372,9 +2372,11 @@ fn format_exact_read_overflow(
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    // Count like str::lines without retaining an index of the entire output.
-    // The non-empty input may end with an unterminated line.
-    let total_lines = layout::line_breaks(text) + usize::from(!text.ends_with('\n'));
+    // Reuse the first line across budget retries and count only from its
+    // terminator onward. A single huge line must not be scanned repeatedly.
+    let mut lines = text.lines().peekable();
+    let first_len = lines.peek().map_or(0, |line| line.len());
+    let total_lines = layout::line_breaks(&text[first_len..]) + usize::from(!text.ends_with('\n'));
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
@@ -2383,7 +2385,7 @@ fn format_exact_read_overflow(
         if body_cap < 24 {
             break;
         }
-        let (kept, body) = take_lossless_line_prefix_iter(text.lines(), body_cap);
+        let (kept, body) = take_lossless_line_prefix_iter(lines.clone(), body_cap);
         let rem = total_lines.saturating_sub(kept);
         let marker = if rem == 0 {
             String::new()
@@ -2395,7 +2397,7 @@ fn format_exact_read_overflow(
                 }
                 (ExactReadKind::Diff, _) => {
                     let mut rem_files: Vec<&str> = Vec::new();
-                    for l in text.lines().skip(kept) {
+                    for l in lines.clone().skip(kept) {
                         if let Some(rest) = l.strip_prefix("diff --git ") {
                             let f = rest
                                 .split_whitespace()
@@ -3146,6 +3148,18 @@ mod tests {
             take_lossless_line_prefix_iter(input.lines(), 0),
             (0, String::new())
         );
+    }
+
+    #[test]
+    fn exact_prefix_reuses_one_large_line_across_budget_retries() {
+        let long = "λ".repeat(16 * 1024);
+        for end in ["", "\n", "\r\n", "\r"] {
+            let input = format!("{long}{end}");
+            assert_eq!(
+                format_exact_read_overflow(&input, &ExactReadKind::Cat, None, 256, &JumpHint::None),
+                &long[..250]
+            );
+        }
     }
 
     #[test]
