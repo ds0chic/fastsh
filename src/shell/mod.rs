@@ -1581,6 +1581,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_bre_only_matching_skips_empty_spans_but_counts_selected_lines() {
+        for (cmd, code, expected) in [
+            (r"echo bbb | grep -o 'a\?'", 0, ""),
+            (r"echo aab | grep -o 'a\?'", 0, "a\na\n"),
+            (r"echo bbb | grep -o '^'", 0, ""),
+            (r"echo bbb | grep -o 'a\+'", 1, ""),
+            (r"echo bbb | grep -qo 'a\?'", 0, ""),
+            (r"printf '%s\n' bbb aab ba | grep -co 'a\?'", 0, "3\n"),
+            (r"printf '%s\n' bbb aab ba | grep -no 'a\?'", 0, "2:a\n2:a\n3:a\n"),
+            (r"echo bbb | grep 'a\?'", 0, "bbb\n"),
+            (r"echo 'a?' | grep -Eo 'a\?'", 0, "a?\n"),
+            (r"echo 'a?' | rg -o 'a\?'", 0, "a?\n"),
+            (r"echo 'a?' | grep -Fo 'a?'", 0, "a?\n"),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_bre_preserves_rust_word_boundary_forms() {
+        for pattern in [
+            r"^\b{start}foo\b{end}$",
+            r"^\b{start-half}foo\b{end-half}$",
+            r"^\b{start}fo\+$",
+        ] {
+            let cmd = format!(r"printf '%s\n' foo food | grep '{pattern}'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, "foo\n", "{cmd}");
+        }
+    }
+
+    #[tokio::test]
     async fn grep_extended_fixed_and_rg_keep_their_syntax() {
         for (cmd, expected) in [
             (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),

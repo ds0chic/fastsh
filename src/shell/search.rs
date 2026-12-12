@@ -1345,6 +1345,23 @@ impl ShellCommand for SearchCommand {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchOutput {
+    Lines,
+    Spans,
+    NonEmptySpans,
+}
+
+impl MatchOutput {
+    fn from_flags(only_matching: bool, basic_regexp: bool) -> Self {
+        match (only_matching, basic_regexp) {
+            (false, _) => Self::Lines,
+            (true, false) => Self::Spans,
+            (true, true) => Self::NonEmptySpans,
+        }
+    }
+}
+
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
@@ -1352,7 +1369,7 @@ struct SearchSink<'a> {
     header_written: bool,
     max_columns: Option<usize>,
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1474,7 +1491,7 @@ impl Sink for SearchSink<'_> {
         }
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
-        if self.only_matching && !self.invert_match {
+        if self.match_output != MatchOutput::Lines && !self.invert_match {
             let matcher = self.matcher;
             let prefix_name = self.prefix_name;
             let heading = self.heading;
@@ -1482,7 +1499,13 @@ impl Sink for SearchSink<'_> {
             let max_columns = self.max_columns;
             let line_nums = self.line_nums;
             let out = &mut *self.out;
+            let skip_empty = self.match_output == MatchOutput::NonEmptySpans;
             let _ = matcher.find_iter(line_bytes, |m| {
+                // A zero-width BRE still selects the line and sets the exit status.
+                // Only suppress its output, including any line number or file prefix.
+                if skip_empty && m.is_empty() {
+                    return true;
+                }
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
                 let snip = limit_search_columns(&snip, max_columns);
                 append_search_line(
@@ -1524,7 +1547,11 @@ impl Sink for SearchSink<'_> {
         _searcher: &grep_searcher::Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
-        if self.quiet || self.count_only || self.files_with_matches || self.only_matching {
+        if self.quiet
+            || self.count_only
+            || self.files_with_matches
+            || self.match_output != MatchOutput::Lines
+        {
             return Ok(true);
         }
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
@@ -1553,7 +1580,7 @@ impl Sink for SearchSink<'_> {
         if !self.quiet
             && !self.count_only
             && !self.files_with_matches
-            && !self.only_matching
+            && self.match_output == MatchOutput::Lines
             && !self.out.is_empty()
         {
             self.out.push_str("--\n");
@@ -1577,7 +1604,7 @@ fn search_slice_matches(
     matcher: &grep_regex::RegexMatcher,
     buf: &[u8],
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1593,7 +1620,7 @@ fn search_slice_matches(
         header_written: false,
         max_columns,
         invert_match,
-        only_matching,
+        match_output,
         quiet,
         count_only,
         files_with_matches,
@@ -1676,7 +1703,7 @@ fn search_one_file(
     active_searcher: &mut grep_searcher::Searcher,
     fallback_searcher: Option<&mut grep_searcher::Searcher>,
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1699,7 +1726,7 @@ fn search_one_file(
         header_written: false,
         max_columns,
         invert_match,
-        only_matching,
+        match_output,
         quiet,
         count_only,
         files_with_matches,
@@ -1832,9 +1859,16 @@ fn basic_regex_to_rust(pattern: &str) -> String {
                     }
                 }
                 out.push(escaped);
-                // Copy braced properties and code points as one atom.
-                if matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && chars.as_str().starts_with('{')
-                {
+                // Keep Rust's braced properties, code points and word boundaries
+                // intact. A boundary is still an anchor, not a repeatable atom.
+                let rest = chars.as_str();
+                let boundary = escaped == 'b'
+                    && ["{start}", "{end}", "{start-half}", "{end-half}"]
+                        .iter()
+                        .any(|&suffix| rest.starts_with(suffix));
+                let braced_atom =
+                    matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && rest.starts_with('{');
+                if boundary || braced_atom {
                     for c in chars.by_ref() {
                         out.push(c);
                         if c == '}' {
@@ -1919,7 +1953,7 @@ pub(super) fn run_search_sync(
     let files_mode = parsed.has("files");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
-    let only_matching = parsed.has("only_matching");
+    let match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
     let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
     let text_mode = binary_mode == Some("text");
     let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
@@ -2142,7 +2176,7 @@ pub(super) fn run_search_sync(
             &matcher,
             &buf,
             invert_match,
-            only_matching,
+            match_output,
             quiet,
             count_only,
             files_with_matches,
@@ -2279,7 +2313,7 @@ pub(super) fn run_search_sync(
                 active_searcher,
                 ws.fallback_walk_searcher.as_mut(),
                 invert_match,
-                only_matching,
+                match_output,
                 quiet,
                 count_only,
                 files_with_matches,
@@ -2485,7 +2519,7 @@ pub(super) fn search_cached_tree(
                             &mut searcher,
                             fallback_searcher.as_mut(),
                             invert_match,
-                            only_matching,
+                            MatchOutput::from_flags(only_matching, false),
                             quiet,
                             count_only,
                             files_with_matches,
