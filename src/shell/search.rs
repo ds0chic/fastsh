@@ -1699,14 +1699,24 @@ fn search_one_file(
     Ok(None)
 }
 
-const BRE_OPERATORS: [char; 7] = ['(', ')', '{', '}', '+', '?', '|'];
+const BRE_OPERATORS: [char; 10] = ['(', ')', '{', '}', '+', '?', '|', '^', '$', '*'];
 
-/// In basic grep these operators are literal unless escaped. Leave character
-/// classes and Rust regex escapes (including braced Unicode properties) intact.
+/// In basic grep a quantifier at a branch start or after an anchor is a
+/// literal, and can itself be repeated. Leave classes and Rust escapes intact.
 fn basic_regex_to_rust(pattern: &str) -> String {
+    #[derive(PartialEq)]
+    enum Prev {
+        BranchStart,
+        Anchor,
+        Atom,
+    }
+    use Prev::{Anchor, Atom, BranchStart};
+
     let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars().peekable();
+    let mut chars = pattern.chars();
     let mut class_depth = 0;
+    let mut prev = BranchStart;
+    let mut interval = false;
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
@@ -1714,11 +1724,29 @@ fn basic_regex_to_rust(pattern: &str) -> String {
                     out.push('\\');
                     break;
                 };
-                if class_depth > 0 || !BRE_OPERATORS.contains(&escaped) {
+                if class_depth > 0 {
                     out.push('\\');
+                    out.push(escaped);
+                    continue;
+                }
+                match escaped {
+                    '(' | '|' => prev = BranchStart,
+                    ')' => prev = Atom,
+                    '+' | '?' if prev == Atom => {}
+                    '{' if prev == Atom => interval = true,
+                    '}' if interval => interval = false,
+                    _ => {
+                        out.push('\\');
+                        prev = match escaped {
+                            'b' | 'B' | 'A' | 'z' | '<' | '>' => Anchor,
+                            _ => Atom,
+                        };
+                    }
                 }
                 out.push(escaped);
-                if matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && chars.peek() == Some(&'{') {
+                // Copy braced properties and code points as one atom.
+                if matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && chars.as_str().starts_with('{')
+                {
                     for c in chars.by_ref() {
                         out.push(c);
                         if c == '}' {
@@ -1730,23 +1758,38 @@ fn basic_regex_to_rust(pattern: &str) -> String {
             '[' => {
                 class_depth += 1;
                 out.push(ch);
-                if chars.next_if_eq(&'^').is_some() {
-                    out.push('^');
-                }
                 // A leading ] is a literal, including just after a negating ^.
-                if chars.next_if_eq(&']').is_some() {
-                    out.push(']');
+                for prefix in ['^', ']'] {
+                    if chars.as_str().starts_with(prefix) {
+                        chars.next();
+                        out.push(prefix);
+                    }
                 }
             }
             ']' if class_depth > 0 => {
                 class_depth -= 1;
                 out.push(ch);
+                prev = Atom;
             }
+            _ if class_depth > 0 => out.push(ch),
+            '^' if prev == BranchStart => {
+                prev = Anchor;
+                out.push(ch);
+            }
+            '$' if chars.as_str().is_empty()
+                || chars.as_str().starts_with(r"\|")
+                || chars.as_str().starts_with(r"\)") =>
+            {
+                prev = Anchor;
+                out.push(ch);
+            }
+            '*' if prev == Atom => out.push(ch),
             _ => {
-                if class_depth == 0 && BRE_OPERATORS.contains(&ch) {
+                if BRE_OPERATORS.contains(&ch) {
                     out.push('\\');
                 }
                 out.push(ch);
+                prev = Atom;
             }
         }
     }

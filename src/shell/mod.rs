@@ -1535,6 +1535,9 @@ mod tests {
             (r"echo ']+(' | grep '^[]][^]]($'", "]+("),
             (r"echo 'a\(' | grep '^a\\($'", r"a\("),
             (r"echo 'α(' | grep '^\p{Greek}($'", "α("),
+            (r"echo 'a^b$z' | grep '^a^b$z$'", "a^b$z"),
+            (r"echo '++' | grep '^\+\{2\}$'", "++"),
+            (r"echo '*abc' | grep '^*abc$'", "*abc"),
             (
                 r"echo 'test(1)' | grep --counts -e '^test(' -e 'foo\|bar'",
                 "^test(\t1\nfoo\\|bar\t0",
@@ -1549,6 +1552,32 @@ mod tests {
             .unwrap();
         assert_eq!(no_match.exit_code, 1);
         assert!(no_match.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grep_bre_repeats_only_a_preceding_atom() {
+        let input = r"printf '%s\n' +add keep -old '?todo' '{2}foo' foo foofoo";
+        for (args, code, expected) in [
+            (r"'^\+'", 0, "+add\n"),
+            (r"-v '^\+'", 0, "keep\n-old\n?todo\n{2}foo\nfoo\nfoofoo\n"),
+            (r"'\+add'", 0, "+add\n"),
+            (r"-c '^\+'", 0, "1\n"),
+            (r"-q '^\+keep' && echo TAKEN", 1, ""),
+            (r"'^\?'", 0, "?todo\n"),
+            (r"'^\{'", 0, "{2}foo\n"),
+            (r"'^\{2\}foo$'", 0, "{2}foo\n"),
+            (r"'^\(foo\|\+add\)$'", 0, "+add\nfoo\n"),
+            (r"'^\(\?todo\|foo\)$'", 0, "?todo\nfoo\n"),
+            (r"'^\(foo\)\{1,2\}$'", 0, "foo\nfoofoo\n"),
+            (r"'^[f]\+o\+$'", 0, "foo\n"),
+            (r"'^\(foo\|keep\)\?$'", 0, "keep\nfoo\n"),
+            (r"--counts -e '^\+' -e 'keep'", 0, "^\\+\t1\nkeep\t1\n"),
+        ] {
+            let cmd = format!("{input} | grep {args}");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
     }
 
     #[tokio::test]
