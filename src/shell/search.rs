@@ -199,7 +199,39 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
 // Unified `WorkspaceWalk`
 // ============================================================================
 
+/// Request-local intent. Other callers (including quiet content searches and
+/// outline) must not inherit a previous command's hot-tree dispatch policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HotMetadata {
+    RgFiles,
+    Fd,
+}
+
+impl HotMetadata {
+    fn for_command(command: &str, args: &[String]) -> Option<Self> {
+        match (command, args) {
+            ("rg", [flag]) if flag == "--files" => Some(Self::RgFiles),
+            ("fd", []) => Some(Self::Fd),
+            _ => None,
+        }
+    }
+
+    /// Experimental selector: keep the measured trial boundaries, not a
+    /// universal tuning claim. Count cached entries, not just output files.
+    fn inline(self, entries: usize, workers: usize, chunk: usize) -> bool {
+        workers == 1
+            || entries <= chunk
+            || entries <= 1_072
+            || (entries <= 3_184
+                && match self {
+                    Self::RgFiles => workers > 4,
+                    Self::Fd => workers >= 4,
+                })
+    }
+}
+
 pub(crate) struct WalkConfig<'a> {
+    pub hot_metadata: Option<HotMetadata>,
     pub roots: &'a [PathBuf],
     pub cwd: &'a Path,
     pub standard_filters: bool,
@@ -420,78 +452,78 @@ impl WorkspaceWalk {
                     let next_idx = AtomicUsize::new(0);
                     // Root-hoisted display formatter resolved ONCE for the entire tree (0 syscalls/entry).
                     let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
-                    std::thread::scope(|s| {
-                        for _ in 0..workers {
-                            let init_ref = &init_worker;
-                            let visit_ref = &visit;
-                            let flush_ref = &flush_worker;
-                            let next_ref = &next_idx;
-                            let display_ref = &display_prefix;
-                            s.spawn(move || {
-                                let mut state = init_ref();
-                                loop {
-                                    let start = next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                                    if start >= entries.len() {
-                                        break;
-                                    }
-                                    let end = (start + STEAL_CHUNK).min(entries.len());
-                                    for e in &entries[start..end] {
-                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        if files_only && !e.is_file {
-                                            continue;
-                                        }
-                                        if ctx.root.is_some()
-                                            && e.is_symlink
-                                            && ctx
-                                                .resolve_path(
-                                                    cfg.cwd,
-                                                    &e.abs_path.to_string_lossy(),
-                                                    PathAccess::Read,
-                                                )
-                                                .is_err()
-                                        {
-                                            continue;
-                                        }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
-                                            continue;
-                                        }
-                                        if let Some(ov_ref) = ov {
-                                            if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir)
-                                            {
-                                                continue;
-                                            }
-                                        }
-                                        let rel = if !e.rel_path.is_empty() {
-                                            display_ref.format_rel(&e.rel_path)
-                                        } else {
-                                            display_ref.format_walk_entry(
-                                                tree_root,
-                                                &e.abs_path,
-                                                None,
-                                            )
-                                        };
-                                        let walked = WalkedEntryRef {
-                                            abs_path: &e.abs_path,
-                                            rel_path: rel,
-                                            file_name: &e.file_name,
-                                            ext_lower: &e.ext_lower,
-                                            is_dir: e.is_dir,
-                                            is_file: e.is_file,
-                                            is_symlink: e.is_symlink,
-                                            watched: true,
-                                        };
-                                        visit_ref(&mut state, &walked, None);
-                                    }
-                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                        break;
+                    // Both paths run the same chunk loop, checks and one flush per worker.
+                    let worker = || {
+                        let mut state = init_worker();
+                        loop {
+                            let start = next_idx.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                            if start >= entries.len() {
+                                break;
+                            }
+                            let end = (start + STEAL_CHUNK).min(entries.len());
+                            for e in &entries[start..end] {
+                                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if files_only && !e.is_file {
+                                    continue;
+                                }
+                                if ctx.root.is_some()
+                                    && e.is_symlink
+                                    && ctx
+                                        .resolve_path(
+                                            cfg.cwd,
+                                            &e.abs_path.to_string_lossy(),
+                                            PathAccess::Read,
+                                        )
+                                        .is_err()
+                                {
+                                    continue;
+                                }
+                                if !matches_types(&e.ext_lower, cfg.types) {
+                                    continue;
+                                }
+                                if let Some(ov_ref) = ov {
+                                    if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir) {
+                                        continue;
                                     }
                                 }
-                                flush_ref(state);
-                            });
+                                let rel = if !e.rel_path.is_empty() {
+                                    display_prefix.format_rel(&e.rel_path)
+                                } else {
+                                    display_prefix.format_walk_entry(tree_root, &e.abs_path, None)
+                                };
+                                let walked = WalkedEntryRef {
+                                    abs_path: &e.abs_path,
+                                    rel_path: rel,
+                                    file_name: &e.file_name,
+                                    ext_lower: &e.ext_lower,
+                                    is_dir: e.is_dir,
+                                    is_file: e.is_file,
+                                    is_symlink: e.is_symlink,
+                                    watched: true,
+                                };
+                                visit(&mut state, &walked, None);
+                            }
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
-                    });
+                        flush_worker(state);
+                    };
+                    if cfg
+                        .hot_metadata
+                        .is_some_and(|kind| kind.inline(entries.len(), workers, STEAL_CHUNK))
+                    {
+                        // The synchronous builtin already runs on a blocking thread.
+                        worker();
+                    } else {
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                scope.spawn(&worker);
+                            }
+                        });
+                    }
                 }
                 return Ok(VisitOutcome {
                     errors: Vec::new(),
@@ -1919,7 +1951,18 @@ pub(super) fn run_search_sync(
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
-        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx);
+        let walk_cfg = WalkConfig {
+            hot_metadata: HotMetadata::for_command(cmd_name, args),
+            roots: &roots,
+            cwd,
+            standard_filters: true,
+            hidden,
+            no_ignore,
+            max_depth,
+            globs: &globs,
+            types: &types,
+        };
+        return run_rg_files(&walk_cfg, ctx);
     }
 
     let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
@@ -2077,6 +2120,7 @@ pub(super) fn run_search_sync(
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
     let walk_cfg = WalkConfig {
+        hot_metadata: None,
         roots: &roots,
         cwd,
         standard_filters: is_rg,
@@ -2550,6 +2594,7 @@ fn run_rg_counts(
         }
     } else if !roots.is_empty() {
         let walk_cfg = WalkConfig {
+            hot_metadata: None,
             roots,
             cwd,
             standard_filters: true,
@@ -2677,28 +2722,11 @@ fn run_rg_counts(
     Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_rg_files(
-    roots: &[PathBuf],
-    cwd: &Path,
-    hidden: bool,
-    no_ignore: bool,
-    max_depth: Option<usize>,
-    globs: &[String],
-    types: &[String],
+    walk_cfg: &WalkConfig<'_>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let walk_cfg = WalkConfig {
-        roots,
-        cwd,
-        standard_filters: true,
-        hidden,
-        no_ignore,
-        max_depth,
-        globs,
-        types,
-    };
-    let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, true, true).map_err(|e| (2, e))?;
+    let outcome = WorkspaceWalk::collect_files(walk_cfg, ctx, true, true).map_err(|e| (2, e))?;
     if outcome.aborted {
         return Ok((124, String::new(), String::new()));
     }
@@ -2893,6 +2921,7 @@ pub(super) fn run_fd_sync(
     };
 
     let walk_cfg = WalkConfig {
+        hot_metadata: HotMetadata::for_command("fd", args),
         roots: &roots,
         cwd,
         standard_filters: true,
@@ -3405,3 +3434,40 @@ pub(super) fn run_find_sync(
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
 const _: Option<NoError> = None;
+
+#[cfg(test)]
+mod hot_metadata_tests {
+    use super::HotMetadata::{self, Fd, RgFiles};
+
+    #[test]
+    fn only_plain_metadata_commands_opt_in() {
+        let policy = |cmd: &str, args: &[&str]| {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            HotMetadata::for_command(cmd, &args)
+        };
+        assert_eq!(policy("fd", &[]), Some(Fd));
+        assert_eq!(policy("rg", &["--files"]), Some(RgFiles));
+        assert_eq!(policy("rg", &["-q", "needle"]), None);
+        assert_eq!(policy("rg", &["needle"]), None);
+        assert_eq!(policy("rg", &["--files", "."]), None);
+        assert_eq!(policy("rg", &["--files", "--hidden"]), None);
+        assert_eq!(policy("grep", &["--files"]), None);
+        assert_eq!(policy("fd", &["-t", "f"]), None);
+        assert_eq!(policy("fd", &["."]), None);
+        assert_eq!(policy("outline", &[]), None);
+    }
+
+    #[test]
+    fn selector_respects_entry_and_worker_boundaries() {
+        for workers in 1..=16 {
+            for mode in [Fd, RgFiles] {
+                assert!(mode.inline(16, workers, 16));
+                assert!(mode.inline(1_072, workers, 16));
+                let mid = workers == 1 || workers >= if mode == Fd { 4 } else { 5 };
+                assert_eq!(mode.inline(1_073, workers, 16), mid);
+                assert_eq!(mode.inline(3_184, workers, 16), mid);
+                assert_eq!(mode.inline(3_185, workers, 16), workers == 1);
+            }
+        }
+    }
+}
