@@ -585,7 +585,7 @@ pub(crate) fn run_tr_sync<R: Read + ?Sized, W: Write + ?Sized>(
     };
 
     let mut raw = Vec::new();
-    if let Err(e) = stdin.read_to_end(&mut raw) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut raw) {
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
@@ -709,7 +709,7 @@ pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let append = parsed.has("append");
     let files = parsed.into_positionals();
     let mut data = Vec::new();
-    if let Err(e) = stdin.read_to_end(&mut data) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut data) {
         let _ = stderr.write_line(&format!("tee: {e}"));
         return 1;
     }
@@ -937,7 +937,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let pos = parsed.into_positionals();
 
     let mut data = Vec::new();
-    if let Err(e) = stdin.read_to_end(&mut data) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut data) {
         let _ = stderr.write_line(&format!("xargs: {e}"));
         return 1;
     }
@@ -6094,7 +6094,7 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
             let data_arc: Arc<Vec<u8>> = if f == "-" {
                 let mut raw = Vec::new();
-                if let Err(e) = stdin.read_to_end(&mut raw) {
+                if let Err(e) = crate::capture::read_piped_input(stdin, &mut raw) {
                     let _ = stderr.write_line(&format!("awk: {f}: {e}"));
                     return 2;
                 }

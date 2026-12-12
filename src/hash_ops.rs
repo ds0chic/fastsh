@@ -404,8 +404,7 @@ fn run_check_mode(
         let mut raw_list = Vec::new();
         let read_res: Result<(), String> = if list_src == "-" {
             if let Some(st) = stdin.take() {
-                PipeReader(st)
-                    .read_to_end(&mut raw_list)
+                crate::capture::read_piped_input(&mut PipeReader(st), &mut raw_list)
                     .map(|_| ())
                     .map_err(|e| format!("{cmd}: -: {e}"))
             } else {

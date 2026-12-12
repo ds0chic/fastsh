@@ -596,7 +596,7 @@ pub(crate) fn run_jq_sync<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>
             }
             let raw_bytes = if t == "-" {
                 let mut b = Vec::new();
-                if let Err(e) = stdin.read_to_end(&mut b) {
+                if let Err(e) = crate::capture::read_piped_input(stdin, &mut b) {
                     let _ = stderr.write_line(&format!("jq: {e}"));
                     return 2;
                 }

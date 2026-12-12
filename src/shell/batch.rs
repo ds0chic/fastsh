@@ -525,7 +525,9 @@ pub(crate) async fn run_batch_borrowed(
                 let file = if file_referenced_ids.contains(&idx) {
                     match &res {
                         Ok(run) => DependencyFile::save(run.stdout.clone()).await,
-                        Err(_) => DependencyFile::Failed("producer returned no output".into()),
+                        // Nothing to save: `after` consumers are skipped anyway, and
+                        // `after_any` cleanup must run with FILE_<id> unset.
+                        Err(_) => DependencyFile::NotRequested,
                     }
                 } else {
                     DependencyFile::NotRequested

@@ -21,6 +21,8 @@ const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
+/// Only orphans of a killed process reach this age: a batch deletes its own files.
+const DEPENDENCY_RETENTION_SECS: u64 = 24 * 3600;
 const MAX_ANSI_STRING_SEQ_BYTES: usize = 4096;
 const MAX_CSI_SEQ_BYTES: usize = 256;
 
@@ -48,8 +50,12 @@ pub fn host_default_run_mtu(client: &str) -> usize {
 }
 
 fn is_fastsh_overflow_filename(name: &str) -> bool {
+    is_fastsh_temp_filename(name, "fastsh-out-")
+}
+
+fn is_fastsh_temp_filename(name: &str, prefix: &str) -> bool {
     let Some(stem) = name
-        .strip_prefix("fastsh-out-")
+        .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(".txt"))
     else {
         return false;
@@ -71,6 +77,7 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
     };
     let now = SystemTime::now();
     let max_age = Duration::from_secs(max_age_secs);
+    let dependency_max_age = Duration::from_secs(DEPENDENCY_RETENTION_SECS);
     let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -78,9 +85,11 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !is_fastsh_overflow_filename(name_str) {
+        let is_dependency = is_fastsh_temp_filename(name_str, "fastsh-dag-");
+        if !is_dependency && !is_fastsh_overflow_filename(name_str) {
             continue;
         }
+        let max_age = if is_dependency { dependency_max_age } else { max_age };
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -94,7 +103,7 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
             .is_ok_and(|age| age > max_age);
         if expired {
             let _ = std::fs::remove_file(&path);
-        } else {
+        } else if !is_dependency {
             kept.push((modified, path));
         }
     }
@@ -123,7 +132,7 @@ where
     save_temp_file_with_writer("fastsh-out", write_fn)
 }
 
-/// A batch owns its dependency files; never collect them as ordinary spills.
+/// A batch owns its dependency files; only age-based orphan cleanup may touch them.
 pub(crate) fn save_dependency_file(text: &str) -> std::io::Result<PathBuf> {
     save_temp_file_with_writer("fastsh-dag", |w| w.write_all(text.as_bytes()))
 }
@@ -3664,6 +3673,22 @@ mod tests {
         assert!(!is_fastsh_overflow_filename(name));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "payload");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gc_removes_only_orphaned_dependency_files() {
+        let dir = std::env::temp_dir().join(format!("fastsh_dag_gc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (live, orphan) = (dir.join("fastsh-dag-1-1-1.txt"), dir.join("fastsh-dag-1-1-2.txt"));
+        for (path, age) in [(&live, 23 * 3600), (&orphan, 25 * 3600)] {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        gc_overflow_files_in_dir(&dir, 0, 0);
+        assert!(live.exists());
+        assert!(!orphan.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

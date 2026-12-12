@@ -225,7 +225,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     for f in targets {
         let data: Arc<Vec<u8>> = if f == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.read_to_end(&mut buf) {
+            if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
                 return Err(2);
             }

@@ -31,7 +31,7 @@ use crate::builtins_text::{
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
-use crate::capture::{CappedWriter, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
+use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
@@ -1597,8 +1597,7 @@ fn execute_sub_raw<'a>(
         let (stdout_r, stdout_w) = pipe();
         let out_handle = tokio::task::spawn_blocking(move || {
             let mut buf = Vec::new();
-            let _ = stdout_r.pipe_to(&mut buf);
-            buf
+            crate::capture::read_piped_input(&mut PipeReadAdapter(stdout_r), &mut buf).map(|_| buf)
         });
         let code =
             execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
@@ -1607,7 +1606,11 @@ fn execute_sub_raw<'a>(
         if !is_arith || code != 0 {
             let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
         }
-        let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
+        let captured = out_handle
+            .await
+            .map_err(|e| format!("command substitution failed: {e}"))?
+            .map_err(|e| format!("command substitution: {e}"))?;
+        let data = trim_trailing_cmd_newlines(captured);
         Ok(bytes_to_os_string(data))
     })
 }
@@ -4216,6 +4219,19 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+struct PipeWriteAdapter(ShellPipeWriter);
+
+impl std::io::Write for PipeWriteAdapter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4237,7 +4253,7 @@ impl ShellCommand for ExternalWinCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
+            let stdout = context.stdout;
             let mut stderr = context.stderr;
 
             let stats_for_ext = ctx.stats.clone();
@@ -4250,7 +4266,16 @@ impl ShellCommand for ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                let res = runner_win::run_external(
+                let forward = |out: ShellPipeWriter| {
+                    let stats = stats_for_ext.clone();
+                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
+                        stats.abort_flag.load(Ordering::Acquire)
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                    })
+                };
+                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout));
+                let mut err_sink = runner_win::PipeSink::Forward(forward(stderr.clone()));
+                let res = runner_win::run_external_into(
                     &exe,
                     &args,
                     &cwd,
@@ -4259,6 +4284,8 @@ impl ShellCommand for ExternalWinCommand {
                     deadline,
                     &stats_for_ext.abort_flag,
                     abort_ev.as_deref(),
+                    &mut out_sink,
+                    &mut err_sink,
                 );
                 if !is_readonly_external(&command_name, &args) {
                     workspace_cache::global()
@@ -4266,7 +4293,6 @@ impl ShellCommand for ExternalWinCommand {
                 }
                 match res {
                     Ok(ext) => {
-                        stats_for_ext.record_truncation(ext.truncated);
                         if ext.reaped_helpers > 0 {
                             stats_for_ext
                                 .reaped_helpers
@@ -4275,13 +4301,15 @@ impl ShellCommand for ExternalWinCommand {
                         if ext.timed_out {
                             stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                         }
-                        if !ext.stdout.is_empty() {
-                            let _ = stdout.write_all(&ext.stdout);
+                        let written = out_sink.finish().and(err_sink.finish());
+                        match written {
+                            Ok(()) => ext.exit_code,
+                            Err(err) => {
+                                let _ = stderr
+                                    .write_line(&format!("{}: write error: {err}", command_name));
+                                if ext.exit_code == 0 { 1 } else { ext.exit_code }
+                            }
                         }
-                        if !ext.stderr.is_empty() {
-                            let _ = stderr.write_all(&ext.stderr);
-                        }
-                        ext.exit_code
                     }
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
@@ -5635,9 +5663,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             }
         };
 
-    let stdout_truncated = stdout_capture_result.truncated;
     stats.record_truncation(TruncatedStreams {
-        stdout: stdout_truncated,
+        stdout: stdout_capture_result.truncated,
         stderr: stderr_capture_result.truncated,
     });
     let final_pref = ctx_for_decode.fallback_preference();
@@ -5672,10 +5699,17 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
-    let (web_tag, hint, source_ref) = {
+    // Includes loss inside the command (`env X=1 big.exe > f`), not only in the
+    // final capture: the visible result may be wrong even when it is short.
+    let (stdout_truncated, web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
         meta.truncated.append_warning(&mut stderr);
-        (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
+        (
+            meta.truncated.stdout,
+            meta.web_tag.clone(),
+            meta.hint.clone(),
+            meta.source_ref.clone(),
+        )
     };
     Ok(RunOutput {
         stdout,

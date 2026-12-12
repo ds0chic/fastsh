@@ -47,7 +47,7 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
-use crate::capture::{CappedWriter, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
+use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -1343,9 +1343,11 @@ fn spawn_win32_process(
 
 pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
 
-/// Sink for IOCP pipe reads (`run_external` uses `Capped`, `session.rs` uses `Stream`).
+/// Sink for IOCP pipe reads (`run_external` uses `Capped`, shell pipelines use
+/// `Forward`, `session.rs` uses `Stream`).
 pub(crate) enum PipeSink {
     Capped(CappedWriter),
+    Forward(ForwardSink),
     Stream(StreamChunkCb),
 }
 
@@ -1364,6 +1366,7 @@ impl PipeSink {
         }
         match self {
             Self::Capped(writer) => writer.push(chunk),
+            Self::Forward(sink) => sink.push(chunk),
             Self::Stream(cb) => cb(chunk),
         }
     }
@@ -1371,14 +1374,22 @@ impl PipeSink {
     fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Capped(writer) => writer.into_vec(),
-            Self::Stream(_) => Vec::new(),
+            Self::Forward(_) | Self::Stream(_) => Vec::new(),
+        }
+    }
+
+    /// Delivers anything a forwarding sink still holds.
+    pub(crate) fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Forward(sink) => sink.finish(),
+            Self::Capped(_) | Self::Stream(_) => Ok(()),
         }
     }
 
     fn was_truncated(&self) -> bool {
         match self {
             Self::Capped(writer) => writer.was_truncated(),
-            Self::Stream(_) => false,
+            Self::Forward(_) | Self::Stream(_) => false,
         }
     }
 }
@@ -2141,11 +2152,49 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     abort_event: Option<&OwnedHandle>,
     max_pipe_bytes: usize,
 ) -> Result<ExternalResult, String> {
+    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
+    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
+    let outcome = run_external_into(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader,
+        deadline,
+        abort_flag,
+        abort_event,
+        &mut stdout_sink,
+        &mut stderr_sink,
+    )?;
+    Ok(ExternalResult {
+        truncated: TruncatedStreams {
+            stdout: stdout_sink.was_truncated(),
+            stderr: stderr_sink.was_truncated(),
+        },
+        stdout: stdout_sink.into_bytes(),
+        stderr: stderr_sink.into_bytes(),
+        exit_code: outcome.exit_code,
+        reaped_helpers: outcome.reaped_helpers,
+        timed_out: outcome.timed_out,
+    })
+}
+
+/// Runs an external executable, handing its output to caller-owned sinks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_external_into<R: Read + Send + 'static>(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin_reader: Option<R>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    stdout_sink: &mut PipeSink,
+    stderr_sink: &mut PipeSink,
+) -> Result<ChildOutcome, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(ExternalResult {
-            truncated: TruncatedStreams::default(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+        return Ok(ChildOutcome {
             exit_code: 124,
             reaped_helpers: 0,
             timed_out: true,
@@ -2176,12 +2225,10 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         }
     };
 
-    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
-    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
     let outcome = child.drive(
         ChildMode::OneShot,
-        &mut stdout_sink,
-        &mut stderr_sink,
+        stdout_sink,
+        stderr_sink,
         deadline,
         (abort_flag, abort_event),
         ChildHooks::default(),
@@ -2192,17 +2239,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
-    Ok(ExternalResult {
-        truncated: TruncatedStreams {
-            stdout: stdout_sink.was_truncated(),
-            stderr: stderr_sink.was_truncated(),
-        },
-        stdout: stdout_sink.into_bytes(),
-        stderr: stderr_sink.into_bytes(),
-        exit_code: outcome.exit_code,
-        reaped_helpers: outcome.reaped_helpers,
-        timed_out: outcome.timed_out,
-    })
+    Ok(outcome)
 }
 
 /// Inspects the Windows volume hosting `path` (e.g. `F:\`, `NTFS` vs `ReFS` Dev Drive).

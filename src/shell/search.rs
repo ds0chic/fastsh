@@ -33,7 +33,9 @@ use crate::workspace_cache::{
 
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
-use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected, DisplayPrefix};
+use super::fs_ops::{
+    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
+};
 use super::ExecStats;
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
@@ -1904,9 +1906,7 @@ pub(super) fn run_search_sync(
     if path_args.is_empty() && has_stdin {
         let mut buf = Vec::new();
         if let Some(stdin) = stdin {
-            stdin
-                .clone()
-                .pipe_to(&mut buf)
+            crate::capture::read_piped_input(&mut PipeReadAdapter(stdin.clone()), &mut buf)
                 .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         }
         let line_nums = show_line_numbers.unwrap_or(false);

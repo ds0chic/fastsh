@@ -1654,7 +1654,7 @@ pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let mut read_diff_input = |p: &str, stderr: &mut W| -> Result<DiffFileLines, i32> {
         if p == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.read_to_end(&mut buf) {
+            if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 return Err(2);
             }

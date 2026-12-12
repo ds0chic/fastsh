@@ -3940,6 +3940,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_output_above_the_cap_reaches_pipes_and_redirects_intact() {
+        let base = std::env::temp_dir().join(format!("fastsh_ext_forward_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let big_len = crate::capture::MAX_PIPE_CAPTURE_BYTES + 2 * 1024 * 1024 + 2;
+        let mut data = vec![b'a'; big_len];
+        data[big_len - 6..].copy_from_slice(b"\nLAST\n");
+        fs::write(base.join("big.txt"), &data).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        for (cmd, expected, truncated) in [
+            ("cmd /c type big.txt | wc -c", big_len.to_string(), false),
+            ("cmd /c type big.txt | tail -1", "LAST".to_string(), false),
+            ("cmd /c type big.txt | head -c 3", "aaa".to_string(), false),
+            ("cmd /c type big.txt > copy.txt", String::new(), false),
+            ("env X=1 cmd /c type big.txt | head -c 3", "aaa".to_string(), true),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim(), expected, "{cmd}");
+            assert_eq!(out.stdout_truncated, truncated, "{cmd}");
+            assert_eq!(out.stderr.contains("truncated"), truncated, "{cmd}: {}", out.stderr);
+        }
+        assert!(fs::read(base.join("copy.txt")).unwrap() == data);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn after_any_cleanup_runs_when_the_producer_has_no_output() {
+        let job = |id: Option<&str>, cmd: &str, after: &[&str], after_any: &[&str]| BatchJob {
+            cmd: cmd.into(),
+            id: id.map(Into::into),
+            cwd: None,
+            timeout_ms: None,
+            after: after.iter().map(|s| s.to_string()).collect(),
+            after_any: after_any.iter().map(|s| s.to_string()).collect(),
+        };
+        let out = run_batch(
+            vec![
+                job(Some("bad"), "if true; then echo x; fi", &[], &[]),
+                job(Some("skipped"), "echo x", &["bad"], &[]),
+                job(None, "echo \"[$FILE_bad]\" CLEANUP", &[], &["bad"]),
+                job(None, "echo \"[$FILE_skipped]\" CLEANUP", &[], &["skipped"]),
+                job(None, "cat $FILE_bad", &["bad"], &[]),
+            ],
+            None,
+        )
+        .await;
+        assert!(out.results[0].is_err() && out.results[1].is_err());
+        for i in [2, 3] {
+            assert_eq!(out.results[i].as_ref().unwrap().stdout.trim(), "[] CLEANUP");
+        }
+        assert!(out.results[4].as_ref().unwrap_err().contains("dependency 'bad' failed"));
+    }
+
+    #[tokio::test]
     async fn inprocess_capture_capped_at_max_pipe_bytes_intermediate_uncapped() {
         use std::io::Write as _;
 
