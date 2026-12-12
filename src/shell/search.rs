@@ -577,7 +577,7 @@ impl WorkspaceWalk {
                     };
                     std::thread::scope(|scope| {
                         for _ in 0..workers {
-                            scope.spawn(&worker);
+                            scope.spawn(worker);
                         }
                     });
                 }
