@@ -153,17 +153,13 @@ impl RunOutput {
         out.push(']');
     }
 
-    // Keep standalone rendering available; CLI batches append without an intermediate String.
+    // Keep standalone rendering available without coupling execution to CLI framing.
     #[allow(dead_code)]
     pub fn format_output(&self) -> String {
         let mut out = String::with_capacity(self.stdout.len() + self.stderr.len() + 64);
-        self.append_output(&mut out);
+        StreamBody::raw(self).push_combined_into(&mut out);
+        self.push_timing_footer(&mut out);
         out
-    }
-
-    fn append_output(&self, out: &mut String) {
-        StreamBody::raw(self).push_combined_into(out);
-        self.push_timing_footer(out);
     }
 }
 
@@ -216,35 +212,51 @@ impl BatchCounts {
 }
 
 impl BatchOutput {
-    /// CLI batches retain raw text, full commands and the original error prefix.
-    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
-        let capacity = cmds
-            .iter()
-            .zip(&self.results)
-            .map(|(job, result)| {
-                let body_len = match result {
-                    Ok(run) => run.stdout.len() + run.stderr.len(),
-                    Err(err) => err.len(),
-                };
-                job.cmd.len() + body_len + 64
-            })
-            .sum::<usize>();
-        let mut out = String::with_capacity(capacity + 80);
+    /// Raw CLI framing, without the final println newline. Keep measuring after
+    /// the first write error: the CLI ledger records the full formatted length.
+    pub(crate) fn write_output(
+        &self,
+        cmds: &[BatchJob],
+        out: &mut impl Write,
+    ) -> (usize, io::Result<()>) {
         let mut counts = BatchCounts::default();
+        let mut frame = String::with_capacity(128);
+        let mut bytes = 0;
+        let mut written = Ok(());
         for (i, (job, result)) in cmds.iter().zip(&self.results).enumerate() {
+            // Coalesce the previous footer and the next header, never the bodies.
             if i > 0 {
-                out.push_str("\n\n");
+                frame.push_str("\n\n");
             }
-            let _ = writeln!(out, "=== [{}] {} ===", i + 1, job.cmd);
+            let _ = writeln!(frame, "=== [{}] {} ===", i + 1, job.cmd);
+            bytes += frame.len();
+            written = written.and_then(|()| out.write_all(frame.as_bytes()));
+            frame.clear();
             counts.record(result);
             match result {
-                Ok(run) => run.append_output(&mut out),
+                Ok(run) => {
+                    let body = StreamBody::raw(run);
+                    bytes += body.combined_len();
+                    written = written.and_then(|()| body.write_combined_to(out));
+                    run.push_timing_footer(&mut frame);
+                }
                 Err(err) => {
-                    let _ = write!(out, "error: {err}\n[0ms · error]");
+                    let _ = write!(frame, "error: {err}\n[0ms · error]");
                 }
             }
         }
-        counts.append_footer(&mut out, self, false);
-        out
+        counts.append_footer(&mut frame, self, false);
+        bytes += frame.len();
+        (
+            bytes,
+            written.and_then(|()| out.write_all(frame.as_bytes())),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
+        let mut bytes = Vec::new();
+        self.write_output(cmds, &mut bytes).1.expect("write to Vec");
+        String::from_utf8(bytes).expect("CLI framing and output are UTF-8")
     }
 }

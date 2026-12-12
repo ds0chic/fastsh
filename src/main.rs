@@ -906,6 +906,24 @@ fn write_cli_run_output(
     Ok(())
 }
 
+fn write_cli_batch_output(
+    batch: &shell::BatchOutput,
+    jobs: &[BatchJob],
+    stdout: &mut impl Write,
+) -> (output::FormattedOutput, std::io::Result<()>) {
+    let (bytes, written) = batch.write_output(jobs, stdout);
+    let written = written
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush());
+    let measured = output::FormattedOutput {
+        text: String::new(),
+        raw_bytes: bytes,
+        sent_bytes: bytes,
+        spilled: false,
+    };
+    (measured, written)
+}
+
 /// Do not report a successful export of a partial file. This policy belongs
 /// to the CLI, not to the shell's pipeline, DAG dependencies or MCP results.
 fn cli_run_exit_code(out: &shell::RunOutput, stdout_is_tty: bool) -> i32 {
@@ -1055,7 +1073,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 None,
             )
             .await;
-            let measured = output::FormattedOutput::verbatim(batch_out.format_output(&jobs));
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            let (measured, written) = write_cli_batch_output(&batch_out, &jobs, &mut stdout);
+            // Already flushed explicitly. Don't retry a failed write on drop.
+            let _ = stdout.into_parts();
             metrics::record_event(&metrics::build_batch_event(
                 "cli",
                 "batch",
@@ -1063,7 +1084,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &batch_out,
                 &measured,
             ));
-            println!("{}", measured.text);
+            // Match println!: emit the metric even if stdout failed, then report the error.
+            written.unwrap_or_else(|error| panic!("failed printing to stdout: {error}"));
             let mut exit_code = 0i32;
             for r in &batch_out.results {
                 match r {
@@ -1325,6 +1347,63 @@ mod tests {
         assert!(recorded.iter().all(|e| e.failed == 1));
         let _ = std::fs::remove_file(&metrics_file);
         let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+    }
+
+    #[test]
+    fn cli_batch_counts_raw_utf8_without_final_newline_even_on_io_error() {
+        let jobs: Vec<_> = ["echo α", "next"]
+            .into_iter()
+            .map(|cmd| BatchJob {
+                id: None,
+                cmd: cmd.into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            })
+            .collect();
+        let batch = shell::BatchOutput {
+            results: vec![Err("bad".into()), Err("skipped: dependency".into())],
+            total_elapsed_ms: 8,
+        };
+        let expected = concat!(
+            "=== [1] echo α ===\nerror: bad\n[0ms · error]\n\n",
+            "=== [2] next ===\nerror: skipped: dependency\n[0ms · error]\n\n",
+            "[8ms · 2 jobs · 0 built-in · 2 failed]"
+        );
+        let mut buf = Vec::new();
+        let (measured, result) = write_cli_batch_output(&batch, &jobs, &mut buf);
+        result.unwrap();
+        assert_eq!(buf, format!("{expected}\n").as_bytes());
+        assert_eq!(measured.sent_bytes, expected.len());
+        assert_eq!(measured.raw_bytes, expected.len());
+        assert!(measured.text.is_empty() && !measured.spilled);
+
+        struct FailAt(usize);
+        impl Write for FailAt {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = self.0.min(bytes.len());
+                self.0 -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::WriteZero.into())
+            }
+        }
+        for limit in [0, 3, expected.len(), expected.len() + 1] {
+            let (size, status) = write_cli_batch_output(&batch, &jobs, &mut FailAt(limit));
+            assert_eq!(size.sent_bytes, expected.len());
+            let kind = if limit > expected.len() {
+                std::io::ErrorKind::WriteZero
+            } else {
+                std::io::ErrorKind::BrokenPipe
+            };
+            assert_eq!(status.unwrap_err().kind(), kind);
+        }
     }
 
     #[test]
