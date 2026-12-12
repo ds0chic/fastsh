@@ -2913,6 +2913,7 @@ mod tests {
         RunOutput {
             stdout: stdout.to_string(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 5,

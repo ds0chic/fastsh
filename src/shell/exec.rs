@@ -31,7 +31,7 @@ use crate::builtins_text::{
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
-use crate::capture::{CappedWriter, MAX_PIPE_CAPTURE_BYTES};
+use crate::capture::{CappedWriter, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
@@ -4266,6 +4266,7 @@ impl ShellCommand for ExternalWinCommand {
                 }
                 match res {
                     Ok(ext) => {
+                        stats_for_ext.record_truncation(ext.truncated);
                         if ext.reaped_helpers > 0 {
                             stats_for_ext
                                 .reaped_helpers
@@ -4376,6 +4377,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
     RunOutput {
         stdout: String::new(),
         raw_stdout_bytes: None,
+        stdout_truncated: false,
         stderr: if msg.ends_with('\n') {
             msg.to_string()
         } else {
@@ -4440,10 +4442,12 @@ fn direct_run_output(
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
     let elapsed = start.elapsed();
-    let (raw_stdout_bytes, web_tag, hint, source_ref) = {
+    let (raw_stdout_bytes, stdout_truncated, web_tag, hint, source_ref) = {
         let mut meta = stats.meta.lock();
+        meta.truncated.append_warning(&mut stderr);
         (
             meta.raw_stdout_bytes.take(),
+            meta.truncated.stdout,
             meta.web_tag.clone(),
             meta.hint.clone(),
             meta.source_ref.clone(),
@@ -4452,6 +4456,7 @@ fn direct_run_output(
     RunOutput {
         stdout,
         raw_stdout_bytes,
+        stdout_truncated,
         stderr,
         exit_code,
         elapsed_ms: elapsed.as_millis(),
@@ -4598,6 +4603,7 @@ async fn try_direct_external(
         }
         match res {
             Ok(ext) => {
+                stats_for_ext.record_truncation(ext.truncated);
                 if ext.reaped_helpers > 0 {
                     stats_for_ext
                         .reaped_helpers
@@ -5037,6 +5043,7 @@ async fn try_direct_builtin_named(
                             Ok(Ok(Err(e))) => Err(e),
                             Ok(Err(join_err)) => return Err(join_err.into()),
                             Err(_elapsed) => Ok(runner_win::ExternalResult {
+                                truncated: TruncatedStreams::default(),
                                 exit_code: 124,
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
@@ -5054,6 +5061,7 @@ async fn try_direct_builtin_named(
             used_external = true;
             match ext_res {
                 Ok(ext) => {
+                    stats.record_truncation(ext.truncated);
                     if ext.reaped_helpers > 0 {
                         stats
                             .reaped_helpers
@@ -5342,8 +5350,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let abort_event_outer = abort_event.clone();
     let stats_outer = stats.clone();
     let cancel_outer = cancel.clone();
-    let mut exec_handle =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let mut exec_handle = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(i32, CapturedPipe, CapturedPipe)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let mut custom_commands =
@@ -5532,33 +5540,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         || stats_for_thread.timed_out.load(Ordering::Relaxed)
                         || stats_for_thread.abort_flag.load(Ordering::Relaxed));
                 let (stdout, stderr) = if aborted {
-                    let mut stdout_handle = stdout_handle;
-                    let mut stderr_handle = stderr_handle;
-                    let out_b = match tokio::time::timeout(
-                        Duration::from_millis(60),
-                        &mut stdout_handle,
+                    (
+                        drain_aborted_pipe(stdout_handle).await,
+                        drain_aborted_pipe(stderr_handle).await,
                     )
-                    .await
-                    {
-                        Ok(res) => res.unwrap_or_default(),
-                        Err(_) => {
-                            stdout_handle.abort();
-                            Vec::new()
-                        }
-                    };
-                    let err_b = match tokio::time::timeout(
-                        Duration::from_millis(60),
-                        &mut stderr_handle,
-                    )
-                    .await
-                    {
-                        Ok(res) => res.unwrap_or_default(),
-                        Err(_) => {
-                            stderr_handle.abort();
-                            Vec::new()
-                        }
-                    };
-                    (out_b, err_b)
                 } else {
                     (
                         stdout_handle.await.unwrap_or_default(),
@@ -5567,15 +5552,16 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 };
                 Ok((exit_code, stdout, stderr))
             }))
-        });
+        },
+    );
 
-    let (exit_code, stdout_bytes, stderr_bytes, watchdog_timed_out) =
+    let (exit_code, stdout_capture_result, stderr_capture_result, watchdog_timed_out) =
         if timeout_ms.is_none() && cancel_outer.is_none() {
             let (code, out, err) = exec_handle.await??;
             (code, out, err, None)
         } else {
             type ExecJoinResult =
-                Result<anyhow::Result<(i32, Vec<u8>, Vec<u8>)>, tokio::task::JoinError>;
+                Result<anyhow::Result<(i32, CapturedPipe, CapturedPipe)>, tokio::task::JoinError>;
             enum RaceOutcome {
                 Done(ExecJoinResult),
                 Cancelled,
@@ -5618,8 +5604,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 drop(exec_handle);
                 (
                     124,
-                    Vec::new(),
-                    WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+                    CapturedPipe::default(),
+                    CapturedPipe {
+                        bytes: WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+                        truncated: false,
+                    },
                     Some(timed_out),
                 )
             };
@@ -5646,16 +5635,20 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             }
         };
 
+    let stdout_truncated = stdout_capture_result.truncated;
+    stats.record_truncation(TruncatedStreams {
+        stdout: stdout_truncated,
+        stderr: stderr_capture_result.truncated,
+    });
     let final_pref = ctx_for_decode.fallback_preference();
     let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
-        stdout_bytes,
+        stdout_capture_result.bytes,
         final_pref,
         true,
         ephemeral_direct,
     );
-    let dec_err = crate::encoding::decode_vec_smart(stderr_bytes, final_pref, true);
-    ctx_for_decode
-        .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+    let dec_err = crate::encoding::decode_vec_smart(stderr_capture_result.bytes, final_pref, true);
+    ctx_for_decode.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
     let stdout = dec_out.text;
     let mut stderr = dec_err.text;
     crate::encoding::append_lossy_encoding_warning(
@@ -5681,11 +5674,13 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let elapsed_us = elapsed.as_micros();
     let (web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
+        meta.truncated.append_warning(&mut stderr);
         (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
     };
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes,
+        stdout_truncated,
         stderr,
         exit_code,
         elapsed_ms,
@@ -5716,14 +5711,33 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
+#[derive(Default)]
+struct CapturedPipe {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+async fn drain_aborted_pipe(mut reader: tokio::task::JoinHandle<CapturedPipe>) -> CapturedPipe {
+    match tokio::time::timeout(Duration::from_millis(60), &mut reader).await {
+        Ok(res) => res.unwrap_or_default(),
+        Err(_) => {
+            reader.abort();
+            CapturedPipe::default()
+        }
+    }
+}
+
 fn pipe_to_capped_vec_handle(
     reader: ShellPipeReader,
     cap: usize,
-) -> tokio::task::JoinHandle<Vec<u8>> {
+) -> tokio::task::JoinHandle<CapturedPipe> {
     tokio::task::spawn_blocking(move || {
         let mut writer = CappedWriter::new(cap);
         let _ = reader.pipe_to(&mut writer);
-        writer.into_vec()
+        CapturedPipe {
+            truncated: writer.was_truncated(),
+            bytes: writer.into_vec(),
+        }
     })
 }
 
@@ -5755,6 +5769,10 @@ where
     let mut out_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
     let mut err_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
     let code = f(&mut out_w, &mut err_w);
+    ctx.stats.record_truncation(TruncatedStreams {
+        stdout: out_w.was_truncated(),
+        stderr: err_w.was_truncated(),
+    });
     decode_captured(ctx, code, out_w.into_vec(), err_w.into_vec())
 }
 
@@ -5851,6 +5869,7 @@ pub(crate) fn dispatch_subcommand(
     }
     match res {
         Ok(ext) => {
+            ctx.stats.record_truncation(ext.truncated);
             let pref = crate::encoding::fallback_preference_from_env_map(Some(env));
             let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
             let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);

@@ -456,6 +456,7 @@ impl FastshMcp {
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
+                    stdout_truncated: false,
                     stderr: e.to_string(),
                     exit_code: 1,
                     elapsed_ms: elapsed.as_millis(),
@@ -905,6 +906,16 @@ fn write_cli_run_output(
     Ok(())
 }
 
+/// Do not report a successful export of a partial file. This policy belongs
+/// to the CLI, not to the shell's pipeline, DAG dependencies or MCP results.
+fn cli_run_exit_code(out: &shell::RunOutput, stdout_is_tty: bool) -> i32 {
+    if out.exit_code == 0 && !stdout_is_tty && out.stdout_truncated {
+        74 // EX_IOERR
+    } else {
+        out.exit_code
+    }
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
@@ -970,8 +981,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &out,
                 &measured,
             ));
-            if out.exit_code != 0 {
-                std::process::exit(out.exit_code);
+            let exit_code = cli_run_exit_code(&out, stdout_is_tty);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
         Commands::Batch {
@@ -1320,6 +1332,7 @@ mod tests {
         let out = shell::RunOutput {
             stdout: "hello\n".to_string(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: "warn".to_string(),
             exit_code: 0,
             elapsed_ms: 2,
@@ -1375,6 +1388,7 @@ mod tests {
         let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
             stdout: big_md.clone(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 10,
@@ -1568,6 +1582,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cli_redirect_fails_only_on_confirmed_final_stdout_loss_after_success() {
+        let cap = crate::capture::MAX_PIPE_CAPTURE_BYTES;
+        let dir = std::env::temp_dir().join(format!("fastsh_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy();
+        let mut data = vec![0u8; cap + 1];
+        data[1] = 0xff; // force the raw binary path, not simply UTF-8 containing NULs
+        for len in [cap, cap + 1] {
+            std::fs::write(dir.join("payload.bin"), &data[..len]).unwrap();
+            for cmd in ["cat payload.bin", "cat payload.bin; true"] {
+                let mut out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(out.exit_code, 0);
+                assert_eq!(out.stdout_truncated, len > cap);
+                assert!(out.raw_stdout_bytes.is_some());
+                assert_eq!(
+                    cli_run_exit_code(&out, false),
+                    if len > cap { 74 } else { 0 }
+                );
+                assert_eq!(cli_run_exit_code(&out, true), 0);
+                let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                write_cli_run_output(&out, true, false, false, &mut stdout, &mut stderr).unwrap();
+                assert_eq!(stdout.len(), cap);
+                assert!(stdout == data[..cap]);
+                let warnings = String::from_utf8(stderr).unwrap();
+                assert_eq!(
+                    warnings.matches("stdout truncated").count(),
+                    usize::from(len > cap)
+                );
+                out.exit_code = 7;
+                assert_eq!(cli_run_exit_code(&out, false), 7);
+            }
+        }
+        std::fs::remove_file(dir.join("payload.bin")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]

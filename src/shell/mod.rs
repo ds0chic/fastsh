@@ -107,6 +107,7 @@ pub struct SourceRef {
 
 #[derive(Debug, Default)]
 pub(crate) struct ExecMeta {
+    pub truncated: crate::capture::TruncatedStreams,
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
@@ -130,6 +131,16 @@ pub struct ExecStats {
     pub web_cached_hits: AtomicUsize,
 }
 
+impl ExecStats {
+    fn record_truncation(&self, observed: crate::capture::TruncatedStreams) {
+        if observed.stdout || observed.stderr {
+            let mut meta = self.meta.lock();
+            meta.truncated.stdout |= observed.stdout;
+            meta.truncated.stderr |= observed.stderr;
+        }
+    }
+}
+
 /// Output of a single `run_command` execution.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
@@ -137,6 +148,9 @@ pub struct RunOutput {
     /// Original raw bytes for binary stdout on CLI `fastsh run` so non-TTY redirects
     /// pass binary streams through without UTF-8 `U+FFFD` corruption.
     pub raw_stdout_bytes: Option<Vec<u8>>,
+    /// Only the final sink can certify an incomplete export. An upstream
+    /// command may also have lost bytes without truncating the final output.
+    pub(crate) stdout_truncated: bool,
     pub stderr: String,
     pub exit_code: i32,
     pub elapsed_ms: u128,
@@ -3944,15 +3958,18 @@ mod tests {
         assert_eq!(direct.exit_code, 0, "stderr: {}", direct.stderr);
         assert_eq!(direct.stdout.len(), cap);
         assert!(direct.stdout.bytes().all(|b| b == b'a'));
+        assert_eq!(direct.stderr.matches("stdout truncated").count(), 1);
 
         let deno = run_command("cat big.txt; echo END", Some(&cwd), None).await.unwrap();
         assert_eq!(deno.exit_code, 0, "stderr: {}", deno.stderr);
         assert_eq!(deno.stdout.len(), cap);
         assert!(deno.stdout.bytes().all(|b| b == b'a'));
+        assert_eq!(deno.stderr.matches("stdout truncated").count(), 1);
 
         let piped = run_command("cat big.txt | wc -c", Some(&cwd), None).await.unwrap();
         assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
         assert_eq!(piped.stdout.trim(), big_len.to_string());
+        assert!(!piped.stderr.contains("truncated"));
 
         let _ = fs::remove_dir_all(&base);
     }

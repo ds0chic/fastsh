@@ -47,7 +47,7 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
-use crate::capture::{CappedWriter, MAX_PIPE_CAPTURE_BYTES};
+use crate::capture::{CappedWriter, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -230,6 +230,7 @@ pub struct SpawnedProcess {
 
 /// Result from `run_external`.
 pub struct ExternalResult {
+    pub(crate) truncated: TruncatedStreams,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: i32,
@@ -1374,7 +1375,6 @@ impl PipeSink {
         }
     }
 
-    #[cfg(test)]
     fn was_truncated(&self) -> bool {
         match self {
             Self::Capped(writer) => writer.was_truncated(),
@@ -2143,6 +2143,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
 ) -> Result<ExternalResult, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return Ok(ExternalResult {
+            truncated: TruncatedStreams::default(),
             stdout: Vec::new(),
             stderr: Vec::new(),
             exit_code: 124,
@@ -2192,6 +2193,10 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     drop(stdin_thread);
 
     Ok(ExternalResult {
+        truncated: TruncatedStreams {
+            stdout: stdout_sink.was_truncated(),
+            stderr: stderr_sink.was_truncated(),
+        },
         stdout: stdout_sink.into_bytes(),
         stderr: stderr_sink.into_bytes(),
         exit_code: outcome.exit_code,
@@ -2576,6 +2581,7 @@ mod tests {
         assert!(!res.timed_out);
         assert_eq!(res.stdout.len(), 2048);
         assert_eq!(res.stderr.len(), 2048);
+        assert!(res.truncated.stdout && res.truncated.stderr);
 
         let mut sink = PipeSink::capped(8);
         sink.push(b"12345");

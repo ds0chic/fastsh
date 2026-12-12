@@ -1,8 +1,35 @@
 //! Bounded byte capture shared by direct builtins, shell pipes and Win32 IOCP.
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Loss observed at any capture boundary during a command. Never insert
+/// warning text into an intermediate stream or into redirected stdout.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TruncatedStreams {
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl TruncatedStreams {
+    pub(crate) fn append_warning(self, stderr: &mut String) {
+        let streams = match (self.stdout, self.stderr) {
+            (false, false) => return,
+            (true, false) => "stdout",
+            (false, true) => "stderr",
+            (true, true) => "stdout and stderr",
+        };
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        let _ = writeln!(
+            stderr,
+            "[fastsh: {streams} truncated at {MAX_PIPE_CAPTURE_BYTES} bytes per stream; output is incomplete]"
+        );
+    }
+}
 
 /// Retain a prefix, but consume every chunk so producers can drain to EOF.
 pub(crate) struct CappedWriter {
@@ -48,7 +75,6 @@ impl CappedWriter {
         self.buf
     }
 
-    #[cfg(test)]
     pub(crate) fn was_truncated(&self) -> bool {
         self.truncated
     }
@@ -87,6 +113,27 @@ mod tests {
                 let valid_end = (0..=end).rev().find(|&i| text.is_char_boundary(i)).unwrap();
                 assert_eq!(decoded.into_vec(), &bytes[..valid_end]);
             }
+        }
+    }
+
+    #[test]
+    fn truncation_warning_preserves_stderr_and_identifies_lost_streams() {
+        let mut stderr = "original".to_owned();
+        TruncatedStreams::default().append_warning(&mut stderr);
+        assert_eq!(stderr, "original");
+        for (out, err, expected) in [
+            (true, false, "stdout"),
+            (false, true, "stderr"),
+            (true, true, "stdout and stderr"),
+        ] {
+            let mut text = stderr.clone();
+            TruncatedStreams {
+                stdout: out,
+                stderr: err,
+            }
+            .append_warning(&mut text);
+            assert!(text.starts_with(&format!("original\n[fastsh: {expected} truncated")));
+            assert_eq!(text.lines().count(), 2);
         }
     }
 
