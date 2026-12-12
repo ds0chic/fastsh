@@ -26,11 +26,47 @@ pub async fn run_batch_with_root(
     run_batch_with_opts(jobs, max_concurrency, root, false).await
 }
 
-#[derive(Clone)]
 struct JobDone {
     ok: bool,
     out_val: String,
-    file_val: Option<PathBuf>,
+    file: DependencyFile,
+}
+
+enum DependencyFile {
+    NotRequested,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+impl DependencyFile {
+    async fn save(payload: String) -> Self {
+        tokio::task::spawn_blocking(move || match output::save_dependency_file(&payload) {
+            Ok(path) => Self::Ready(canonicalize_clean(&path).unwrap_or(path)),
+            Err(err) => Self::Failed(err.to_string()),
+        })
+        .await
+        .unwrap_or_else(|err| Self::Failed(format!("writer task failed: {err}")))
+    }
+}
+
+// The job state owns its file, including when a pending writer outlives cancellation.
+impl Drop for DependencyFile {
+    fn drop(&mut self) {
+        if let Self::Ready(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Match a complete Windows environment name, not FILE_a inside FILE_aa.
+/// This also covers braced expansions, printenv and native %FILE_a% callers.
+fn references_file(cmd: &str, id: &str) -> bool {
+    cmd.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| {
+            word.len() == 5 + id.len()
+                && word[..5].eq_ignore_ascii_case("FILE_")
+                && word[5..].eq_ignore_ascii_case(id)
+        })
 }
 
 /// OUT_<id> receives a trimmed UTF-8 prefix, not a copy of the full file payload.
@@ -84,14 +120,22 @@ fn resolve_ready_deps(
                 OsString::from(format!("OUT_{dep_id}")),
                 OsString::from(&st.out_val),
             );
-            if let Some(ref fp) = st.file_val {
-                dep_env.insert(
-                    OsString::from(format!("FILE_{dep_id}")),
-                    fp.as_os_str().to_os_string(),
-                );
-                if seen_files.insert(fp.clone()) {
-                    dep_allowed_files.push(fp.clone());
+            match &st.file {
+                DependencyFile::Ready(path) => {
+                    dep_env.insert(
+                        OsString::from(format!("FILE_{dep_id}")),
+                        path.as_os_str().to_os_string(),
+                    );
+                    if seen_files.insert(path.clone()) {
+                        dep_allowed_files.push(path.clone());
+                    }
                 }
+                DependencyFile::Failed(reason) if references_file(&job.cmd, dep_id) => {
+                    return DepResolution::Skip(format!(
+                        "skipped: FILE_{dep_id} unavailable: {reason}"
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -106,17 +150,6 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-struct BatchTempCleaner(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
-
-impl Drop for BatchTempCleaner {
-    fn drop(&mut self) {
-        let paths = std::mem::take(&mut *self.0.lock());
-        for p in paths {
-            let _ = fs::remove_file(p);
-        }
     }
 }
 
@@ -293,26 +326,18 @@ pub(crate) async fn run_batch_borrowed(
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
-    // Match `FILE_<dep>` case-insensitively because Windows env vars & shell var
-    // names are case-insensitive (`exec.rs` uppercases `$file_a` -> `FILE_A`).
-    let file_referenced_ids: Arc<HashSet<usize>> = Arc::new(
-        jobs.iter()
-            .flat_map(|j| {
-                let cmd_upper = j.cmd.to_ascii_uppercase();
-                j.after
-                    .iter()
-                    .chain(j.after_any.iter())
-                    .filter(move |dep| {
-                        cmd_upper.contains(&format!("FILE_{}", dep.to_ascii_uppercase()))
-                    })
-                    .filter_map(|dep| id_map.get(dep).copied())
-            })
-            .collect(),
-    );
-    let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
-    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
+    let file_referenced_ids: HashSet<usize> = jobs
+        .iter()
+        .flat_map(|job| {
+            job.after
+                .iter()
+                .chain(&job.after_any)
+                .filter(|id| references_file(&job.cmd, id))
+                .map(|id| id_map[id])
+        })
+        .collect();
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
-        Arc::new(parking_lot::Mutex::new(vec![None; n]));
+        Arc::new(parking_lot::Mutex::new((0..n).map(|_| None).collect()));
 
     let futs = jobs.iter().map(|job| {
         let sem = sem.clone();
@@ -321,8 +346,7 @@ pub(crate) async fn run_batch_borrowed(
         let batch_cancel = batch_cancel.clone();
         let cancel = cancel.clone();
         let id_map = id_map.clone();
-        let file_referenced_ids = file_referenced_ids.clone();
-        let temp_files = temp_files.clone();
+        let file_referenced_ids = &file_referenced_ids;
         let done_states = done_states.clone();
         let my_idx = job.id.as_ref().and_then(|id| id_map.get(id).copied());
 
@@ -446,33 +470,19 @@ pub(crate) async fn run_batch_borrowed(
             }
 
             if let Some(idx) = my_idx {
-                let (out_val, file_val) = match &res {
-                    Ok(r) => {
-                        let file_opt = if file_referenced_ids.contains(&idx) {
-                            let payload = r.stdout.clone();
-                            tokio::task::spawn_blocking(move || {
-                                crate::output::save_overflow_file(&payload)
-                                    .ok()
-                                    .map(|p| canonicalize_clean(&p).unwrap_or(p))
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            .inspect(|canon| {
-                                temp_files.lock().push(canon.clone());
-                            })
-                        } else {
-                            None
-                        };
-                        (dependency_value(&r.stdout).to_owned(), file_opt)
+                let out_val = res
+                    .as_ref()
+                    .map(|run| dependency_value(&run.stdout).to_owned())
+                    .unwrap_or_default();
+                let file = if file_referenced_ids.contains(&idx) {
+                    match &res {
+                        Ok(run) => DependencyFile::save(run.stdout.clone()).await,
+                        Err(_) => DependencyFile::Failed("producer returned no output".into()),
                     }
-                    Err(_) => (String::new(), None),
+                } else {
+                    DependencyFile::NotRequested
                 };
-                done_states.lock()[idx] = Some(JobDone {
-                    ok,
-                    out_val,
-                    file_val,
-                });
+                done_states.lock()[idx] = Some(JobDone { ok, out_val, file });
                 notify.notify_waiters();
             } else if fail_fast && !ok {
                 notify.notify_waiters();
@@ -491,7 +501,57 @@ pub(crate) async fn run_batch_borrowed(
 
 #[cfg(test)]
 mod tests {
-    use super::dependency_value;
+    use super::*;
+
+    #[test]
+    fn dependency_file_names_are_case_insensitive_and_exact() {
+        for cmd in [
+            "cat $file_a",
+            "cat ${FILE_A}",
+            "echo %FILE_a%",
+            "printenv FILE_a",
+        ] {
+            assert!(references_file(cmd, "a"), "{cmd}");
+        }
+        for cmd in [
+            "cat $FILE_aa",
+            "cat $FILE_a_1",
+            "echo $OUT_a",
+            "echo PROFILE_a",
+        ] {
+            assert!(!references_file(cmd, "a"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn failed_artifact_skips_only_consumers_of_that_file() {
+        let states = [Some(JobDone {
+            ok: true,
+            out_val: "payload".into(),
+            file: DependencyFile::Failed("disk full".into()),
+        })];
+        let ids = HashMap::from([("a".to_owned(), 0)]);
+        let mut job = BatchJob {
+            cmd: "cat $FILE_a".into(),
+            id: None,
+            cwd: None,
+            timeout_ms: None,
+            after: vec!["a".into()],
+            after_any: vec![],
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                resolve_ready_deps(&job, &ids, &states),
+                DepResolution::Skip(msg) if msg.contains("FILE_a") && msg.contains("disk full")
+            ));
+            std::mem::swap(&mut job.after, &mut job.after_any);
+        }
+        job.cmd = "echo $OUT_a".into();
+        let DepResolution::Ready { dep_env, .. } = resolve_ready_deps(&job, &ids, &states) else {
+            panic!("an OUT consumer should not require a file");
+        };
+        assert_eq!(dep_env[&OsString::from("OUT_a")], "payload");
+    }
 
     #[test]
     fn dependency_value_trims_before_clipping_at_a_utf8_boundary() {

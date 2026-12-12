@@ -120,6 +120,18 @@ pub fn save_overflow_file_with_writer<F>(
 where
     F: FnOnce(&mut dyn Write) -> Result<(), std::io::Error>,
 {
+    save_temp_file_with_writer("fastsh-out", write_fn)
+}
+
+/// A batch owns its dependency files; never collect them as ordinary spills.
+pub(crate) fn save_dependency_file(text: &str) -> std::io::Result<PathBuf> {
+    save_temp_file_with_writer("fastsh-dag", |w| w.write_all(text.as_bytes()))
+}
+
+fn save_temp_file_with_writer(
+    prefix: &str,
+    write_fn: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let temp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let ms = SystemTime::now()
@@ -136,7 +148,7 @@ where
     let mut opened: Option<(std::fs::File, PathBuf)> = None;
     for _ in 0..8 {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let save_path = temp_dir.join(format!("fastsh-out-{pid}-{ms}-{seq}.txt"));
+        let save_path = temp_dir.join(format!("{prefix}-{pid}-{ms}-{seq}.txt"));
         match OpenOptions::new().write(true).create_new(true).open(&save_path) {
             Ok(f) => {
                 opened = Some((f, save_path));
@@ -151,8 +163,11 @@ where
 
     match opened {
         Some((mut f, save_path)) => {
-            write_fn(&mut f)?;
-            f.flush()?;
+            if let Err(err) = write_fn(&mut f).and_then(|()| f.flush()) {
+                drop(f);
+                let _ = std::fs::remove_file(&save_path);
+                return Err(err);
+            }
             Ok(save_path)
         }
         None => Err(last_err.unwrap_or_else(|| {
@@ -3616,6 +3631,15 @@ mod tests {
             let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
+    }
+
+    #[test]
+    fn dependency_files_do_not_belong_to_the_overflow_collector() {
+        let path = save_dependency_file("payload").unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(!is_fastsh_overflow_filename(name));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "payload");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
