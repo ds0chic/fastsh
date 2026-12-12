@@ -216,12 +216,18 @@ impl FlatListing<'_> {
         abort: &AtomicBool,
         visible: impl Fn(&CachedFileEntry) -> bool,
     ) -> Option<(String, usize)> {
+        // None would replay the generic visitor. Consume a cancelled hit;
+        // the caller reports the abort separately and drops all output.
+        let cancelled = || Some((String::new(), 0));
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
         let mut keys = Vec::with_capacity(entries.len());
         {
             let _permit = WalkPermit::acquire();
             for entry in entries {
                 if abort.load(Ordering::Relaxed) {
-                    return Some((String::new(), 0));
+                    return cancelled();
                 }
                 if !visible(entry) || !(self.accepts)(entry) {
                     continue;
@@ -237,7 +243,13 @@ impl FlatListing<'_> {
 
         // All display keys have the same prefix, and ties emit identical bytes.
         // Only output keys are shortened; filters always see the original entry.
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
         keys.sort_unstable();
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
         let total = keys.len();
         if let Some(limit) = self.limit {
             keys.truncate(limit);
@@ -248,10 +260,13 @@ impl FlatListing<'_> {
         };
         let overhead = prefix.map_or(0, |p| p.len() + 1) + self.separator.len_utf8();
         let bytes = keys.iter().map(|s| s.len() + overhead).sum();
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
         let mut out = String::with_capacity(bytes);
         for key in &keys {
             if abort.load(Ordering::Relaxed) {
-                return Some((String::new(), 0));
+                return cancelled();
             }
             if let Some(prefix) = prefix {
                 out.push_str(prefix);
@@ -525,11 +540,12 @@ impl WorkspaceWalk {
                             &ctx.stats.abort_flag,
                             visible,
                         );
-                        if listing.rendered.is_some() {
+                        let aborted = ctx.stats.abort_flag.load(Ordering::Relaxed);
+                        if aborted || listing.rendered.is_some() {
                             return Ok(VisitOutcome {
                                 errors: Vec::new(),
                                 skipped_ignored: tree.skipped_ignored,
-                                aborted: ctx.stats.abort_flag.load(Ordering::Relaxed),
+                                aborted,
                             });
                         }
                     }
@@ -3646,6 +3662,22 @@ mod flat_listing_tests {
             Some((String::new(), 0))
         );
         let result = listing.render(&[entry("a"), entry("b")], &display, &abort, |_| {
+            abort.store(true, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(result, Some((String::new(), 0)));
+    }
+
+    #[test]
+    fn abort_on_last_entry_does_not_return_a_truncation_note_or_trigger_fallback() {
+        let abort = AtomicBool::new(false);
+        let listing = FlatListing {
+            accepts: &|_| true,
+            separator: '\n',
+            limit: Some(0),
+            rendered: None,
+        };
+        let result = listing.render(&[entry("a")], &DisplayPrefix::SameAsCwd, &abort, |_| {
             abort.store(true, Ordering::Relaxed);
             true
         });
