@@ -36,8 +36,11 @@ fn wait_timeout_unpoisoned<'a, T>(
 
 enum WaitForSpec {
     Port(u16),
-    Regex(RegexMatcher),
+    Regex(Arc<RegexMatcher>),
 }
+
+const WAIT_FOR_CACHE_MAX: usize = 32;
+const WAIT_FOR_CACHE_MAX_PATTERN_BYTES: usize = 1024;
 
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
@@ -112,14 +115,15 @@ impl SessionOutputState {
     /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
     /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
+        let floor = floor_offset.max(self.base_offset);
         let raw_from = cursor
             .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
-            .max(self.base_offset);
+            .max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
             .min(self.buf.len() as u64) as usize;
@@ -210,6 +214,7 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
     max_sessions: usize,
+    wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
 }
 
 impl Default for SessionManager {
@@ -243,6 +248,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -252,7 +258,29 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: max_sessions.max(1),
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn parse_wait_for_cached(&self, wait_for: &str) -> Result<WaitForSpec, String> {
+        if wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
+            return parse_wait_for(wait_for);
+        }
+        {
+            let cache = lock_unpoisoned(&self.wait_for_cache);
+            if let Some(matcher) = cache.get(wait_for) {
+                return Ok(WaitForSpec::Regex(Arc::clone(matcher)));
+            }
+        }
+        let matcher = Arc::new(build_regex_matcher(wait_for)?);
+        {
+            let mut cache = lock_unpoisoned(&self.wait_for_cache);
+            if cache.len() >= WAIT_FOR_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(wait_for.to_string(), Arc::clone(&matcher));
+        }
+        Ok(WaitForSpec::Regex(matcher))
     }
 
     fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
@@ -399,7 +427,7 @@ impl SessionManager {
 
         // Validate wait_for BEFORE spawning so an invalid regex or port:0 never leaks a child.
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
 
@@ -631,7 +659,7 @@ impl SessionManager {
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let shared = {
@@ -717,7 +745,7 @@ impl SessionManager {
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let (stdin_arc, shared) = {
@@ -859,14 +887,28 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
         }
         return Ok(WaitForSpec::Port(port));
     }
-    let matcher = RegexMatcherBuilder::new()
+    Ok(WaitForSpec::Regex(Arc::new(build_regex_matcher(wait_for)?)))
+}
+
+fn build_regex_matcher(wait_for: &str) -> Result<RegexMatcher, String> {
+    let primary = RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
-        .build(wait_for)
-        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))?;
-    Ok(WaitForSpec::Regex(matcher))
+        .build(wait_for);
+    match primary {
+        Ok(m) => Ok(m),
+        Err(e) if wait_for.contains("\\r") || wait_for.contains('\r') => RegexMatcherBuilder::new()
+            .multi_line(true)
+            .crlf(false)
+            .line_terminator(None)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .build(wait_for)
+            .map_err(|_| format!("invalid wait_for regex '{wait_for}': {e}")),
+        Err(e) => Err(format!("invalid wait_for regex '{wait_for}': {e}")),
+    }
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -1002,9 +1044,10 @@ fn wait_for_session_condition(
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
-            let mut scan_cursor = start_cursor
+            let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
                 .max(guard.base_offset);
+            let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
                 if is_cancelled(cancel) {
@@ -1014,7 +1057,7 @@ fn wait_for_session_condition(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor);
+                        guard.snapshot_window_from(scan_cursor, floor_offset);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
@@ -1934,7 +1977,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -1944,7 +1987,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 
@@ -2019,6 +2062,22 @@ mod tests {
     }
 
     #[test]
+    fn wait_for_cache_reuses_matchers_and_still_rejects_invalid_patterns() {
+        let mgr = SessionManager::new();
+        let a = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        let b = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        match (&a, &b) {
+            (WaitForSpec::Regex(ma), WaitForSpec::Regex(mb)) => {
+                assert!(Arc::ptr_eq(ma, mb), "compiled matcher should be cached");
+            }
+            _ => panic!("expected regex wait_for spec"),
+        }
+        assert!(mgr.parse_wait_for_cached("port:0").is_err());
+        assert!(mgr.parse_wait_for_cached("(unclosed").is_err());
+        assert!(mgr.parse_wait_for_cached("READY[0-9]+").is_ok());
+    }
+
+    #[test]
     fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
@@ -2064,5 +2123,17 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_wait_for_allows_regex_with_cr_escape() {
+        let spec = parse_wait_for(r"DONE_STEP\r?\nPS ").expect("should allow \\r?\\n");
+        match spec {
+            WaitForSpec::Regex(m) => {
+                use grep_matcher::Matcher;
+                assert!(m.is_match(b"hello\r\nDONE_STEP\r\nPS >").unwrap());
+            }
+            WaitForSpec::Port(_) => panic!("expected regex"),
+        }
     }
 }

@@ -8,7 +8,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,15 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
+use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AllocConsole() -> i32;
+}
+
+const ERROR_ACCESS_DENIED_WIN32: u32 = 5;
+
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
@@ -58,18 +67,6 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
-
-/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
-/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
-/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
-pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
-    if let Err(err) = std::str::from_utf8(buf) {
-        if err.error_len().is_none() {
-            buf.truncate(err.valid_up_to());
-        }
-    }
-}
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
@@ -120,6 +117,35 @@ pub fn signal_event(handle: &OwnedHandle) {
             SetEvent(handle.raw());
         }
     }
+}
+
+/// Gives this process a console exactly once when it has none (for example an
+/// MCP server launched by a GUI host), and hides the new console window.
+/// Children then inherit this console instead of each creating a fresh one
+/// (and its conhost helper) per spawn, which measured roughly 15-20ms of
+/// startup latency per external command. A no-console cmd.exe intermediate
+/// also silently drops grandchild stdio, so children must not be detached.
+static PROCESS_HAS_CONSOLE: OnceLock<bool> = OnceLock::new();
+
+fn ensure_process_console() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let attached = unsafe {
+            if AllocConsole() != 0 {
+                crate::ui::hide_console_window();
+                true
+            } else {
+                // ERROR_ACCESS_DENIED means a console is already attached.
+                // It may have no window, so GetConsoleWindow cannot tell.
+                GetLastError() == ERROR_ACCESS_DENIED_WIN32
+            }
+        };
+        let _ = PROCESS_HAS_CONSOLE.set(attached);
+    });
+}
+
+fn process_has_console() -> bool {
+    PROCESS_HAS_CONSOLE.get().copied().unwrap_or(false)
 }
 
 struct AttrListBuf {
@@ -204,6 +230,7 @@ pub struct SpawnedProcess {
 
 /// Result from `run_external`.
 pub struct ExternalResult {
+    pub(crate) truncated: TruncatedStreams,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: i32,
@@ -494,12 +521,16 @@ pub fn resolve_executable(
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     search_dirs.push(cwd.to_path_buf());
+    let mut cwd_in_path = false;
     if let Some(pv) = path_var {
         for seg in std::env::split_paths(pv) {
             if seg.as_os_str().is_empty() {
                 continue;
             }
             let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if dir == cwd {
+                cwd_in_path = true;
+            }
             if !search_dirs.iter().any(|d| d == &dir) {
                 search_dirs.push(dir);
             }
@@ -526,9 +557,10 @@ pub fn resolve_executable(
         }
         let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
         let store_cwd = if is_global { String::new() } else { cwd_key };
-        // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
-        // directory does not spuriously invalidate global PATH hits for other cwds.
-        if is_global && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+        // Drop caller's `cwd` (index 0) from global `prefix_dirs` unless `cwd` is itself
+        // an entry in `PATH`, so deleting caller1's directory does not spuriously invalidate
+        // global PATH hits for other cwds while preserving shadowing detection for PATH dirs.
+        if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
             prefix_dirs.remove(0);
         }
         guard.insert(
@@ -659,18 +691,82 @@ fn has_embedded_nul(s: &OsStr) -> bool {
     s.encode_wide().any(|u| u == 0)
 }
 
+fn is_cmd_exe_program(program: &Path) -> bool {
+    program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"))
+}
+
+fn append_cmd_exe_payload_arg(out: &mut String, arg: &OsStr) {
+    let s = arg.to_string_lossy();
+    let needs_quotes = s.is_empty() || s.chars().any(|c| matches!(c, ' ' | '\t' | '"'));
+    if !needs_quotes {
+        out.push_str(&s);
+        return;
+    }
+    // cmd.exe /c strips a single outer pair of quotes without interpreting \" escapes.
+    if s.starts_with('"') && s.ends_with('"') && s.bytes().filter(|&b| b == b'"').count() == 2 {
+        out.push_str(&s);
+    } else {
+        out.push('"');
+        out.push_str(&s);
+        out.push('"');
+    }
+}
+
 fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    for a in args {
+    let is_cmd = is_cmd_exe_program(program);
+    let mut after_cmd_exec_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
         if has_embedded_nul(a.as_os_str()) {
             return Err("process argument contains embedded NUL".to_string());
         }
+        if is_cmd && after_cmd_exec_flag {
+            let mut payload = String::new();
+            for (j, pa) in args[i..].iter().enumerate() {
+                if has_embedded_nul(pa.as_os_str()) {
+                    return Err("process argument contains embedded NUL".to_string());
+                }
+                if j > 0 {
+                    payload.push(' ');
+                }
+                if args.len() - i == 1 {
+                    append_cmd_exe_payload_arg(&mut payload, pa);
+                } else {
+                    append_quoted_arg(&mut payload, pa.as_os_str());
+                }
+            }
+            cmdline.push(' ');
+            if args.len() - i > 1
+                && payload.starts_with('"')
+                && payload.ends_with('"')
+                && payload.bytes().filter(|&b| b == b'"').count() > 2
+            {
+                cmdline.push('"');
+                cmdline.push_str(&payload);
+                cmdline.push('"');
+            } else {
+                cmdline.push_str(&payload);
+            }
+            break;
+        }
         cmdline.push(' ');
         append_quoted_arg(&mut cmdline, a);
+        if is_cmd {
+            let s = a.to_string_lossy();
+            if s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k") {
+                after_cmd_exec_flag = true;
+            }
+        }
+        i += 1;
     }
     let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
@@ -1074,15 +1170,15 @@ fn spawn_into_job_with_stdio(
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
     let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
 
-    let is_python = actual_prog
+    let is_python_or_shim = actual_prog
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| {
             let low = s.to_ascii_lowercase();
-            low == "python" || low == "python3" || low == "pythonw" || low == "py"
+            low == "python" || low == "python3" || low == "pythonw" || low == "py" || low == "cmd"
         })
         .unwrap_or(false);
-    let eff_env: Cow<'_, HashMap<OsString, OsString>> = if is_python {
+    let eff_env: Cow<'_, HashMap<OsString, OsString>> = if is_python_or_shim {
         let has_utf8 = env
             .keys()
             .any(|k| k.to_string_lossy().eq_ignore_ascii_case("PYTHONUTF8"));
@@ -1119,6 +1215,15 @@ fn spawn_into_job_with_stdio(
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    ensure_process_console();
+    let mut creation_flags =
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    if !process_has_console() {
+        // Console allocation failed (for example no interactive window station):
+        // keep the previous per-child hidden console behavior.
+        creation_flags |= CREATE_NO_WINDOW;
+    }
+
     let ok = unsafe {
         CreateProcessW(
             app_w.as_ptr(),
@@ -1126,10 +1231,7 @@ fn spawn_into_job_with_stdio(
             null(),
             null(),
             1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             env_w.as_ptr() as *const c_void,
             cwd_w.as_ptr(),
             (&raw const si_ex) as *const STARTUPINFOW,
@@ -1241,23 +1343,17 @@ fn spawn_win32_process(
 
 pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
 
-/// Sink for IOCP pipe reads (`run_external` uses `Capped`, `session.rs` uses `Stream`).
+/// Sink for IOCP pipe reads (`run_external` uses `Capped`, shell pipelines use
+/// `Forward`, `session.rs` uses `Stream`).
 pub(crate) enum PipeSink {
-    Capped {
-        buf: Vec<u8>,
-        max_bytes: usize,
-        truncated: bool,
-    },
+    Capped(CappedWriter),
+    Forward(ForwardSink),
     Stream(StreamChunkCb),
 }
 
 impl PipeSink {
     pub(crate) fn capped(max_bytes: usize) -> Self {
-        Self::Capped {
-            buf: Vec::new(),
-            max_bytes,
-            truncated: false,
-        }
+        Self::Capped(CappedWriter::new(max_bytes))
     }
 
     pub(crate) fn stream<F: FnMut(&[u8]) + Send + 'static>(f: F) -> Self {
@@ -1269,43 +1365,31 @@ impl PipeSink {
             return;
         }
         match self {
-            Self::Capped {
-                buf,
-                max_bytes,
-                truncated,
-            } => {
-                if buf.len() < *max_bytes {
-                    let take = chunk.len().min(*max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        *truncated = true;
-                    }
-                } else {
-                    *truncated = true;
-                }
-            }
+            Self::Capped(writer) => writer.push(chunk),
+            Self::Forward(sink) => sink.push(chunk),
             Self::Stream(cb) => cb(chunk),
         }
     }
 
-    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+    fn into_bytes(self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, truncated, .. } => {
-                let mut out = std::mem::take(buf);
-                if *truncated {
-                    trim_truncated_utf8_tail(&mut out);
-                }
-                out
-            }
-            Self::Stream(_) => Vec::new(),
+            Self::Capped(writer) => writer.into_vec(),
+            Self::Forward(_) | Self::Stream(_) => Vec::new(),
         }
     }
 
-    #[cfg(test)]
+    /// Delivers anything a forwarding sink still holds.
+    pub(crate) fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Forward(sink) => sink.finish(),
+            Self::Capped(_) | Self::Stream(_) => Ok(()),
+        }
+    }
+
     fn was_truncated(&self) -> bool {
         match self {
-            Self::Capped { truncated, .. } => *truncated,
-            Self::Stream(_) => false,
+            Self::Capped(writer) => writer.was_truncated(),
+            Self::Forward(_) | Self::Stream(_) => false,
         }
     }
 }
@@ -1652,6 +1736,7 @@ impl ManagedChild {
         }
 
         let mut primary_exited = false;
+        let mut primary_exited_at: Option<Instant> = None;
         let mut primary_exit_code: Option<i32> = None;
         let mut job_zero = false;
         let mut helper_pids: HashSet<u32> = HashSet::new();
@@ -1660,14 +1745,27 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
+        const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
 
         loop {
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
-            let proc_done = match mode {
-                ChildMode::OneShot => job_zero,
-                ChildMode::Session => job_zero || (primary_exited && pipes_done),
-            };
+            let proc_done = job_zero || (primary_exited && pipes_done);
             if pipes_done && proc_done {
+                if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+                    // Primary exit plus EOF on both pipes already proves no job
+                    // process still writes to the pipes. Terminate any remaining
+                    // job members (for example a lingering conhost or a background
+                    // helper that closed its inherited handles) instead of waiting
+                    // for the job-zero packet.
+                    if !helper_pids.is_empty() {
+                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                    }
+                    reaped_done = true;
+                    unsafe {
+                        TerminateJobObject(self.job.raw(), 1);
+                    }
+                }
                 break;
             }
 
@@ -1690,7 +1788,9 @@ impl ManagedChild {
                             TerminateJobObject(self.job.raw(), 1);
                         }
                     } else if reap_deadline.is_none() {
-                        reap_deadline = Some(Instant::now() + Duration::from_millis(10));
+                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                        let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                        reap_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
                     }
                 } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
                     reaped_done = true;
@@ -1699,7 +1799,9 @@ impl ManagedChild {
                         TerminateJobObject(self.job.raw(), 1);
                     }
                 } else if zero_fallback_deadline.is_none() {
-                    zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
+                    let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                    let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                    zero_fallback_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
                 }
             }
 
@@ -1752,6 +1854,7 @@ impl ManagedChild {
                             if msg_pid == self.pid {
                                 if !primary_exited {
                                     primary_exited = true;
+                                    primary_exited_at = Some(Instant::now());
                                     let code = read_primary_exit_code(&self.process);
                                     primary_exit_code = Some(code);
                                     hooks.notify_primary_exit(code);
@@ -1767,6 +1870,7 @@ impl ManagedChild {
                             zero_fallback_deadline = None;
                             if !primary_exited {
                                 primary_exited = true;
+                                primary_exited_at = Some(Instant::now());
                                 let code = read_primary_exit_code(&self.process);
                                 primary_exit_code = Some(code);
                                 hooks.notify_primary_exit(code);
@@ -1782,6 +1886,17 @@ impl ManagedChild {
                     } else {
                         (&mut stderr_slot, &mut *stderr_sink)
                     };
+                    if ok != 0 && bytes_transferred > 0 && primary_exited && !reaped_done {
+                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
+                        let ext = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
+                        let ext = deadline.map_or(ext, |d| ext.min(d));
+                        if reap_deadline.is_some() {
+                            reap_deadline = Some(ext);
+                        }
+                        if zero_fallback_deadline.is_some() {
+                            zero_fallback_deadline = Some(ext);
+                        }
+                    }
                     handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, true);
                 }
                 _ => {}
@@ -1951,7 +2066,7 @@ pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
 }
 
 fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = CappedWriter::new(max_bytes);
     let mut buf = [0u8; 16 * 1024];
     loop {
         let mut read_bytes: u32 = 0;
@@ -1967,14 +2082,9 @@ fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
         if ok == 0 || read_bytes == 0 {
             break;
         }
-        let n = read_bytes as usize;
-        if out.len() < max_bytes {
-            let take = n.min(max_bytes - out.len());
-            out.extend_from_slice(&buf[..take]);
-        }
-        // Keep draining excess bytes until EOF so the child process does not block on WriteFile.
+        out.push(&buf[..read_bytes as usize]);
     }
-    out
+    out.into_raw_bytes()
 }
 
 /// Writes bytes to a Win32 pipe handle.
@@ -2042,10 +2152,49 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     abort_event: Option<&OwnedHandle>,
     max_pipe_bytes: usize,
 ) -> Result<ExternalResult, String> {
+    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
+    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
+    let outcome = run_external_into(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader,
+        deadline,
+        abort_flag,
+        abort_event,
+        &mut stdout_sink,
+        &mut stderr_sink,
+    )?;
+    Ok(ExternalResult {
+        truncated: TruncatedStreams {
+            stdout: stdout_sink.was_truncated(),
+            stderr: stderr_sink.was_truncated(),
+        },
+        stdout: stdout_sink.into_bytes(),
+        stderr: stderr_sink.into_bytes(),
+        exit_code: outcome.exit_code,
+        reaped_helpers: outcome.reaped_helpers,
+        timed_out: outcome.timed_out,
+    })
+}
+
+/// Runs an external executable, handing its output to caller-owned sinks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_external_into<R: Read + Send + 'static>(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin_reader: Option<R>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    stdout_sink: &mut PipeSink,
+    stderr_sink: &mut PipeSink,
+) -> Result<ChildOutcome, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Ok(ExternalResult {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+        return Ok(ChildOutcome {
             exit_code: 124,
             reaped_helpers: 0,
             timed_out: true,
@@ -2076,12 +2225,10 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         }
     };
 
-    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
-    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
     let outcome = child.drive(
         ChildMode::OneShot,
-        &mut stdout_sink,
-        &mut stderr_sink,
+        stdout_sink,
+        stderr_sink,
         deadline,
         (abort_flag, abort_event),
         ChildHooks::default(),
@@ -2092,13 +2239,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
-    Ok(ExternalResult {
-        stdout: stdout_sink.take_bytes(),
-        stderr: stderr_sink.take_bytes(),
-        exit_code: outcome.exit_code,
-        reaped_helpers: outcome.reaped_helpers,
-        timed_out: outcome.timed_out,
-    })
+    Ok(outcome)
 }
 
 /// Inspects the Windows volume hosting `path` (e.g. `F:\`, `NTFS` vs `ReFS` Dev Drive).
@@ -2477,19 +2618,20 @@ mod tests {
         assert!(!res.timed_out);
         assert_eq!(res.stdout.len(), 2048);
         assert_eq!(res.stderr.len(), 2048);
+        assert!(res.truncated.stdout && res.truncated.stderr);
 
         let mut sink = PipeSink::capped(8);
         sink.push(b"12345");
         assert!(!sink.was_truncated());
         sink.push(b"67890");
         assert!(sink.was_truncated());
-        assert_eq!(sink.take_bytes(), b"12345678");
+        assert_eq!(sink.into_bytes(), b"12345678");
 
         // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
         let mut utf8_sink = PipeSink::capped(3);
         utf8_sink.push("a日".as_bytes());
         assert!(utf8_sink.was_truncated());
-        assert_eq!(utf8_sink.take_bytes(), b"a");
+        assert_eq!(utf8_sink.into_bytes(), b"a");
     }
 
     #[test]

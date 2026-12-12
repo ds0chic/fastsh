@@ -1096,7 +1096,7 @@ fn has_runtime_marker(vars: &[(String, String)], prefix: &str) -> bool {
             || rest.starts_with("SESSION")
             || rest.starts_with("AGENT")
             || rest.starts_with("SANDBOX")
-            || rest.starts_with("CLI_SESSION")
+            || rest.starts_with("CLI_")
     })
 }
 
@@ -1152,6 +1152,80 @@ pub fn resolve_mcp_client_with_env(
         }
     }
     norm
+}
+
+pub fn client_from_parent_exe_name(exe_name: &str) -> Option<&'static str> {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "agy" | "antigravity" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_parent_process_client() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Option<&'static str>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ProcessEntry32W {
+            dwSize: u32,
+            cntUsage: u32,
+            th32ProcessID: u32,
+            th32DefaultHeapID: usize,
+            th32ModuleID: u32,
+            cntThreads: u32,
+            th32ParentProcessID: u32,
+            pcPriClassBase: i32,
+            dwFlags: u32,
+            szExeFile: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+            fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        let my_pid = std::process::id();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == -1 || snap == 0 {
+                return None;
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut parent_pid: Option<u32> = None;
+            let mut entries: Vec<(u32, String)> = Vec::new();
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if entry.th32ProcessID == my_pid {
+                        parent_pid = Some(entry.th32ParentProcessID);
+                    }
+                    entries.push((entry.th32ProcessID, name));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            let ppid = parent_pid?;
+            entries
+                .into_iter()
+                .find(|(pid, _)| *pid == ppid)
+                .and_then(|(_, name)| client_from_parent_exe_name(&name))
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn detect_parent_process_client() -> Option<&'static str> {
+    None
 }
 
 #[cfg(test)]
@@ -1406,5 +1480,14 @@ mod tests {
             find_agent("opencode").unwrap().config.preferred_alt_file_name,
             Some("opencode.jsonc")
         );
+
+        let vars = vec![(
+            "AGY_CLI_AUTO_COMPACT_OVERRIDE".to_string(),
+            "1".to_string(),
+        )];
+        assert_eq!(resolve_mcp_client_with_env("", vars), "antigravity");
+        assert_eq!(client_from_parent_exe_name("agy.exe"), Some("antigravity"));
+        assert_eq!(client_from_parent_exe_name("antigravity.exe"), Some("antigravity"));
+        assert_eq!(client_from_parent_exe_name("powershell.exe"), None);
     }
 }

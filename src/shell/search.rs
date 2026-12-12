@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 #[cfg(windows)]
@@ -32,7 +33,9 @@ use crate::workspace_cache::{
 
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
-use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected, DisplayPrefix};
+use super::fs_ops::{
+    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
+};
 use super::ExecStats;
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
@@ -208,6 +211,7 @@ pub(crate) struct WalkConfig<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
     pub rel_path: String,
@@ -396,25 +400,26 @@ impl WorkspaceWalk {
 
         let cache = workspace_cache::global();
         let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
+        // Cache eligibility is decoupled from walk filter semantics: `grep`
+        // walks with hidden+no_ignore always (see run_search_sync), which is
+        // exactly the `(hidden=true, no_ignore=true)` tree record shape, so
+        // grep reuses the same cached trees as `rg --hidden -u`.
+        let cache_filters_ok = cfg.standard_filters || cfg.no_ignore;
         let mut lead_guard: Option<TreeBuildGuard> = None;
-        if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
-            let hot_tree = if ov.is_none() {
-                match cache.get_or_lead_tree(
-                    &cfg.roots[0],
-                    cfg.hidden,
-                    cfg.no_ignore,
-                    cfg.max_depth,
-                    Some(&ctx.stats.abort_flag),
-                ) {
-                    TreeLookup::Hit(tree) => Some(tree),
-                    TreeLookup::Lead(guard) => {
-                        lead_guard = Some(guard);
-                        None
-                    }
-                    TreeLookup::Bypass => None,
+        if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+            let hot_tree = match cache.get_or_lead_tree(
+                &cfg.roots[0],
+                cfg.hidden,
+                cfg.no_ignore,
+                cfg.max_depth,
+                Some(&ctx.stats.abort_flag),
+            ) {
+                TreeLookup::Hit(tree) => Some(tree),
+                TreeLookup::Lead(guard) => {
+                    lead_guard = Some(guard);
+                    None
                 }
-            } else {
-                cache.get_tree(&cfg.roots[0], cfg.hidden, cfg.no_ignore, cfg.max_depth)
+                TreeLookup::Bypass => None,
             };
             if let Some(tree) = hot_tree {
                 let entries = &tree.entries;
@@ -507,25 +512,209 @@ impl WorkspaceWalk {
             }
         }
 
+        // Multi-root hot path: merge per-root cached trees when every root
+        // has one. Entries are deduplicated by absolute path so overlapping
+        // roots (e.g. `rg pat A A/sub`) count each file once.
+        if cache_active
+            && cache_filters_ok
+            && cfg.roots.len() > 1
+            && cfg.roots.iter().all(|r| r.is_dir())
+        {
+            let trees: Option<Vec<Arc<workspace_cache::TreeRecord>>> = cfg
+                .roots
+                .iter()
+                .map(|r| cache.get_tree(r, cfg.hidden, cfg.no_ignore, cfg.max_depth))
+                .collect();
+            if let Some(trees) = trees {
+                let display_prefixes: Vec<DisplayPrefix> = trees
+                    .iter()
+                    .map(|t| DisplayPrefix::resolve(cfg.cwd, &t.root))
+                    .collect();
+                let mut seen: HashSet<PathBuf> = HashSet::new();
+                let mut merged: Vec<(&CachedFileEntry, usize)> = Vec::new();
+                let mut skipped_total = 0usize;
+                let mut counted_roots: HashSet<PathBuf> = HashSet::new();
+                for (idx, tree) in trees.iter().enumerate() {
+                    // Duplicate roots resolve to the same tree; count its
+                    // skipped entries only once.
+                    if counted_roots.insert(tree.root.clone()) {
+                        skipped_total += tree.skipped_ignored;
+                    }
+                    for e in tree.entries.iter() {
+                        if seen.insert(e.abs_path.clone()) {
+                            merged.push((e, idx));
+                        }
+                    }
+                }
+                if !merged.is_empty() {
+                    const STEAL_CHUNK: usize = 16;
+                    let _permit = WalkPermit::acquire();
+                    let workers = _permit.threads().min(merged.len()).max(1);
+                    let next_idx = AtomicUsize::new(0);
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            let init_ref = &init_worker;
+                            let visit_ref = &visit;
+                            let flush_ref = &flush_worker;
+                            let next_ref = &next_idx;
+                            let merged_ref = &merged;
+                            let trees_ref = &trees;
+                            let display_ref = &display_prefixes;
+                            s.spawn(move || {
+                                let mut state = init_ref();
+                                loop {
+                                    let start =
+                                        next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                                    if start >= merged_ref.len() {
+                                        break;
+                                    }
+                                    let end = (start + STEAL_CHUNK).min(merged_ref.len());
+                                    for &(e, tree_idx) in &merged_ref[start..end] {
+                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if files_only && !e.is_file {
+                                            continue;
+                                        }
+                                        if ctx.root.is_some()
+                                            && e.is_symlink
+                                            && ctx
+                                                .resolve_path(
+                                                    cfg.cwd,
+                                                    &e.abs_path.to_string_lossy(),
+                                                    PathAccess::Read,
+                                                )
+                                                .is_err()
+                                        {
+                                            continue;
+                                        }
+                                        if !matches_types(&e.ext_lower, cfg.types) {
+                                            continue;
+                                        }
+                                        if let Some(ov_ref) = ov {
+                                            if !Self::override_allows(
+                                                ov_ref,
+                                                &e.abs_path,
+                                                e.is_dir,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                        let tree_root: &Path = &trees_ref[tree_idx].root;
+                                        let rel = if !e.rel_path.is_empty() {
+                                            display_ref[tree_idx].format_rel(&e.rel_path)
+                                        } else {
+                                            display_ref[tree_idx]
+                                                .format_walk_entry(tree_root, &e.abs_path, None)
+                                        };
+                                        let walked = WalkedEntryRef {
+                                            abs_path: &e.abs_path,
+                                            rel_path: rel,
+                                            file_name: &e.file_name,
+                                            ext_lower: &e.ext_lower,
+                                            is_dir: e.is_dir,
+                                            is_file: e.is_file,
+                                            is_symlink: e.is_symlink,
+                                            watched: true,
+                                        };
+                                        visit_ref(&mut state, &walked, None);
+                                    }
+                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                }
+                                flush_ref(state);
+                            });
+                        }
+                    });
+                }
+                return Ok(VisitOutcome {
+                    errors: Vec::new(),
+                    skipped_ignored: skipped_total,
+                    aborted: ctx.stats.abort_flag.load(Ordering::Relaxed),
+                });
+            }
+        }
+
         let permit = WalkPermit::acquire();
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
         let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-            if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+            if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
                 cache.begin_watched_walk(&cfg.roots[0])
             } else {
                 None
             };
+        // Canonical-dedupe roots for cache bookkeeping. Callers usually pass
+        // canonicalized dir roots already, but duplicates (A A) and junction
+        // spellings (L -> A) can still arrive. The first spelling wins and
+        // keeps walk/output semantics; the deduped list only drives watcher
+        // tickets and post-walk bucketing below.
+        let (deduped_roots, roots_prefix_related) = {
+            let mut seen_keys: HashSet<String> = HashSet::new();
+            let mut roots_out: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
+            let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
+            for r in cfg.roots.iter() {
+                let canon = canonicalize_clean(r).unwrap_or_else(|_| r.clone());
+                let key = canon
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .trim_end_matches('\\')
+                    .to_string();
+                if seen_keys.insert(key) {
+                    roots_out.push(r.clone());
+                    canon_roots.push(canon);
+                }
+            }
+            let prefix_related = (0..canon_roots.len()).any(|i| {
+                (i + 1..canon_roots.len()).any(|j| {
+                    canon_roots[i].starts_with(&canon_roots[j])
+                        || canon_roots[j].starts_with(&canon_roots[i])
+                })
+            });
+            (roots_out, prefix_related)
+        };
+        // Multi-root cold walks record one tree per root (bucketed after the
+        // walk) so later multi-root calls can take the merged hot path. This
+        // is only safe for disjoint roots: bucketing an entry to exactly one
+        // root would leave an ancestor root's tree missing descendant-root
+        // files (and duplicate roots an empty tree), poisoning later
+        // single-root hits from those incomplete records. Overlapping walks
+        // therefore skip recording entirely; their output is unaffected
+        // (dedup_paths below), and complete trees recorded by single-root
+        // calls still serve the hot merge path.
+        let multi_tickets: Vec<(PathBuf, Arc<DirWatcher>, u64)> = if cache_active
+            && cache_filters_ok
+            && deduped_roots.len() > 1
+            && !roots_prefix_related
+            && deduped_roots.iter().all(|r| r.is_dir())
+            && ov.is_none()
+        {
+            deduped_roots
+                .iter()
+                .filter_map(|r| {
+                    cache
+                        .begin_watched_walk(r)
+                        .map(|(dw, ep)| (r.clone(), dw, ep))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let record_tree_multi =
+            !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
         let (reset_epoch_before, mutation_seq_before) = walk_ticket
             .as_ref()
             .map(|(dw, _)| dw.snapshot_epochs())
             .unwrap_or((0, 0));
-        // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
-        let record_tree = walk_ticket.is_some() && ov.is_none();
+        // Cache the unfiltered tree when this walk owns the cold-cache build, including globbed walks.
+        let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
+        let defer_override = lead_guard.is_some();
+        let record_any_tree = record_tree || record_tree_multi;
         let root_is_canonical = record_tree
             && canonicalize_clean(&cfg.roots[0])
                 .is_ok_and(|c| workspace_cache::paths_equal_raw(&cfg.roots[0], &c));
         let saw_reparse_dir = AtomicBool::new(false);
-        let collect_small_bytes = cache_small_bytes && record_tree;
+        let collect_small_bytes = cache_small_bytes && record_any_tree;
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -536,7 +725,9 @@ impl WorkspaceWalk {
             permit.threads(),
         );
         if let Some(ov_ref) = ov {
-            wb.overrides(ov_ref.clone());
+            if !defer_override {
+                wb.overrides(ov_ref.clone());
+            }
         }
 
         let collected_tree: Arc<Mutex<Vec<CachedFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -588,6 +779,10 @@ impl WorkspaceWalk {
             }
         }
 
+        // Overlapping roots can visit the same file twice; count it once.
+        let dedup_paths: Option<Arc<Mutex<HashSet<PathBuf>>>> =
+            (cfg.roots.len() > 1).then(|| Arc::new(Mutex::new(HashSet::new())));
+
         std::thread::scope(|_scope| {
             wb.build_parallel().run(|| {
                 let mut wf = WorkerFlush {
@@ -607,6 +802,7 @@ impl WorkspaceWalk {
                 let saw_reparse_ref = &saw_reparse_dir;
                 let base_root_w = base_root.clone();
                 let root_disp_ref = single_root_display.as_ref();
+                let dedup_ref = dedup_paths.clone();
 
                 Box::new(move |entry| {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -631,11 +827,17 @@ impl WorkspaceWalk {
                         return WalkState::Continue;
                     }
                     let path = e.path();
+                    if let Some(ref seen_set) = dedup_ref {
+                        let mut g = seen_set.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.insert(path.to_path_buf()) {
+                            return WalkState::Continue;
+                        }
+                    }
                     let ft = e.file_type();
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-                    if record_tree && ((is_d && e.depth() > 0) || is_l) {
+                    if record_any_tree && ((is_d && e.depth() > 0) || is_l) {
                         let is_reparse = is_l
                             || e.path_is_symlink()
                             || e.metadata().is_ok_and(|m| {
@@ -668,7 +870,7 @@ impl WorkspaceWalk {
                     };
 
                     // Preserve files, symlinks, and non-root directories in the cached snapshot.
-                    let rel_from_base: Option<String> = if record_tree || root_disp_ref.is_some() {
+                    let rel_from_base: Option<String> = if record_any_tree || root_disp_ref.is_some() {
                         Some(if let Ok(r) = path.strip_prefix(&base_root_w) {
                             let s = r.to_string_lossy();
                             if s.is_empty() {
@@ -684,7 +886,7 @@ impl WorkspaceWalk {
                     } else {
                         None
                     };
-                    if record_tree && (is_f || is_l || (is_d && e.depth() > 0)) {
+                    if record_any_tree && (is_f || is_l || (is_d && e.depth() > 0)) {
                         wf.local_tree.push(CachedFileEntry {
                             abs_path: path.to_path_buf(),
                             rel_path: rel_from_base.clone().unwrap_or_default(),
@@ -785,7 +987,7 @@ impl WorkspaceWalk {
                         is_dir: is_d,
                         is_file: is_f,
                         is_symlink: is_l,
-                        watched: record_tree,
+                        watched: record_any_tree,
                     };
                     if let Some(ref mut s) = wf.state {
                         visit_ref(s, &walked, preloaded);
@@ -848,6 +1050,76 @@ impl WorkspaceWalk {
                 }
             }
         }
+        if record_tree_multi && errs.is_empty() && !aborted {
+            // Bucket collected entries by longest matching deduped root,
+            // rewriting rel_path against the bucket root. Recording only
+            // reaches here for disjoint deduped roots. Any entry that cannot
+            // be bucketed makes the whole recording incomplete, so skip it
+            // rather than caching a partial tree.
+            let all_entries =
+                std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut buckets: Vec<Vec<CachedFileEntry>> = vec![Vec::new(); deduped_roots.len()];
+            let mut incomplete = false;
+            for mut entry in all_entries {
+                let mut best: Option<usize> = None;
+                for (idx, r) in deduped_roots.iter().enumerate() {
+                    if entry.abs_path.starts_with(r)
+                        && best.is_none_or(|b| {
+                            r.as_os_str().len() > deduped_roots[b].as_os_str().len()
+                        })
+                    {
+                        best = Some(idx);
+                    }
+                }
+                match best {
+                    Some(idx) => {
+                        let root = &deduped_roots[idx];
+                        match entry.abs_path.strip_prefix(root) {
+                            Ok(rel) => {
+                                let rel_s = rel.to_string_lossy();
+                                entry.rel_path = if rel_s.is_empty() {
+                                    ".".to_string()
+                                } else {
+                                    rel_s.replace('\\', "/")
+                                };
+                                buckets[idx].push(entry);
+                            }
+                            Err(_) => incomplete = true,
+                        }
+                    }
+                    None => incomplete = true,
+                }
+            }
+            if !incomplete {
+                for ((root, dw, epoch), entries) in multi_tickets.iter().zip(buckets) {
+                    let skipped = Self::count_skipped_root(
+                        std::slice::from_ref(root),
+                        cfg.hidden,
+                        cfg.no_ignore,
+                        apply_default_noise,
+                    );
+                    cache.put_tree(
+                        root,
+                        cfg.hidden,
+                        cfg.no_ignore,
+                        cfg.max_depth,
+                        entries,
+                        skipped,
+                        Some((dw.clone(), *epoch)),
+                    );
+                }
+                if cache_small_bytes {
+                    let batch_bytes = std::mem::take(
+                        &mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    let batch_bins = std::mem::take(
+                        &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    cache.put_file_bytes_batch(batch_bytes);
+                    cache.put_binary_batch(batch_bins);
+                }
+            }
+        }
         drop(lead_guard);
 
         Ok(VisitOutcome {
@@ -883,10 +1155,12 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
     FlagSpec::flag("no_filename", Some('I'), None),
     FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
+    FlagSpec::flag("recursive", None, Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
+    FlagSpec::flag("heading", None, Some("heading")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
@@ -925,7 +1199,9 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
+    FlagSpec::flag("heading", None, Some("heading")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
@@ -995,6 +1271,9 @@ impl ShellCommand for SearchCommand {
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
+    heading: bool,
+    header_written: bool,
+    max_columns: Option<usize>,
     invert_match: bool,
     only_matching: bool,
     quiet: bool,
@@ -1006,6 +1285,86 @@ struct SearchSink<'a> {
     found_any: Option<&'a AtomicBool>,
     abort_flag: Option<&'a AtomicBool>,
     binary_offset: Option<u64>,
+}
+
+fn limit_search_columns(text: &str, max_columns: Option<usize>) -> std::borrow::Cow<'_, str> {
+    let Some(max_columns) = max_columns else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if text.char_indices().nth(max_columns).is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if max_columns == 0 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    let end = text
+        .char_indices()
+        .nth(max_columns - 1)
+        .map_or(text.len(), |(index, _)| index);
+    std::borrow::Cow::Owned(format!("{}…", &text[..end]))
+}
+
+#[derive(Clone, Copy)]
+struct SearchLineFormat<'a> {
+    prefix_name: Option<&'a str>,
+    heading: bool,
+    line_nums: bool,
+}
+
+fn append_search_line(
+    out: &mut String,
+    format: SearchLineFormat<'_>,
+    header_written: &mut bool,
+    line_number: u64,
+    text: &str,
+    context: bool,
+) {
+    if format.heading {
+        if !*header_written {
+            if let Some(path) = format.prefix_name {
+                let _ = writeln!(out, "{path}");
+            }
+            *header_written = true;
+        }
+        match (format.line_nums, context) {
+            (true, false) => {
+                let _ = writeln!(out, "{line_number}:{text}");
+            }
+            (true, true) => {
+                let _ = writeln!(out, "{line_number}-{text}");
+            }
+            (false, _) => {
+                let _ = writeln!(out, "{text}");
+            }
+        }
+        return;
+    }
+    match (format.prefix_name, format.line_nums, context) {
+        (Some(path), true, false) => {
+            let _ = writeln!(out, "{path}:{line_number}:{text}");
+        }
+        (Some(path), false, false) => {
+            let _ = writeln!(out, "{path}:{text}");
+        }
+        (None, true, false) => {
+            let _ = writeln!(out, "{line_number}:{text}");
+        }
+        (None, false, false) => {
+            let _ = writeln!(out, "{text}");
+        }
+        (Some(path), true, true) => {
+            let _ = writeln!(out, "{path}-{line_number}-{text}");
+        }
+        (Some(path), false, true) => {
+            let _ = writeln!(out, "{path}-{text}");
+        }
+        (None, true, true) => {
+            let _ = writeln!(out, "{line_number}-{text}");
+        }
+        (None, false, true) => {
+            let _ = writeln!(out, "{text}");
+        }
+    }
 }
 
 fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
@@ -1039,24 +1398,46 @@ impl Sink for SearchSink<'_> {
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
-            let _ = self.matcher.find_iter(line_bytes, |m| {
+            let matcher = self.matcher;
+            let prefix_name = self.prefix_name;
+            let heading = self.heading;
+            let mut header_written = self.header_written;
+            let max_columns = self.max_columns;
+            let line_nums = self.line_nums;
+            let out = &mut *self.out;
+            let _ = matcher.find_iter(line_bytes, |m| {
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
-                match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{snip}\n")),
-                    (Some(p), false) => self.out.push_str(&format!("{p}:{snip}\n")),
-                    (None, true) => self.out.push_str(&format!("{lnum}:{snip}\n")),
-                    (None, false) => self.out.push_str(&format!("{snip}\n")),
-                }
+                let snip = limit_search_columns(&snip, max_columns);
+                append_search_line(
+                    out,
+                    SearchLineFormat {
+                        prefix_name,
+                        heading,
+                        line_nums,
+                    },
+                    &mut header_written,
+                    lnum,
+                    &snip,
+                    false,
+                );
                 true
             });
+            self.header_written = header_written;
         } else {
             let text = String::from_utf8_lossy(line_bytes);
-            match (self.prefix_name, self.line_nums) {
-                (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{text}\n")),
-                (Some(p), false) => self.out.push_str(&format!("{p}:{text}\n")),
-                (None, true) => self.out.push_str(&format!("{lnum}:{text}\n")),
-                (None, false) => self.out.push_str(&format!("{text}\n")),
-            }
+            let text = limit_search_columns(&text, self.max_columns);
+            append_search_line(
+                self.out,
+                SearchLineFormat {
+                    prefix_name: self.prefix_name,
+                    heading: self.heading,
+                    line_nums: self.line_nums,
+                },
+                &mut self.header_written,
+                lnum,
+                &text,
+                false,
+            );
         }
         Ok(true)
     }
@@ -1074,13 +1455,20 @@ impl Sink for SearchSink<'_> {
         }
         let line_bytes = trim_crlf_bytes(ctx.bytes());
         let text = String::from_utf8_lossy(line_bytes);
+        let text = limit_search_columns(&text, self.max_columns);
         let lnum = ctx.line_number().unwrap_or(0);
-        match (self.prefix_name, self.line_nums) {
-            (Some(p), true) => self.out.push_str(&format!("{p}-{lnum}-{text}\n")),
-            (Some(p), false) => self.out.push_str(&format!("{p}-{text}\n")),
-            (None, true) => self.out.push_str(&format!("{lnum}-{text}\n")),
-            (None, false) => self.out.push_str(&format!("{text}\n")),
-        }
+        append_search_line(
+            self.out,
+            SearchLineFormat {
+                prefix_name: self.prefix_name,
+                heading: self.heading,
+                line_nums: self.line_nums,
+            },
+            &mut self.header_written,
+            lnum,
+            &text,
+            true,
+        );
         Ok(true)
     }
 
@@ -1118,11 +1506,15 @@ fn search_slice_matches(
     files_with_matches: bool,
     line_nums: bool,
     prefix_name: Option<&str>,
+    max_columns: Option<usize>,
 ) -> Result<(u64, String, Option<u64>), String> {
     let mut out = String::new();
     let mut sink = SearchSink {
         matcher,
         prefix_name,
+        heading: false,
+        header_written: false,
+        max_columns,
         invert_match,
         only_matching,
         quiet,
@@ -1212,6 +1604,8 @@ fn search_one_file(
     count_only: bool,
     files_with_matches: bool,
     show_prefix: bool,
+    heading: bool,
+    max_columns: Option<usize>,
     line_nums: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
@@ -1224,6 +1618,9 @@ fn search_one_file(
     let mut sink = SearchSink {
         matcher,
         prefix_name: prefix_opt,
+        heading,
+        header_written: false,
+        max_columns,
         invert_match,
         only_matching,
         quiet,
@@ -1348,7 +1745,9 @@ pub(super) fn run_search_sync(
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
     let only_matching = parsed.has("only_matching");
-    let text_mode = parsed.last_of(&["text", "ignore_binary"]) == Some("text");
+    let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
+    let text_mode = binary_mode == Some("text");
+    let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
     let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
         resolve_encoding_mode(enc_name).map_err(|e| (2, format!("{cmd_name}: {e}")))?
     } else {
@@ -1368,6 +1767,12 @@ pub(super) fn run_search_sync(
         Some("with_filename") => Some(true),
         Some("no_filename") => Some(false),
         _ => None,
+    };
+    let heading = is_rg && parsed.last_of(&["heading", "no_heading"]) == Some("heading");
+    let max_columns = if is_rg {
+        parsed.last_usize("max_columns")
+    } else {
+        None
     };
     let max_count = parsed.last_u64("max_count");
     let max_depth = parsed.last_usize("max_depth");
@@ -1501,14 +1906,14 @@ pub(super) fn run_search_sync(
     if path_args.is_empty() && has_stdin {
         let mut buf = Vec::new();
         if let Some(stdin) = stdin {
-            stdin
-                .clone()
-                .pipe_to(&mut buf)
+            crate::capture::read_piped_input(&mut PipeReadAdapter(stdin.clone()), &mut buf)
                 .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         }
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
+        } else if ignore_binary {
+            BinaryDetection::quit(b'\x00')
         } else {
             BinaryDetection::convert(b'\x00')
         };
@@ -1546,6 +1951,7 @@ pub(super) fn run_search_sync(
             files_with_matches,
             line_nums,
             None,
+            max_columns,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
         if quiet {
@@ -1568,7 +1974,7 @@ pub(super) fn run_search_sync(
     }
 
     let single_file = roots.len() == 1 && roots[0].is_file();
-    let show_prefix = force_heading.unwrap_or(!single_file);
+    let show_prefix = force_heading.unwrap_or(heading || !single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
     let walk_cfg = WalkConfig {
@@ -1619,7 +2025,7 @@ pub(super) fn run_search_sync(
                 explicit_grep_enc.clone(),
                 bom_sniffing,
             );
-            let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
+            let explicit_searcher = if !text_mode && !ignore_binary && !explicit_files.is_empty() {
                 Some(build_searcher(
                     BinaryDetection::convert(b'\x00'),
                     invert_match,
@@ -1680,6 +2086,8 @@ pub(super) fn run_search_sync(
                 count_only,
                 files_with_matches,
                 show_prefix,
+                heading,
+                max_columns,
                 line_nums,
                 text_mode,
                 encoding_mode,
@@ -1745,7 +2153,8 @@ pub(super) fn run_search_sync(
 
     let mut collected = results.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?;
     collected.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::new();
+    let total_len: usize = collected.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = String::with_capacity(total_len);
     for (_, chunk) in collected {
         out.push_str(&chunk);
     }
@@ -1883,6 +2292,8 @@ pub(super) fn search_cached_tree(
                             count_only,
                             files_with_matches,
                             show_prefix,
+                            false,
+                            None,
                             line_nums,
                             text_mode,
                             encoding_mode,
@@ -1926,7 +2337,8 @@ pub(super) fn search_cached_tree(
     }
     let mut matched_pairs = shard_results.into_inner().unwrap_or_default();
     matched_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::new();
+    let total_len: usize = matched_pairs.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = String::with_capacity(total_len);
     for (_, chunk) in matched_pairs {
         out.push_str(&chunk);
     }
@@ -2217,11 +2629,14 @@ pub(super) const FD_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("full_path", Some('p'), Some("full-path")),
     FlagSpec::flag("absolute_path", Some('a'), Some("absolute-path")),
     FlagSpec::flag("print0", Some('0'), Some("print0")),
+    FlagSpec::flag("grouped", None, Some("grouped")),
+    FlagSpec::flag("grouped", None, Some("compact")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("extension", Some('e'), Some("extension")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("max_results", None, Some("max-results"), 1, usize::MAX),
+    FlagSpec::usize_range("limit", None, Some("limit"), 0, usize::MAX),
     FlagSpec::flag("max_one", Some('1'), None),
     FlagSpec::str("exclude", Some('E'), Some("exclude")),
 ];
@@ -2279,9 +2694,15 @@ pub(super) fn run_fd_sync(
     let full_path = parsed.has("full_path");
     let absolute_path = parsed.has("absolute_path");
     let null_sep = parsed.has("print0");
+    let grouped = parsed.has("grouped");
+    let limit_won = matches!(
+        parsed.last_of(&["max_results", "max_one", "limit"]),
+        Some("limit")
+    );
     let max_depth = parsed.last_usize("max_depth");
-    let max_results = match parsed.last_of(&["max_results", "max_one"]) {
+    let max_results = match parsed.last_of(&["max_results", "max_one", "limit"]) {
         Some("max_results") => parsed.last_usize("max_results"),
+        Some("limit") => parsed.last_usize("limit"),
         Some("max_one") => Some(1),
         _ => None,
     };
@@ -2379,66 +2800,111 @@ pub(super) fn run_fd_sync(
         globs: &excludes,
         types: &[],
     };
-    let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, false, false)?;
+    let ov_base = WorkspaceWalk::override_base(&roots, cwd);
+    let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
+    // Filter inside the visit closure so rejected entries never allocate
+    // owned path strings; only matches are pushed.
+    let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let outcome = WorkspaceWalk::visit_entries_parallel(
+        &walk_cfg,
+        ctx,
+        ov.as_ref(),
+        false,
+        false,
+        false,
+        Vec::<String>::new,
+        |local, entry, _bytes| {
+            if !types.is_empty() {
+                let matches_t = types.iter().any(|t| match t {
+                    'f' => entry.is_file,
+                    'd' => entry.is_dir,
+                    'l' => entry.is_symlink,
+                    _ => false,
+                });
+                if !matches_t {
+                    return;
+                }
+            }
+            if !exts.is_empty()
+                && (!entry.is_file || !exts.iter().any(|e| e == entry.ext_lower))
+            {
+                return;
+            }
+            let fname_or_rel: &str = if entry.file_name.is_empty() {
+                entry.rel_path.as_ref()
+            } else {
+                entry.file_name
+            };
+            let target_str: &str = if full_path {
+                entry.rel_path.as_ref()
+            } else {
+                fname_or_rel
+            };
+            if let Some(ref gp) = glob_ov {
+                if !gp.matched(target_str, false).is_whitelist() {
+                    return;
+                }
+            }
+            if let Some(ref rm) = regex_matcher {
+                if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
+                    return;
+                }
+            }
+            local.push(if absolute_path {
+                entry.abs_path.to_string_lossy().replace('\\', "/")
+            } else {
+                entry.rel_path.as_ref().to_string()
+            });
+        },
+        |mut local| {
+            if !local.is_empty() {
+                if let Ok(mut g) = matched.lock() {
+                    g.append(&mut local);
+                }
+            }
+        },
+    )?;
     if outcome.aborted {
         return Ok((124, String::new()));
     }
-
-    let mut list: Vec<String> = Vec::new();
-    for entry in outcome.files {
-        if !types.is_empty() {
-            let matches_t = types.iter().any(|t| match t {
-                'f' => entry.is_file,
-                'd' => entry.is_dir,
-                'l' => entry.is_symlink,
-                _ => false,
-            });
-            if !matches_t {
-                continue;
-            }
-        }
-        if !exts.is_empty() && (!entry.is_file || !exts.contains(&entry.ext_lower)) {
-            continue;
-        }
-        let fname_or_rel = if entry.file_name.is_empty() {
-            entry.rel_path.as_str()
-        } else {
-            entry.file_name.as_str()
-        };
-        let target_str = if full_path {
-            entry.rel_path.as_str()
-        } else {
-            fname_or_rel
-        };
-        if let Some(ref gp) = glob_ov {
-            if !gp.matched(target_str, false).is_whitelist() {
-                continue;
-            }
-        }
-        if let Some(ref rm) = regex_matcher {
-            if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
-                continue;
-            }
-        }
-        list.push(if absolute_path {
-            entry.abs_path.to_string_lossy().replace('\\', "/")
-        } else {
-            entry.rel_path
-        });
-    }
+    let mut list = matched.into_inner().unwrap_or_default();
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
     list.sort();
-    if let Some(limit) = max_results {
+    let more = if let Some(limit) = max_results {
+        let more = list.len().saturating_sub(limit);
         list.truncate(limit);
-    }
-    let mut out = if null_sep {
+        more
+    } else {
+        0
+    };
+    let terminator = if null_sep { '\0' } else { '\n' };
+    let mut out = if grouped && !null_sep {
+        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for path in &list {
+            let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+            groups.entry(dir).or_default().push(file);
+        }
+        let mut out = String::new();
+        for (dir, files) in groups {
+            let _ = writeln!(out, "{dir}/: {}", files.join(", "));
+        }
+        out
+    } else if null_sep {
         list.join("\0")
     } else {
         list.join("\n")
     };
-    if !out.is_empty() {
-        out.push(if null_sep { '\0' } else { '\n' });
+    if !out.is_empty() && !out.ends_with(terminator) {
+        out.push(terminator);
+    }
+    if more > 0 && limit_won {
+        if null_sep {
+            let _ = write!(out, "... (+{more} more)\0");
+        } else {
+            let _ = writeln!(out, "... (+{more} more)");
+        }
     }
     Ok((0, out))
 }

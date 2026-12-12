@@ -3,6 +3,7 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod capture;
 mod diff;
 mod digest;
 mod encoding;
@@ -173,7 +174,7 @@ struct RunArgs {
     cwd: Option<String>,
     /// Optional timeout in milliseconds
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
     /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
@@ -209,7 +210,7 @@ struct RunBatchArgs {
     max_concurrency: Option<usize>,
     /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
     /// Cancel unstarted jobs on first failure (default false)
     fail_fast: Option<bool>,
@@ -252,6 +253,7 @@ struct FastshMcp {
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
+    client_from_info: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FastshMcp {
@@ -284,6 +286,7 @@ impl FastshMcp {
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
+            client_from_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -310,17 +313,34 @@ impl FastshMcp {
             .as_ref()
             .map(resolve_client_info)?;
         let _ = self.client_name.set(resolved.clone());
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Some(resolved)
     }
 
     fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+        // Fast path only for calls with no inline clientInfo: a per-call
+        // inline clientInfo must win (attribution can switch mid-session).
+        if self.client_from_info.load(std::sync::atomic::Ordering::Relaxed)
+            && ctx.client_info().is_none()
+        {
+            if let Some(cached) = self.client_name.get() {
+                return cached.clone();
+            }
+        }
         if let Some(resolved) = self.record_client_from_ctx(ctx) {
             return resolved;
         }
-        self.client_name
-            .get()
-            .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+        self.client_name.get().cloned().unwrap_or_else(|| {
+            let mut resolved = metrics::resolve_mcp_client("");
+            if resolved == "other" {
+                if let Some(parent) = agents::detect_parent_process_client() {
+                    resolved = parent.to_string();
+                }
+            }
+            let _ = self.client_name.set(resolved.clone());
+            resolved
+        })
     }
 }
 
@@ -345,6 +365,9 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
     let by_env = metrics::resolve_mcp_client("");
     if by_env != "other" {
         return by_env;
+    }
+    if let Some(parent_client) = agents::detect_parent_process_client() {
+        return parent_client.to_string();
     }
     let by_name = metrics::normalize_client(&info.name);
     if by_name != "other" {
@@ -390,7 +413,6 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -406,8 +428,12 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let measured = output::format_capped_run_measured_for_cmd_opt(
+                    &out,
+                    Some(&args.cmd),
+                    cap,
+                    args.compact,
+                );
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -425,10 +451,12 @@ impl FastshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let msg =
+                    output::cap_error(format!("{e}\n[{}ms · error]", elapsed.as_millis()), cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
+                    stdout_truncated: false,
                     stderr: e.to_string(),
                     exit_code: 1,
                     elapsed_ms: elapsed.as_millis(),
@@ -445,9 +473,9 @@ impl FastshMcp {
                     web_cached_hits: 0,
                 };
                 let measured = output::FormattedOutput {
-                    text: msg.clone(),
-                    raw_bytes: err_out.stderr.len(),
                     sent_bytes: msg.len(),
+                    text: msg,
+                    raw_bytes: err_out.stderr.len(),
                     spilled: false,
                 };
                 let ev = metrics::build_run_event(
@@ -459,7 +487,9 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    measured.text,
+                )]))
             }
         }
     }
@@ -495,27 +525,29 @@ impl FastshMcp {
                 });
             }
         }
-        if jobs.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
-            )]));
-        }
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
-        let compact = args.compact.unwrap_or(false);
+        if jobs.is_empty() {
+            let msg = output::cap_error(
+                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".into(),
+                budget,
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        }
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let batch_out = shell::run_batch_with_opts_cancel(
-            jobs.clone(),
+        let batch_out = shell::run_batch_borrowed(
+            &jobs,
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
             Some(cancel),
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured =
+            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
@@ -694,6 +726,8 @@ impl ServerHandler for FastshMcp {
         let _ = self
             .client_name
             .set(resolve_client_info(&request.client_info));
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -872,6 +906,16 @@ fn write_cli_run_output(
     Ok(())
 }
 
+/// Do not report a successful export of a partial file. This policy belongs
+/// to the CLI, not to the shell's pipeline, DAG dependencies or MCP results.
+fn cli_run_exit_code(out: &shell::RunOutput, stdout_is_tty: bool) -> i32 {
+    if out.exit_code == 0 && !stdout_is_tty && out.stdout_truncated {
+        74 // EX_IOERR
+    } else {
+        out.exit_code
+    }
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
@@ -937,8 +981,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &out,
                 &measured,
             ));
-            if out.exit_code != 0 {
-                std::process::exit(out.exit_code);
+            let exit_code = cli_run_exit_code(&out, stdout_is_tty);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
         Commands::Batch {
@@ -1002,14 +1047,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = batch_out.format_output(&jobs);
-            let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: formatted_text.len(),
-                sent_bytes: formatted_text.len(),
-                spilled: false,
-            };
+            let batch_out = shell::run_batch_borrowed(
+                &jobs,
+                max_concurrency,
+                resolved_root.as_deref(),
+                false,
+                None,
+            )
+            .await;
+            let measured = output::FormattedOutput::verbatim(batch_out.format_output(&jobs));
             metrics::record_event(&metrics::build_batch_event(
                 "cli",
                 "batch",
@@ -1017,7 +1063,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &batch_out,
                 &measured,
             ));
-            println!("{formatted_text}");
+            println!("{}", measured.text);
             let mut exit_code = 0i32;
             for r in &batch_out.results {
                 match r {
@@ -1088,17 +1134,30 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
-            let events = metrics::read_events_from_path(&path);
+            let parsed_window = metrics::TimeWindow::parse(&window);
+            let now_ms = metrics::now_unix_ms();
+            let min_ts = if !date_range.is_empty() {
+                date_range.bounds_ms().0.unwrap_or(0)
+            } else {
+                match parsed_window {
+                    metrics::TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::All => 0,
+                }
+            };
+            let ledger = metrics::read_events_from_path_window(&path, min_ts);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_date_range(
-                &events,
-                metrics::TimeWindow::parse(&window),
+            let snap = metrics::aggregate_with_date_range_and_ledger(
+                &ledger.events,
+                ledger.total_events,
+                &ledger.all_clients,
+                parsed_window,
                 date_range,
                 None,
                 None,
                 agents,
-                metrics::now_unix_ms(),
+                now_ms,
                 alerts_since_ms,
             );
             if json {
@@ -1273,6 +1332,7 @@ mod tests {
         let out = shell::RunOutput {
             stdout: "hello\n".to_string(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: "warn".to_string(),
             exit_code: 0,
             elapsed_ms: 2,
@@ -1328,6 +1388,7 @@ mod tests {
         let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
             stdout: big_md.clone(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 10,
@@ -1521,6 +1582,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cli_redirect_fails_only_on_confirmed_final_stdout_loss_after_success() {
+        let cap = crate::capture::MAX_PIPE_CAPTURE_BYTES;
+        let dir = std::env::temp_dir().join(format!("fastsh_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy();
+        let mut data = vec![0u8; cap + 1];
+        data[1] = 0xff; // force the raw binary path, not simply UTF-8 containing NULs
+        for len in [cap, cap + 1] {
+            std::fs::write(dir.join("payload.bin"), &data[..len]).unwrap();
+            for cmd in ["cat payload.bin", "cat payload.bin; true"] {
+                let mut out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(out.exit_code, 0);
+                assert_eq!(out.stdout_truncated, len > cap);
+                assert!(out.raw_stdout_bytes.is_some());
+                assert_eq!(
+                    cli_run_exit_code(&out, false),
+                    if len > cap { 74 } else { 0 }
+                );
+                assert_eq!(cli_run_exit_code(&out, true), 0);
+                let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                write_cli_run_output(&out, true, false, false, &mut stdout, &mut stderr).unwrap();
+                assert_eq!(stdout.len(), cap);
+                assert!(stdout == data[..cap]);
+                let warnings = String::from_utf8(stderr).unwrap();
+                assert_eq!(
+                    warnings.matches("stdout truncated").count(),
+                    usize::from(len > cap)
+                );
+                out.exit_code = 7;
+                assert_eq!(cli_run_exit_code(&out, false), 7);
+            }
+        }
+        std::fs::remove_file(dir.join("payload.bin")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]

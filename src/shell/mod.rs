@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
+pub use batch::run_batch;
+pub(crate) use batch::run_batch_borrowed;
 #[allow(unused_imports)]
-pub use batch::run_batch_with_opts;
+pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel, run_batch_with_root};
 pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
@@ -28,10 +29,38 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, for_each_input_line, format_path_display, stdin_is_connected,
+    utc_ymdhms_from_secs, SegmentPump,
 };
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::RegexClassState;
+
+/// Line-writing helper for generic `std::io::Write` sinks used by the
+/// direct builtins, mirroring `ShellPipeWriter::write_line`.
+pub(crate) trait ShellWriteLine: std::io::Write {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.write_all(line.as_bytes())?;
+        self.write_all(b"\n")
+    }
+}
+
+impl<T: std::io::Write + ?Sized> ShellWriteLine for T {}
+
+/// Owning `std::io::Write` adapter over a `deno_task_shell` pipe writer, so
+/// synchronous builtins can run against either a real pipe (deno path) or an
+/// in-memory capped sink (direct path) with no extra threads.
+pub(crate) struct ShellPipeWriterAdapter(pub(crate) deno_task_shell::ShellPipeWriter);
+
+impl std::io::Write for ShellPipeWriterAdapter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -78,6 +107,7 @@ pub struct SourceRef {
 
 #[derive(Debug, Default)]
 pub(crate) struct ExecMeta {
+    pub truncated: crate::capture::TruncatedStreams,
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
@@ -101,6 +131,16 @@ pub struct ExecStats {
     pub web_cached_hits: AtomicUsize,
 }
 
+impl ExecStats {
+    fn record_truncation(&self, observed: crate::capture::TruncatedStreams) {
+        if observed.stdout || observed.stderr {
+            let mut meta = self.meta.lock();
+            meta.truncated.stdout |= observed.stdout;
+            meta.truncated.stderr |= observed.stderr;
+        }
+    }
+}
+
 /// Output of a single `run_command` execution.
 #[derive(Debug, Clone)]
 pub struct RunOutput {
@@ -108,6 +148,9 @@ pub struct RunOutput {
     /// Original raw bytes for binary stdout on CLI `fastsh run` so non-TTY redirects
     /// pass binary streams through without UTF-8 `U+FFFD` corruption.
     pub raw_stdout_bytes: Option<Vec<u8>>,
+    /// Only the final sink can certify an incomplete export. An upstream
+    /// command may also have lost bytes without truncating the final output.
+    pub(crate) stdout_truncated: bool,
     pub stderr: String,
     pub exit_code: i32,
     pub elapsed_ms: u128,
@@ -125,56 +168,8 @@ pub struct RunOutput {
 }
 
 impl RunOutput {
-    pub fn timing_footer(&self) -> String {
-        let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
-            format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
-        } else {
-            format!("{}ms", self.elapsed_ms)
-        };
-        let label = match (&self.web_tag, self.used_builtin, self.used_external) {
-            (Some(tag), _, false) => tag.clone(),
-            (_, _, false) => "built-in".to_string(),
-            (_, false, true) => "external".to_string(),
-            (_, true, true) => "mixed".to_string(),
-        };
-        let mut parts = vec![time_str, label];
-        if self.reaped_helpers == 1 {
-            parts.push("closed 1 background helper".to_string());
-        } else if self.reaped_helpers > 1 {
-            parts.push(format!("closed {} background helpers", self.reaped_helpers));
-        }
-        if let Some(ref h) = self.hint {
-            if !h.is_empty() {
-                parts.push(h.clone());
-            }
-        }
-        if self.timed_out {
-            parts.push("timed out".to_string());
-        } else if self.exit_code != 0 {
-            parts.push(format!("exit {}", self.exit_code));
-        }
-        format!("[{}]", parts.join(" · "))
-    }
-
-    pub fn format_output(&self) -> String {
-        let mut out = String::new();
-        if !self.stdout.is_empty() {
-            out.push_str(&self.stdout);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !out.is_empty() {
-                out.push_str("[stderr]\n");
-            }
-            out.push_str(&self.stderr);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str(&self.timing_footer());
-        out
+    pub(crate) fn failed(&self) -> bool {
+        self.exit_code != 0 || self.timed_out
     }
 }
 
@@ -194,57 +189,6 @@ pub struct BatchJob {
 pub struct BatchOutput {
     pub results: Vec<Result<RunOutput, String>>,
     pub total_elapsed_ms: u128,
-}
-
-impl BatchOutput {
-    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
-        let mut out = String::new();
-        let mut builtin_count = 0usize;
-        let mut external_count = 0usize;
-        let mut error_count = 0usize;
-
-        for (i, (job, res)) in cmds.iter().zip(self.results.iter()).enumerate() {
-            if i > 0 {
-                out.push_str("\n\n");
-            }
-            out.push_str(&format!("=== [{}] {} ===\n", i + 1, job.cmd));
-            match res {
-                Ok(run) => {
-                    if run.used_external {
-                        external_count += 1;
-                    } else {
-                        builtin_count += 1;
-                    }
-                    if run.exit_code != 0 || run.timed_out {
-                        error_count += 1;
-                    }
-                    out.push_str(&run.format_output());
-                }
-                Err(err) => {
-                    error_count += 1;
-                    out.push_str(&format!("error: {err}\n[0ms · error]"));
-                }
-            }
-        }
-
-        let total = self.results.len();
-        let mut footer_parts = vec![
-            format!("{}ms", self.total_elapsed_ms),
-            format!("{total} jobs"),
-        ];
-        if external_count == 0 {
-            footer_parts.push(format!("{builtin_count} built-in"));
-        } else if builtin_count == 0 {
-            footer_parts.push(format!("{external_count} external"));
-        } else {
-            footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
-        }
-        if error_count > 0 {
-            footer_parts.push(format!("{error_count} failed"));
-        }
-        out.push_str(&format!("\n\n[{}]", footer_parts.join(" · ")));
-        out
-    }
 }
 
 #[cfg(test)]
@@ -2157,6 +2101,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn micro_gate_falls_through_for_preprocess_triggers() {
+        let cases = [
+            ("dirname /f/a/b", "F:/a"),
+            ("dirname c:/a/b", "C:/a"),
+            ("basename /dev/null", "NUL"),
+            ("echo c:/a/b", "C:/a/b"),
+        ];
+        for (cmd, expected) in cases {
+            let r = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "{cmd}");
+        }
+        let ff_err = run_command("echo a\u{c}b", None, None)
+            .await
+            .expect_err("form feed input must fall through to a parse error");
+        assert!(
+            ff_err.to_string().contains("shell parse error"),
+            "error: {ff_err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_cwd_cached_tracks_junction_repoint() {
+        let base =
+            std::env::temp_dir().join(format!("fastsh_cwd_junction_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let link = base.join("link");
+        let mklink = |target: &std::path::Path| {
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        mklink(&dir_a);
+        let first = crate::shell::fence::resolve_cwd_cached(Some(&link.to_string_lossy())).unwrap();
+        assert_eq!(first, canonicalize_clean(&dir_a).unwrap());
+
+        let plain = crate::shell::fence::resolve_cwd_cached(Some(&dir_a.to_string_lossy())).unwrap();
+        assert_eq!(plain, canonicalize_clean(&dir_a).unwrap());
+
+        fs::remove_dir(&link).unwrap();
+        mklink(&dir_b);
+        let second =
+            crate::shell::fence::resolve_cwd_cached(Some(&link.to_string_lossy())).unwrap();
+        assert_eq!(second, canonicalize_clean(&dir_b).unwrap());
+
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn cwd_canonicalization_and_rm_mv_unwatch_prevent_drift_and_stale_cache() {
         let base = std::env::temp_dir().join(format!("fastsh_canon_unwatch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3171,6 +3182,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_and_duplicate_roots_do_not_poison_per_root_trees() {
+        let base = std::env::temp_dir().join(format!("fastsh_r1_overlap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("A1/sub")).unwrap();
+        fs::write(base.join("A1/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A1/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("A2/sub")).unwrap();
+        fs::write(base.join("A2/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A2/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("A3/sub")).unwrap();
+        fs::write(base.join("A3/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A3/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("B1")).unwrap();
+        fs::create_dir_all(base.join("B2")).unwrap();
+        fs::write(base.join("B1/x.txt"), "NEEDLE x\n").unwrap();
+        fs::write(base.join("B2/y.txt"), "NEEDLE y\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+
+        // Ancestor + descendant roots cold, then the ancestor alone: the
+        // combined walk must not record a partial ancestor tree that drops
+        // the descendant file from later single-root hits.
+        let combined = run_command("rg --counts NEEDLE A1 A1/sub", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(combined.exit_code, 0, "stderr: {}", combined.stderr);
+        assert!(combined.stdout.contains("NEEDLE\t2"), "stdout: {}", combined.stdout);
+        let single = run_command("rg --counts NEEDLE A1", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(single.exit_code, 0, "stderr: {}", single.stderr);
+        assert!(single.stdout.contains("NEEDLE\t2"), "stdout: {}", single.stdout);
+        let sub_only = run_command("rg --counts NEEDLE A1/sub", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(sub_only.stdout.contains("NEEDLE\t1"), "stdout: {}", sub_only.stdout);
+
+        // Same overlap with the descendant root first.
+        let combined_rev = run_command("rg --counts NEEDLE A2/sub A2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(combined_rev.stdout.contains("NEEDLE\t2"), "stdout: {}", combined_rev.stdout);
+        let single_rev = run_command("rg --counts NEEDLE A2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(single_rev.stdout.contains("NEEDLE\t2"), "stdout: {}", single_rev.stdout);
+
+        // Duplicate identical roots cold, then the root alone: no empty
+        // bucket tree may replace the complete one.
+        let dup = run_command("rg --counts NEEDLE A3 A3", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(dup.stdout.contains("NEEDLE\t2"), "stdout: {}", dup.stdout);
+        let dup_single = run_command("rg --counts NEEDLE A3", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(dup_single.exit_code, 0, "stderr: {}", dup_single.stderr);
+        assert!(dup_single.stdout.contains("NEEDLE\t2"), "stdout: {}", dup_single.stdout);
+        let dup_rg = run_command("rg NEEDLE A3", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(dup_rg.exit_code, 0, "stderr: {}", dup_rg.stderr);
+        assert!(dup_rg.stdout.contains("top"), "stdout: {}", dup_rg.stdout);
+        assert!(dup_rg.stdout.contains("deep"), "stdout: {}", dup_rg.stdout);
+
+        // Disjoint roots still record per-root trees and stay correct.
+        let disjoint = run_command("rg --counts NEEDLE B1 B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(disjoint.stdout.contains("NEEDLE\t2"), "stdout: {}", disjoint.stdout);
+        let disjoint_warm = run_command("rg --counts NEEDLE B1 B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(disjoint_warm.stdout.contains("NEEDLE\t2"), "stdout: {}", disjoint_warm.stdout);
+        let b1 = run_command("rg --counts NEEDLE B1", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(b1.stdout.contains("NEEDLE\t1"), "stdout: {}", b1.stdout);
+        let b2 = run_command("rg --counts NEEDLE B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(b2.stdout.contains("NEEDLE\t1"), "stdout: {}", b2.stdout);
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_root_combined_with_target_does_not_poison_trees() {
+        let base = std::env::temp_dir().join(format!("fastsh_r1_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("A/sub")).unwrap();
+        fs::write(base.join("A/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+        let junc_path = base.join("L");
+        let junc_out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc_path.to_string_lossy(),
+                &base.join("A").to_string_lossy(),
+            ])
+            .output();
+        if !junc_out.is_ok_and(|o| o.status.success()) {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let combined = run_command("rg --counts NEEDLE L A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(combined.exit_code, 0, "stderr: {}", combined.stderr);
+        assert!(combined.stdout.contains("NEEDLE\t2"), "stdout: {}", combined.stdout);
+        let a_only = run_command("rg --counts NEEDLE A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(a_only.stdout.contains("NEEDLE\t2"), "stdout: {}", a_only.stdout);
+        let l_only = run_command("rg --counts NEEDLE L", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(l_only.stdout.contains("NEEDLE\t2"), "stdout: {}", l_only.stdout);
+        let combined2 = run_command("rg --counts NEEDLE L A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(combined2.stdout.contains("NEEDLE\t2"), "stdout: {}", combined2.stdout);
+
+        let _ = fs::remove_dir(&junc_path);
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn tr_rejects_inverted_ranges_and_echo_supports_flags_and_raw_escapes() {
         // 1. `tr` rejects inverted ranges in set1 and set2, while ascending and escaped ranges succeed
         let tr_inv = run_command("printf 'abc' | tr z-a A-Z", None, None).await.unwrap();
@@ -3337,6 +3482,200 @@ mod tests {
             .unwrap();
         assert_eq!(r_cli.exit_code, 0);
         assert_eq!(r_cli.stdout.trim(), "2");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn jq_unsupported_feature_fallback_whitelist() {
+        // External-jq cases only run when a real jq is resolvable on PATH;
+        // the whitelist decision itself is covered by unit tests.
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let has_jq = std::env::split_paths(&path_var).any(|d| {
+            d.join("jq.exe").exists() || d.join("jq.cmd").exists() || d.join("jq").exists()
+        });
+        if !has_jq {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("fastsh_jq_fb_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        fs::write(base.join("data.json"), "[1,2,3]").unwrap();
+
+        // 1. Unsupported-but-legal feature falls back to external jq.
+        let r_direct = run_command(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_direct.exit_code, 0, "stderr: {}", r_direct.stderr);
+        assert_eq!(r_direct.stdout.trim(), "6");
+        assert!(r_direct.used_external);
+        assert!(
+            r_direct.stderr.contains("falling back to external 'jq'"),
+            "stderr: {}",
+            r_direct.stderr
+        );
+
+        // 2. Piped stdin is preserved for the external fallback.
+        let r_pipe = run_command(
+            "echo '[1,2,3]' | jq 'reduce .[] as $x (0; . + $x)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
+        assert_eq!(r_pipe.stdout.trim(), "6");
+        assert!(r_pipe.used_external);
+
+        // 3. Ordinary syntax error stays builtin: no fallback.
+        let r_bad = run_command("echo '{\"a\":1}' | jq '.a +'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_bad.exit_code, 0);
+        assert!(!r_bad.used_external);
+        assert!(
+            !r_bad.stderr.contains("falling back"),
+            "stderr: {}",
+            r_bad.stderr
+        );
+
+        // 4. `--root` fence: unsupported feature must not bypass to external.
+        let r_fenced = run_command_with_root(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_fenced.exit_code, 0, "stdout: {}", r_fenced.stdout);
+        assert!(!r_fenced.used_external);
+        assert!(
+            !r_fenced.stderr.contains("falling back"),
+            "stderr: {}",
+            r_fenced.stderr
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn here_string_lowering_rewrites_and_rejects() {
+        use super::preprocess::lower_here_strings;
+        assert_eq!(
+            lower_here_strings("cat <<< hello"),
+            "( printf '%s\\n' hello | cat )"
+        );
+        assert_eq!(
+            lower_here_strings("cat <<< 'literal $HOME'"),
+            "( printf '%s\\n' 'literal $HOME' | cat )"
+        );
+        assert_eq!(
+            lower_here_strings("cat <<< \"file-bytes\" > out.txt"),
+            "( printf '%s\\n' \"file-bytes\" | cat  > out.txt )"
+        );
+        assert_eq!(
+            lower_here_strings("cat > out.txt <<< \"file-bytes\""),
+            "( printf '%s\\n' \"file-bytes\" | cat > out.txt )"
+        );
+        // Everything unlowerable stays byte-identical for the parser to reject.
+        for cmd in [
+            "cat <<< a <<< b",
+            "echo a | cat <<< b",
+            "cat <<<",
+            "cd <<< /tmp",
+            "cat < in.txt <<< hi",
+            "cat <<< hi < in.txt",
+            "cat 2<<< hi",
+            "echo plain",
+        ] {
+            assert_eq!(lower_here_strings(cmd), cmd, "must stay unchanged: {cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn here_string_lowering_end_to_end() {
+        let base = std::env::temp_dir().join(format!("fastsh_hs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        fs::write(base.join("in.txt"), "from-file\n").unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            ("cat <<< hello", "hello\n"),
+            ("cat <<< 'literal $HOME'", "literal $HOME\n"),
+            ("FOO=bar; cat <<< \"val=$FOO\"", "val=bar\n"),
+            ("cat <<< \"$(echo hi)\"", "hi\n"),
+            ("cat <<< -n", "-n\n"),
+            ("cat <<< --help", "--help\n"),
+            ("jq -r '.a' <<< '{\"a\":\"ok\"}'", "ok\n"),
+            ("cat <<< hi # trailing comment", "hi\n"),
+            ("cat <<< \"hi # kept\" # trailing", "hi # kept\n"),
+            ("cat <<< \"$(echo \"a b\")\"", "a b\n"),
+            ("cat <<< \"$(echo 'x;y')\"", "x;y\n"),
+            ("grep -o a0<<< a0", "a0\n"),
+            ("grep -o a2<<< a2", "a2\n"),
+            ("cat 0<<< zero_fd", "zero_fd\n"),
+        ];
+        for (cmd, expected) in cases {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout, *expected, "{cmd}");
+        }
+
+        // Output redirects stay with the command: exact bytes land in the file.
+        for cmd in [
+            "cat <<< \"file-bytes\" > out.txt",
+            "cat > out.txt <<< \"file-bytes\"",
+        ] {
+            let _ = fs::remove_file(base.join("out.txt"));
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout, "", "{cmd} stdout must be empty");
+            assert_eq!(fs::read(base.join("out.txt")).unwrap(), b"file-bytes\n");
+        }
+
+        let r = run_command("cat <<< \"alpha beta\" | wc -w", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout.trim(), "2");
+
+        let r = run_command("grep ok <<< \"ok\" && echo yes", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "ok\nyes\n");
+
+        let r = run_command("grep nope <<< \"ok\" || echo fallback", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "fallback\n");
+
+        // Unlowerable forms deterministically fail in the parser.
+        for cmd in [
+            "cat < in.txt <<< hi",
+            "cat <<< hi < in.txt",
+            "cat <<< a <<< b",
+            "echo a | cat <<< b",
+            "cat <<<",
+            "cd <<< /tmp",
+            "cat 2<<< bad_fd",
+        ] {
+            let err = run_command(cmd, Some(&cwd), None)
+                .await
+                .expect_err(&format!("{cmd} must fail to parse"));
+            assert!(
+                err.to_string().contains("Expected redirect path."),
+                "{cmd} error: {err}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3601,13 +3940,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_output_above_the_cap_reaches_pipes_and_redirects_intact() {
+        let base = std::env::temp_dir().join(format!("fastsh_ext_forward_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let big_len = crate::capture::MAX_PIPE_CAPTURE_BYTES + 2 * 1024 * 1024 + 2;
+        let mut data = vec![b'a'; big_len];
+        data[big_len - 6..].copy_from_slice(b"\nLAST\n");
+        fs::write(base.join("big.txt"), &data).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        for (cmd, expected, truncated) in [
+            ("cmd /c type big.txt | wc -c", big_len.to_string(), false),
+            ("cmd /c type big.txt | tail -1", "LAST".to_string(), false),
+            ("cmd /c type big.txt | head -c 3", "aaa".to_string(), false),
+            ("cmd /c type big.txt > copy.txt", String::new(), false),
+            ("env X=1 cmd /c type big.txt | head -c 3", "aaa".to_string(), true),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim(), expected, "{cmd}");
+            assert_eq!(out.stdout_truncated, truncated, "{cmd}");
+            assert_eq!(out.stderr.contains("truncated"), truncated, "{cmd}: {}", out.stderr);
+        }
+        assert!(fs::read(base.join("copy.txt")).unwrap() == data);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn after_any_cleanup_runs_when_the_producer_has_no_output() {
+        let job = |id: Option<&str>, cmd: &str, after: &[&str], after_any: &[&str]| BatchJob {
+            cmd: cmd.into(),
+            id: id.map(Into::into),
+            cwd: None,
+            timeout_ms: None,
+            after: after.iter().map(|s| s.to_string()).collect(),
+            after_any: after_any.iter().map(|s| s.to_string()).collect(),
+        };
+        let out = run_batch(
+            vec![
+                job(Some("bad"), "if true; then echo x; fi", &[], &[]),
+                job(Some("skipped"), "echo x", &["bad"], &[]),
+                job(None, "echo \"[$FILE_bad]\" CLEANUP", &[], &["bad"]),
+                job(None, "echo \"[$FILE_skipped]\" CLEANUP", &[], &["skipped"]),
+                job(None, "cat $FILE_bad", &["bad"], &[]),
+            ],
+            None,
+        )
+        .await;
+        assert!(out.results[0].is_err() && out.results[1].is_err());
+        for i in [2, 3] {
+            assert_eq!(out.results[i].as_ref().unwrap().stdout.trim(), "[] CLEANUP");
+        }
+        assert!(out.results[4].as_ref().unwrap_err().contains("dependency 'bad' failed"));
+    }
+
+    #[tokio::test]
     async fn inprocess_capture_capped_at_max_pipe_bytes_intermediate_uncapped() {
         use std::io::Write as _;
 
         let base = std::env::temp_dir().join(format!("fastsh_cap_capture_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let cap = crate::runner_win::MAX_PIPE_CAPTURE_BYTES;
+        let cap = crate::capture::MAX_PIPE_CAPTURE_BYTES;
         let big_len = 18 * 1024 * 1024 + 1;
         {
             let mut f = fs::File::create(base.join("big.txt")).unwrap();
@@ -3619,15 +4014,18 @@ mod tests {
         assert_eq!(direct.exit_code, 0, "stderr: {}", direct.stderr);
         assert_eq!(direct.stdout.len(), cap);
         assert!(direct.stdout.bytes().all(|b| b == b'a'));
+        assert_eq!(direct.stderr.matches("stdout truncated").count(), 1);
 
         let deno = run_command("cat big.txt; echo END", Some(&cwd), None).await.unwrap();
         assert_eq!(deno.exit_code, 0, "stderr: {}", deno.stderr);
         assert_eq!(deno.stdout.len(), cap);
         assert!(deno.stdout.bytes().all(|b| b == b'a'));
+        assert_eq!(deno.stderr.matches("stdout truncated").count(), 1);
 
         let piped = run_command("cat big.txt | wc -c", Some(&cwd), None).await.unwrap();
         assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
         assert_eq!(piped.stdout.trim(), big_len.to_string());
+        assert!(!piped.stderr.contains("truncated"));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -5148,5 +5546,89 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pr92_rg_fd_cat_tail_enhancements() {
+        let dir = std::env::temp_dir().join(format!("fastsh_pr92_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.rs"), "fn alpha_very_long_line_here() {}\nfn beta() {}\n").unwrap();
+        fs::write(dir.join("sub/b.rs"), "fn alpha_second() {}\nline2\nline3\nline4\n").unwrap();
+        let cwd_s = dir.to_string_lossy().replace('\\', "/");
+
+        let rg_h = run_command("rg -n --heading -M 12 alpha", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(rg_h.exit_code, 0, "stderr={}", rg_h.stderr);
+        assert!(rg_h.stdout.contains("1:fn alpha_ve…"), "out={}", rg_h.stdout);
+
+        let fd_g = run_command("fd --grouped --limit 1 -e rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(fd_g.exit_code, 0, "stderr={}", fd_g.stderr);
+        assert!(fd_g.stdout.contains("... (+1 more)"), "out={}", fd_g.stdout);
+
+        let cat_c = run_command("cat -n --compact-nums --max-lines 2 sub/b.rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(cat_c.exit_code, 0, "stderr={}", cat_c.stderr);
+        assert_eq!(cat_c.stdout, "1\tfn alpha_second() {}\n2\tline2\n");
+
+        let tail_c = run_command("tail -n 2 --max-cols 5 sub/b.rs", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(tail_c.exit_code, 0, "stderr={}", tail_c.stderr);
+        assert_eq!(tail_c.stdout, "line3\nline4\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tier1_dq_escapes_heredoc_and_rg_r_fixes() {
+        // #95: double-quoted \(, \), \~ preserve backslashes while \[, \d do not double-escape
+        let r95 = run_command(r#"echo "drop\(close\)\~ \[a\] \d+""#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r95.exit_code, 0, "stderr={}", r95.stderr);
+        assert_eq!(r95.stdout.trim_end(), r"drop\(close\)\~ \[a\] \d+");
+
+        // #94: quoted heredoc with ${...} template literal and Windows paths executes cleanly
+        let r94 = run_command(
+            "echo pre && cat <<'EOF'\n${foo.bar}\nC:\\Users\\demo\nit's ok\nEOF",
+            None,
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r94.exit_code, 0, "stderr={}", r94.stderr);
+        assert_eq!(r94.stdout, "pre\n${foo.bar}\nC:\\Users\\demo\nit's ok\n");
+
+        // rg -r no longer misparses replacement as search pattern
+        let dir = std::env::temp_dir().join(format!("fastsh_rg_r_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_f = dir.join("sample.txt");
+        fs::write(&target_f, "foo_word\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r_rg = run_command("rg -r bar_word foo_word sample.txt", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert!(
+            (r_rg.exit_code == 0 && r_rg.stdout.contains("bar_word"))
+                || (r_rg.exit_code != 0 && r_rg.stderr.contains("unsupported flag '-r'")),
+            "unexpected rg -r behavior: code={} out={} err={}",
+            r_rg.exit_code,
+            r_rg.stdout,
+            r_rg.stderr
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // cmd /c preserves embedded quotes
+        let r_cmd = run_command(r#"cmd /c 'echo "hello world"'"#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_cmd.exit_code, 0, "stderr={}", r_cmd.stderr);
+        assert!(r_cmd.stdout.contains("\"hello world\""), "out={}", r_cmd.stdout);
     }
 }

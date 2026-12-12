@@ -1,9 +1,8 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use deno_task_shell::{
-    ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
-};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Captures, Matcher};
@@ -18,7 +17,8 @@ use super::fence::{
     check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
     ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs};
+use super::fs_ops::{arg_strings, read_text_inputs, PipeReadAdapter};
+use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
 
 // ============================================================================
 // Built-in: `sort`
@@ -46,11 +46,11 @@ impl ShellCommand for SortCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_sort_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_sort_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -356,7 +356,7 @@ fn compare_key_val(
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
     } else if spec.ignore_case {
-        sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+        super::fs_ops::cmp_ascii_ci(sa, sb)
     } else {
         sa.cmp(sb)
     };
@@ -367,13 +367,13 @@ fn compare_key_val(
     }
 }
 
-pub(super) fn run_sort_sync(
+pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("sort", SORT_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -414,7 +414,7 @@ pub(super) fn run_sort_sync(
     }
 
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sort", stderr) {
+    let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sort", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -449,9 +449,7 @@ pub(super) fn run_sort_sync(
             }
         }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
-            a.line
-                .to_ascii_lowercase()
-                .cmp(&b.line.to_ascii_lowercase())
+            super::fs_ops::cmp_ascii_ci(&a.line, &b.line)
         } else {
             a.line.cmp(&b.line)
         };
@@ -514,11 +512,11 @@ impl ShellCommand for UniqCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_uniq_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_uniq_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -528,13 +526,13 @@ impl ShellCommand for UniqCommand {
     }
 }
 
-pub(super) fn run_uniq_sync(
+pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("uniq", UNIQ_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -555,7 +553,7 @@ pub(super) fn run_uniq_sync(
 
     let input_files: Vec<String> = files.iter().take(1).cloned().collect();
     let output_file = files.get(1).filter(|s| s.as_str() != "-").cloned();
-    let lines = match read_text_inputs(&input_files, cwd, ctx, &stdin, "uniq", stderr) {
+    let lines = match read_text_inputs(&input_files, cwd, ctx, stdin, "uniq", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -641,11 +639,11 @@ impl ShellCommand for SedCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_sed_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_sed_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -1165,13 +1163,13 @@ fn apply_sed_sub(
     (String::from_utf8_lossy(&out).into_owned(), true)
 }
 
-pub(super) fn run_sed_sync(
+pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("sed", SED_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1380,7 +1378,7 @@ pub(super) fn run_sed_sync(
         return code;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sed", stderr) {
+    let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sed", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -1418,11 +1416,11 @@ impl ShellCommand for DiffCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_diff_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_diff_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -1615,13 +1613,13 @@ fn format_unified_hunks(
     out
 }
 
-pub(super) fn run_diff_sync(
+pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("diff", DIFF_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1653,10 +1651,10 @@ pub(super) fn run_diff_sync(
         return 0;
     }
 
-    let read_diff_input = |p: &str, stderr: &mut ShellPipeWriter| -> Result<DiffFileLines, i32> {
+    let mut read_diff_input = |p: &str, stderr: &mut W| -> Result<DiffFileLines, i32> {
         if p == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+            if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 return Err(2);
             }
