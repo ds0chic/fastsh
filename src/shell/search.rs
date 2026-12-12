@@ -223,7 +223,7 @@ impl FlatListing<'_> {
                 if abort.load(Ordering::Relaxed) {
                     return Some((String::new(), 0));
                 }
-                if !visible(entry) {
+                if !visible(entry) || !(self.accepts)(entry) {
                     continue;
                 }
                 let key = entry.rel_path.trim_start_matches('/');
@@ -231,9 +231,7 @@ impl FlatListing<'_> {
                     // Use the original display/filename fallback on the very same hit.
                     return None;
                 }
-                if (self.accepts)(entry) {
-                    keys.push(key);
-                }
+                keys.push(key);
             }
         }
 
@@ -518,7 +516,9 @@ impl WorkspaceWalk {
 
                     // Use this exact hit. A miss or a concurrent build continues through
                     // the original lead/bypass path without probing the cache twice.
-                    if let Some(listing) = listing {
+                    // Keep path globs and ancestor exclusions parallel: matching
+                    // can cost much more than the projection it would save.
+                    if let Some(listing) = listing.filter(|_| ov.is_none()) {
                         listing.rendered = listing.render(
                             entries,
                             &display_prefix,
@@ -3042,7 +3042,8 @@ pub(super) fn run_fd_sync(
     };
     // Full-path matching must see the rendered prefix. Absolute and grouped
     // output use different projections and stay on the general path too.
-    let allow_flat = !full_path && !absolute_path && !grouped;
+    // Filename glob/regex work also benefits from the existing parallel scan.
+    let allow_flat = !full_path && !absolute_path && !grouped && pattern_opt.is_none();
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let outcome = WorkspaceWalk::visit_entries_parallel(
         &walk_cfg,
