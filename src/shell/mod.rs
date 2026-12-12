@@ -1525,6 +1525,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_uses_basic_operators_without_changing_counts_labels() {
+        for (cmd, expected) in [
+            (r#"echo "test(1)" | grep "^test(\|^foo""#, "test(1)"),
+            (r"echo cdcd | grep -e '^foo$' -e '^\(ab\|cd\)\+$'", "cdcd"),
+            (r"echo abbd | grep '^ab\{2\}c\?d$'", "abbd"),
+            (r"echo '(a|+){}?' | grep '^(a|+){}?$'", "(a|+){}?"),
+            (r"echo '+(' | grep '^[[:alpha:]+|]($'", "+("),
+            (r"echo ']+(' | grep '^[]][^]]($'", "]+("),
+            (r"echo 'a\(' | grep '^a\\($'", r"a\("),
+            (r"echo 'α(' | grep '^\p{Greek}($'", "α("),
+            (
+                r"echo 'test(1)' | grep --counts -e '^test(' -e 'foo\|bar'",
+                "^test(\t1\nfoo\\|bar\t0",
+            ),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{cmd}");
+        }
+        let no_match = run_command("echo aa | grep '^a+$'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(no_match.exit_code, 1);
+        assert!(no_match.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grep_extended_fixed_and_rg_keep_their_syntax() {
+        for (cmd, expected) in [
+            (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
+            (r"echo '^a+b$' | grep -F '^a+b$'", "^a+b$"),
+            (r"echo cdcd | rg '^(ab|cd)+$'", "cdcd"),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
     async fn rg_encoding_flag_and_iconv_builtin_handle_cp932_and_gbk() {
         let base = std::env::temp_dir().join(format!("fastsh_encoding_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

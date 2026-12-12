@@ -1699,6 +1699,60 @@ fn search_one_file(
     Ok(None)
 }
 
+const BRE_OPERATORS: [char; 7] = ['(', ')', '{', '}', '+', '?', '|'];
+
+/// In basic grep these operators are literal unless escaped. Leave character
+/// classes and Rust regex escapes (including braced Unicode properties) intact.
+fn basic_regex_to_rust(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth = 0;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                if class_depth > 0 || !BRE_OPERATORS.contains(&escaped) {
+                    out.push('\\');
+                }
+                out.push(escaped);
+                if matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && chars.peek() == Some(&'{') {
+                    for c in chars.by_ref() {
+                        out.push(c);
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+            }
+            '[' => {
+                class_depth += 1;
+                out.push(ch);
+                if chars.next_if_eq(&'^').is_some() {
+                    out.push('^');
+                }
+                // A leading ] is a literal, including just after a negating ^.
+                if chars.next_if_eq(&']').is_some() {
+                    out.push(']');
+                }
+            }
+            ']' if class_depth > 0 => {
+                class_depth -= 1;
+                out.push(ch);
+            }
+            _ => {
+                if class_depth == 0 && BRE_OPERATORS.contains(&ch) {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1720,6 +1774,7 @@ pub(super) fn run_search_sync(
         _ => CaseMode::Sensitive,
     };
     let fixed_strings = parsed.has("fixed_strings");
+    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
@@ -1849,11 +1904,23 @@ pub(super) fn run_search_sync(
         None
     };
 
+    // Keep original labels for --counts; plain patterns need no extra copies.
+    let translated;
+    let matcher_patterns = if basic_regexp && patterns.iter().any(|p| p.contains(BRE_OPERATORS)) {
+        translated = patterns
+            .iter()
+            .map(|p| basic_regex_to_rust(p))
+            .collect::<Vec<_>>();
+        &translated
+    } else {
+        &patterns
+    };
     if per_pattern_counts {
         return run_rg_counts(
             cwd,
             &roots,
             &patterns,
+            matcher_patterns,
             fixed_strings,
             case_mode,
             word_regexp,
@@ -1882,7 +1949,7 @@ pub(super) fn run_search_sync(
         builder.word(true);
     }
     let matcher = builder
-        .build_many(&patterns)
+        .build_many(matcher_patterns)
         .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
 
     let explicit_grep_enc = match encoding_mode {
@@ -2339,6 +2406,7 @@ fn run_rg_counts(
     cwd: &Path,
     roots: &[PathBuf],
     patterns: &[String],
+    matcher_patterns: &[String],
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
@@ -2388,14 +2456,16 @@ fn run_rg_counts(
     let matchers: Vec<grep_regex::RegexMatcher> = if ac.is_none() {
         patterns
             .iter()
-            .map(|p| {
+            .zip(matcher_patterns)
+            .map(|(label, pattern)| {
                 let mut b = RegexMatcherBuilder::new();
                 b.fixed_strings(fixed_strings);
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
                 }
-                b.build(p).map_err(|e| (2, format!("rg: invalid pattern '{p}': {e}")))
+                b.build(pattern)
+                    .map_err(|e| (2, format!("rg: invalid pattern '{label}': {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
