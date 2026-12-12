@@ -1055,6 +1055,11 @@ pub fn is_builtin_name(name: &str) -> bool {
     lookup_builtin(name).is_some()
 }
 
+/// Process-level availability for standalone command suggestions.
+pub(crate) fn is_builtin_enabled(name: &str) -> bool {
+    lookup_builtin(name).is_some_and(|spec| !is_builtin_opted_out_env(spec, None))
+}
+
 pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
     match lookup_builtin(name) {
         Some(spec) => {

@@ -14,7 +14,7 @@ pub use batch::run_batch;
 pub(crate) use batch::run_batch_borrowed;
 #[allow(unused_imports)]
 pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel, run_batch_with_root};
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{dispatch_subcommand, is_builtin_enabled, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};

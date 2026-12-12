@@ -94,12 +94,24 @@ struct ReplacementCounts {
     which: u32,
     #[serde(rename = "findstr:rg", skip_serializing_if = "is_zero")]
     rg: u32,
-    #[serde(rename = "python:jq", skip_serializing_if = "is_zero")]
-    jq: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+// Windows `where` can find ordinary files; `which` only resolves commands.
+// Accept simple executable names or an already-known external tool, not any filename.
+fn where_tool(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    match lower.split_once('.') {
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "exe" | "com" | "bat" | "cmd"),
+        None => {
+            is_known_op_verb(&lower)
+                && !is_in_process_builtin_op(&lower)
+                && !is_shell_preamble_op(&lower)
+        }
+    }
 }
 
 impl ExternalSummary {
@@ -119,7 +131,7 @@ impl ExternalSummary {
         if !suffix.eq_ignore_ascii_case("exe") {
             return;
         }
-        let args = (words.next(), words.next(), words.next());
+        let args = (words.next(), words.next());
         if words.next().is_some() {
             return;
         }
@@ -128,27 +140,22 @@ impl ExternalSummary {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         };
-        let count = match args {
-            (Some(tool), None, None) if name.eq_ignore_ascii_case("where") && plain(tool) => {
-                &mut self.repl.which
+        let (count, builtin) = match args {
+            (Some(tool), None)
+                if name.eq_ignore_ascii_case("where") && plain(tool) && where_tool(tool) =>
+            {
+                (&mut self.repl.which, "which")
             }
-            (Some(word), Some(file), None)
+            (Some(word), Some(file))
                 if name.eq_ignore_ascii_case("findstr")
                     && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && plain(file) =>
             {
-                &mut self.repl.rg
-            }
-            (Some("-m"), Some("json.tool"), Some(file))
-                if (name.eq_ignore_ascii_case("python")
-                    || name.eq_ignore_ascii_case("python3"))
-                    && plain(file) =>
-            {
-                &mut self.repl.jq
+                (&mut self.repl.rg, "rg")
             }
             _ => return,
         };
-        if !cmd.contains(['\r', '\n']) {
+        if !cmd.contains(['\r', '\n']) && crate::shell::is_builtin_enabled(builtin) {
             *count += 1;
         }
     }
@@ -3336,21 +3343,24 @@ fn detect_alerts(
     // 3. Count replacement candidates, not all external work or the slowest job.
     let mut which = 0u64;
     let mut rg = 0u64;
-    let mut jq = 0u64;
     for e in filtered {
         which += u64::from(e.ext.repl.which);
         rg += u64::from(e.ext.repl.rg);
-        jq += u64::from(e.ext.repl.jq);
     }
-    let candidates = which + rg + jq;
+    let mut ranked = [
+        ("where", "which", which, "`where` → `which -a`"),
+        ("findstr", "rg", rg, "`findstr` → `rg -N -F`"),
+    ];
+    // The dashboard or CLI may have different opt-outs than the recording process.
+    for (_, builtin, count, _) in &mut ranked {
+        if *count != 0 && !crate::shell::is_builtin_enabled(builtin) {
+            *count = 0;
+        }
+    }
+    let candidates: u64 = ranked.iter().map(|item| item.2).sum();
     let total = builtin_jobs + external_jobs;
     let pct = (candidates * 100).checked_div(total).unwrap_or(0);
     if candidates >= 10 && pct >= 3 {
-        let mut ranked = [
-            ("where", "which", which, "`where` → `which -a`"),
-            ("findstr", "rg", rg, "`findstr` → `rg -F`"),
-            ("python", "jq", jq, "`python -m json.tool` → `jq .`"),
-        ];
         ranked.sort_by_key(|&(_, _, count, _)| std::cmp::Reverse(count));
         let items = ranked
             .iter()
@@ -3365,12 +3375,15 @@ fn detect_alerts(
         params.insert("top_with".into(), serde_json::json!(ranked[0].1));
         params.insert("replaceable".into(), serde_json::json!(candidates));
         params.insert("replaceable_pct".into(), serde_json::json!(pct));
+        params.insert("executed_jobs".into(), serde_json::json!(total));
         params.insert("items_fmt".into(), serde_json::json!(items));
         alerts.push(DiagnosticAlert {
             severity: if pct >= 10 { "warn" } else { "info" },
             kind: "external_drag",
             title: format!("{candidates} external jobs may have built-in alternatives"),
-            detail: format!("Consider {items}. These jobs make up {pct}% of all commands."),
+            detail: format!(
+                "Consider {items}. Share of executed jobs: {candidates}/{total} ({pct}%)."
+            ),
             client: None,
             project: None,
             params,
@@ -5318,6 +5331,8 @@ mod tests {
         assert_eq!(ext_alert.params["external"], 20);
         assert_eq!(ext_alert.params["replaceable"], 10);
         assert_eq!(ext_alert.params["replaceable_pct"], 33);
+        assert_eq!(ext_alert.params["executed_jobs"], 30);
+        assert!(ext_alert.detail.contains("10/30"));
     }
 
     #[test]
@@ -5332,9 +5347,11 @@ mod tests {
         let event =
             |cmd: &str, out: &RunOutput| build_run_event("cli", "cli", cmd, None, out, &fmt);
         for (cmd, key) in [
-            ("WHERE.EXE demo_tool", "where:which"),
+            ("WHERE.EXE demo_tool.EXE", "where:which"),
+            ("where npm.cmd", "where:which"),
+            ("where runner.bat", "where:which"),
+            ("where Git", "where:which"),
             ("findstr demo_word demo_file.txt", "findstr:rg"),
-            ("python -m json.tool demo_file.json", "python:jq"),
         ] {
             let json = serde_json::to_value(event(cmd, &ok)).unwrap();
             assert_eq!(json["ext"]["repl"], serde_json::json!({ (key): 1 }));
@@ -5345,6 +5362,12 @@ mod tests {
             "git status",
             "python train.py",
             "python -m json.tool in.json out.json",
+            "python -m json.tool in.json",
+            "where README.md",
+            "where kernel32.dll",
+            "where demo.py",
+            "where README",
+            "where .exe",
             "where /r src foo",
             "where $name",
             "where git && git status",
