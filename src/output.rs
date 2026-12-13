@@ -623,16 +623,6 @@ fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
         || lower.contains("]: error")
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    classify_signal_line_lower(trimmed, &lower) == SignalLevel::Error
-        && is_structured_error_line_lower(trimmed, &lower)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LineSignal {
     pub level: SignalLevel,
@@ -782,14 +772,6 @@ pub(crate) struct BudgetFrame<'a> {
 }
 
 impl<'a> BudgetFrame<'a> {
-    #[allow(dead_code)]
-    pub(crate) fn body_budget(&self, max_bytes: usize) -> usize {
-        if max_bytes == 0 {
-            return 0;
-        }
-        max_bytes.saturating_sub(self.header.len() + self.footer.len())
-    }
-
     pub(crate) fn render(&self, max_bytes: usize, mode: CutMode) -> String {
         self.render_with_note(max_bytes, mode, "")
     }
@@ -3674,20 +3656,26 @@ mod tests {
 
     #[test]
     fn go_test_jest_vitest_and_word_boundary_signals() {
+        let mut lower = String::new();
         // go test failures
         assert_eq!(classify_signal_line("--- FAIL: TestAdd (0.01s)"), SignalLevel::Error);
         assert_eq!(classify_signal_line("FAIL\texample.com/pkg\t0.123s"), SignalLevel::Error);
         assert_eq!(classify_signal_line("FAIL"), SignalLevel::Error);
-        assert!(is_structured_error_line("--- FAIL: TestAdd (0.01s)"));
-        assert!(is_structured_error_line("FAIL\texample.com/pkg\t0.123s"));
+        assert!(analyze_signal_line_with_buf("--- FAIL: TestAdd (0.01s)", &mut lower).is_structured_error);
+        assert!(analyze_signal_line_with_buf("FAIL\texample.com/pkg\t0.123s", &mut lower).is_structured_error);
 
         // Jest & Vitest failures
         assert_eq!(classify_signal_line("FAIL  src/auth.test.ts"), SignalLevel::Error);
         assert_eq!(classify_signal_line("● AuthService › rejects expired token"), SignalLevel::Error);
         assert_eq!(classify_signal_line("× adds numbers 2ms"), SignalLevel::Error);
         assert_eq!(classify_signal_line("✕ handles null input"), SignalLevel::Error);
-        assert!(is_structured_error_line("● AuthService › rejects expired token"));
-        assert!(is_structured_error_line("× adds numbers 2ms"));
+        assert!(analyze_signal_line_with_buf("● AuthService › rejects expired token", &mut lower).is_structured_error);
+        assert!(analyze_signal_line_with_buf("× adds numbers 2ms", &mut lower).is_structured_error);
+
+        let passing = analyze_signal_line_with_buf("test tests::error_handling ... ok", &mut lower);
+        assert!(passing.is_chatter_or_pass);
+        assert!(!passing.is_structured_error);
+        assert!(!analyze_signal_line_with_buf("", &mut lower).is_structured_error);
 
         // Word-boundary false positives eliminated
         assert_eq!(classify_signal_line("INFO loaded thiserror v2.0.0"), SignalLevel::None);
