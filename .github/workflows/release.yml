@@ -2,8 +2,11 @@ name: Release
 
 on:
   push:
+    branches: [release/fastsh-1.5.0]
     tags:
       - "v*"
+      # v1.5.0 is staged as a single release with all six native artifacts.
+      - "!v1.5.0"
   workflow_dispatch:
 
 permissions:
@@ -91,6 +94,8 @@ jobs:
           )
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
+          } elseif ($env:GITHUB_REF -eq 'refs/heads/release/fastsh-1.5.0') {
+            $argsList += @('-CheckTag', 'v1.5.0')
           }
           & pwsh @argsList
           if ($LASTEXITCODE -ne 0) { throw "verify-release.ps1 failed with exit code $LASTEXITCODE" }
@@ -108,7 +113,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v1.5.0'
     runs-on: ubuntu-latest
     permissions:
       contents: write

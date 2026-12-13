@@ -1,6 +1,6 @@
 # AI Agent Setup Guide
 
-The automatic installation and enforcement hooks below describe **Windows**. On macOS and Linux, see [Native Unix preview](UNIX.md): plain `install` copies only the executable; configuring an agent requires `--only <agent>`, and enforcement hooks are not installed.
+The automatic installation and enforcement hooks below describe **Windows**. On macOS and Linux, see [Native Unix builds](UNIX.md): plain `install` copies only the executable; configuring an agent requires `--only <agent>`, and enforcement hooks are not installed.
 
 `fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` enforcement hooks, and a Windows Start Menu shortcut in one step.
 

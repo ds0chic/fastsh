@@ -1,11 +1,11 @@
 [package]
 name = "fastsh"
-version = "1.4.5"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 description = "Native Windows, macOS and Linux command runner, web distiller, and MCP server"
-repository = "https://github.com/QwinkleTee/fastsh"
+repository = "https://github.com/ds0chic/fastsh"
 readme = "README.md"
 keywords = ["windows", "macos", "linux", "mcp", "shell"]
 categories = ["command-line-utilities", "development-tools"]

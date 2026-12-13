@@ -1613,7 +1613,7 @@ pub fn run_install_opts(
     profile: Option<&str>,
 ) -> Result<String, String> {
     // An empty selection installs only the binary. Unix user profiles must be
-    // explicitly selected, and this preview never installs enforcement hooks.
+    // explicitly selected, and Unix installs never add enforcement hooks.
     #[cfg(unix)]
     let only = {
         if only.is_none() && with_rules {

@@ -1,8 +1,8 @@
-name: Native Unix previews
+name: Native Unix packages
 
 on:
   push:
-    branches: [main, port/fastsh-unix-next]
+    branches: [main, port/fastsh-unix-next, release/fastsh-1.5.0]
   pull_request:
   workflow_dispatch:
 
@@ -65,7 +65,7 @@ jobs:
           test -x verify/fastsh
           cmp target/release/fastsh verify/fastsh
           python3 -u scripts/verify-unix.py verify/fastsh
-      - name: Upload verified preview (no Release)
+      - name: Upload verified package
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

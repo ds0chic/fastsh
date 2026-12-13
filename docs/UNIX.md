@@ -1,31 +1,37 @@
-# Native macOS and Linux preview
+# Native macOS and Linux builds
 
-The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Get **one** matching artifact from a successful **Native Unix previews** Actions run for the commit you intend to test. These are development builds, not GitHub Releases. A version such as `1.4.5` identifies the crate, not this preview: check the commit in `BUILD.json`.
+The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Download **one** matching archive and `SHA256SUMS.txt` from [fastsh v1.5.0](https://github.com/ds0chic/fastsh/releases/tag/v1.5.0). The included `BUILD.json` identifies the version, source commit, build run, native target and executable checksum.
 
-| GitHub artifact | Native CI environment | Runtime |
+| Release archive | Native CI environment | Runtime |
 | --- | --- | --- |
-| `fastsh-macos-arm64` | macOS 15, Apple Silicon | Mach-O arm64 |
-| `fastsh-macos-x86_64` | macOS 15, Intel | Mach-O x86_64 |
-| `fastsh-linux-x86_64` | Ubuntu 24.04, AMD64 | GNU/Linux, glibc and OpenSSL 3 |
-| `fastsh-linux-arm64` | Ubuntu 24.04, ARM64 | GNU/Linux, glibc and OpenSSL 3 |
+| `fastsh-macos-arm64.tar.gz` | macOS 15, Apple Silicon | Mach-O arm64 |
+| `fastsh-macos-x86_64.tar.gz` | macOS 15, Intel | Mach-O x86_64 |
+| `fastsh-linux-x86_64.tar.gz` | Ubuntu 24.04, AMD64 | GNU/Linux, glibc and OpenSSL 3 |
+| `fastsh-linux-arm64.tar.gz` | Ubuntu 24.04, ARM64 | GNU/Linux, glibc and OpenSSL 3 |
 
 The Mac binaries are **not Developer ID signed or notarized**. Follow the normal macOS security prompts; a managed Mac may block execution. Linux builds are dynamically linked, not static musl/Alpine builds. Compatibility with older macOS or glibc versions is not implied. No home directory, configuration files, signing keys or local build toolchain are needed just to download the artifacts.
 
 ## Verify and try
 
-Unzip the outer artifact into its own empty folder, then in that folder:
+Place the archive and checksum list in an empty directory. Compare the full hash of your archive with its matching line. Extract and run it only if they match.
 
 ```sh
-# macOS (or Linux with shasum)
-shasum -a 256 -c SHA256SUMS.txt
-# On Linux you can use: sha256sum -c SHA256SUMS.txt
+# macOS
+shasum -a 256 fastsh-*.tar.gz
+# Linux
+sha256sum fastsh-*.tar.gz
+# Either platform
+grep -F "  $(basename fastsh-*.tar.gz)" SHA256SUMS.txt
+```
+
+```sh
 tar -xzf fastsh-*.tar.gz
 ./fastsh --version
 ./fastsh doctor
 ./fastsh run -q "printf 'hello from fastsh\\n'"
 ```
 
-The inner tar archive preserves the executable bit. It includes the binary, license and dependency inventory, these notes, and the source/build identity. The checksum detects a corrupt download; it is not a signature. Trust only the expected repository and run. The CI tests the extracted executable, not just the source build.
+The release archive preserves the executable bit. It includes the binary, license and dependency inventory, these notes, and the source/build identity. The checksum detects a corrupt download; it is not a signature. Trust only the expected repository and run. The CI tests the extracted executable, not just the source build.
 
 ## MCP and optional installation
 
@@ -39,7 +45,7 @@ Run the executable directly or, to copy it to `~/.local/bin/fastsh` for the curr
 
 No shell startup file or PATH is edited. The Unix default does **not** register any agent. For example, to inspect the changes for a detected Cursor profile, run `./fastsh install --only cursor --dry-run`. Only repeat without `--dry-run` if you want that profile changed. Optional `--with-rules` requires a named `--only` selection on Unix and never installs enforcement hooks. Unix profile layouts can differ between client editions. For a manual MCP connection, use the absolute executable path as the command and `["mcp", "--root", "/absolute/path/to/project"]` as the arguments, without a shell wrapper.
 
-`uninstall --dry-run` previews cleanup across detected profiles, **not** just the last `--only` selection. `uninstall` removes fastsh configuration, not the executable. Remove or replace your own copy manually. Unix `update` and `update --check` are unavailable until there is a published Unix update channel. Windows installation, Windows updates and the tag-release workflow remain separate.
+`uninstall --dry-run` previews cleanup across detected profiles, **not** just the last `--only` selection. `uninstall` removes fastsh configuration, not the executable. Remove or replace your own copy manually. Unix `update` and `update --check` are unavailable. To upgrade, verify a new release archive before replacing your binary or running its installer. Windows installation and updates are separate.
 
 ## Runtime boundaries
 
