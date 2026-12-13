@@ -1950,7 +1950,7 @@ impl WorkspaceCache {
             items,
             &watchers_snap,
             |(p, size, mtime_ns, bytes), snap| {
-                if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                if bytes.len() as u64 != size || bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
                     return None;
                 }
                 let (idx, key, dw, pre_reset, pre_mut) =
@@ -2009,7 +2009,7 @@ impl WorkspaceCache {
             std::array::from_fn(|_| Vec::new());
         let mut any = false;
         for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            if bytes.len() as u64 != size || bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
                 continue;
             }
             let key = lru_key(&p);
@@ -2670,7 +2670,7 @@ mod tests {
             file.clone(),
             old_sz,
             old_mt,
-            Arc::new(b"stale_bytes\n".to_vec()),
+            Arc::new(vec![b'x'; old_sz as usize]),
         )]);
 
         assert!(
@@ -3249,6 +3249,39 @@ mod tests {
     }
 
     #[test]
+    fn walk_byte_batches_reject_short_and_growing_reads_with_valid_metadata() {
+        let raw = std::env::temp_dir().join(format!("fastsh_batch_size_{}", std::process::id()));
+        fs::create_dir_all(&raw).unwrap();
+        let base = canonical_key(&raw);
+        let file = base.join("note.txt");
+        fs::write(&file, b"data").unwrap();
+        let (size, mtime) = metadata_sig(&fs::metadata(&file).unwrap());
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (watcher, _) = cache.begin_watched_walk(&base).unwrap();
+
+        for fast in [false, true] {
+            let insert = |bytes: &[u8]| {
+                let batch = vec![(file.clone(), size, mtime, Arc::new(bytes.to_vec()))];
+                if fast {
+                    let (reset, mutation) = watcher.snapshot_epochs();
+                    cache.put_watched_walk_bytes_batch(&watcher, reset, mutation, batch);
+                } else {
+                    cache.put_file_bytes_batch(batch);
+                }
+            };
+            for bytes in ["", "dat", "data!"] {
+                insert(bytes.as_bytes());
+                assert!(cache.probe_raw_watched_bytes(&file).is_none(), "fast={fast}");
+            }
+            insert(b"data");
+            assert_eq!(&*cache.probe_raw_watched_bytes(&file).unwrap(), b"data");
+            cache.invalidate_file_mutation(&file, false);
+        }
+        cache.unwatch_root(&base);
+        fs::remove_dir_all(&raw).unwrap();
+    }
+
+    #[test]
     fn watched_walk_fast_batch_inserts_and_rejects_stale_epoch() {
         let raw = std::env::temp_dir().join(format!(
             "fastsh_wcache_walk_fast_{}",
@@ -3273,14 +3306,14 @@ mod tests {
             &dw,
             reset_ep + 99,
             mut_seq,
-            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+            vec![(f1.clone(), s1, m1, Arc::new(vec![b'x'; s1 as usize]))],
         );
         assert!(cache.probe_raw_watched_bytes(&f1).is_none());
         cache.put_watched_walk_bytes_batch(
             &dw,
             reset_ep,
             mut_seq + 99,
-            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+            vec![(f1.clone(), s1, m1, Arc::new(vec![b'x'; s1 as usize]))],
         );
         assert!(cache.probe_raw_watched_bytes(&f1).is_none());
 

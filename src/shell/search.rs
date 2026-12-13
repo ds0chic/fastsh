@@ -1006,7 +1006,7 @@ impl WorkspaceWalk {
                                 }
                                 let arc_bytes = Arc::new(bytes);
                                 // A short or growing read is not a stable text or binary sample.
-                                if can_cache_entry && (!record_tree_multi || arc_bytes.len() as u64 == sz) {
+                                if can_cache_entry && arc_bytes.len() as u64 == sz {
                                     let sample = &arc_bytes[..arc_bytes.len().min(8192)];
                                     if workspace_cache::is_binary_sample(sample) {
                                         wf.local_binaries.push((path.to_path_buf(), sz, mt));
