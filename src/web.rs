@@ -692,8 +692,23 @@ struct CacheMeta {
 }
 
 impl CacheMeta {
-    fn read(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(path.with_extension("meta.json")).ok()?).ok()
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let bytes = fs::read(path.with_extension("meta.json"))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Called under the key's publish guard after a failed 200 write. Only
+    /// retire the manifest observed before that attempt, not a replacement.
+    /// Compare and unlink are best-effort, not an atomic cross-process CAS.
+    fn invalidate_if_unchanged(path: &Path, url: &str, previous: &[u8]) {
+        let manifest = path.with_extension("meta.json");
+        if serde_json::from_slice::<Self>(previous).is_ok_and(|m| m.url == url)
+            && fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file())
+            && fs::read(&manifest).is_ok_and(|bytes| bytes == previous)
+        {
+            let _ = fs::remove_file(manifest);
+        }
     }
 
     fn matches_body(&self, url: &str, body: &str) -> bool {
@@ -804,7 +819,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     }
 
     let body_path = rt.cache_dir.join(format!("{key}.txt"));
-    let Some(meta) = CacheMeta::read(&body_path) else {
+    let Ok(meta) = CacheMeta::read(&body_path) else {
         return CacheLookup::Miss;
     };
     let Ok(body) = fs::read_to_string(&body_path) else {
@@ -844,6 +859,9 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         insert_mem_cache(rt, key, meta.cached_at_secs, rec.clone());
         CacheLookup::Fresh(rec)
     } else {
+        // This validated disk record is the baseline for any upcoming 304.
+        // Do not let an older expired memory entry block its revalidation.
+        rt.mem_cache.lock().remove(&key);
         CacheLookup::Expired(rec)
     }
 }
@@ -869,7 +887,7 @@ pub(crate) fn read_cached_display_body(
         let display = if path.file_stem().and_then(|s| s.to_str()).is_some_and(is_cache_key_stem) {
             // A managed cache path needs a committed, matching manifest. Plain
             // source files supplied by callers do not have one.
-            let meta = CacheMeta::read(path)?;
+            let meta = CacheMeta::read(path).ok()?;
             if !meta.matches_body(url, &body) {
                 return None;
             }
@@ -991,7 +1009,16 @@ fn write_cache(
     };
     let publish = cache_publish_guard(&key);
     let now = now_unix_secs();
+    let previous = if status == 200 {
+        fs::read(body_path.with_extension("meta.json")).ok()
+    } else {
+        None
+    };
     rec.cache_path = write_disk_cache(&body_path, url, status, now, &rec);
+    if let Some(snapshot) = previous.filter(|_| rec.cache_path.is_none()) {
+        // Otherwise an LRU eviction can expose the old, still-fresh response.
+        CacheMeta::invalidate_if_unchanged(&body_path, url, &snapshot);
+    }
     // Publish even memory-only results before allowing a late 304 to run.
     insert_mem_cache(rt, key.clone(), now, rec.clone());
     drop(publish);
@@ -1010,7 +1037,12 @@ fn refresh_cache_meta_only(
     let now = now_unix_secs();
     // The validator came from an expired record. Check before touching the
     // manifest: a newer 200 may be present only in memory after a failed write.
-    if rt.mem_cache.lock().get(&key).is_some_and(|hit| now.saturating_sub(hit.ts) < CACHE_TTL_SECS) {
+    let current = rt.mem_cache.lock().get(&key).map(|hit| {
+        (hit.ts, hit.record.etag.clone(), Arc::clone(&hit.record.body))
+    });
+    if current.is_some_and(|(ts, etag, body)| {
+        now.saturating_sub(ts) < CACHE_TTL_SECS || etag != rec.etag || body != rec.body
+    }) {
         rec.cache_path = None;
         return;
     }
@@ -1018,7 +1050,18 @@ fn refresh_cache_meta_only(
     // A 304 refresh must not invent sidecar lengths or pair a previous ETag
     // with a different response published while the request was in flight.
     rec.cache_path = rec.cache_path.take().filter(|path| {
-        let Some(mut meta) = CacheMeta::read(path) else { return false };
+        let mut meta = match CacheMeta::read(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                // A previously persisted manifest may have been invalidated
+                // by a newer 200 and its memory record evicted in the meantime.
+                superseded = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                );
+                return false;
+            }
+        };
         if now.saturating_sub(meta.cached_at_secs) < CACHE_TTL_SECS
             || meta.etag != rec.etag
             || !meta.matches_body(url, &rec.body)
@@ -1026,7 +1069,11 @@ fn refresh_cache_meta_only(
             superseded = true;
             return false;
         }
-        if !fs::read(path).is_ok_and(|bytes| bytes == rec.body.as_bytes()) {
+        let Ok(bytes) = fs::read(path) else { return false };
+        if bytes != rec.body.as_bytes() {
+            // A conflicting body is not a transient inability to update disk.
+            // Do not publish the disproven snapshot into memory either.
+            superseded = true;
             return false;
         }
         meta.cached_at_secs = now;
@@ -4349,7 +4396,12 @@ mod tests {
     }
 
     #[test]
-    fn late_304_cannot_refresh_expired_disk_after_a_memory_only_200() {
+    fn late_304_and_lru_eviction_cannot_revive_disk_after_a_memory_only_200() {
+        check_memory_only_update(false);
+        check_memory_only_update(true);
+    }
+
+    fn check_memory_only_update(make_old_fresh: bool) {
         let tmp = std::env::temp_dir().join(format!("fastsh_web_late304_mem_{}", std::process::id()));
         let rt = test_cache(tmp.clone());
         let url = "https://cache.test/memory-only";
@@ -4362,6 +4414,11 @@ mod tests {
         let CacheLookup::Expired(mut old) = read_cache_status(&rt, url, false) else {
             panic!("expected an expired snapshot for revalidation");
         };
+        let mut delayed = old.clone();
+        if make_old_fresh {
+            // A second successful fetch makes A fresh before B arrives.
+            assert!(publish("A").cache_path.is_some());
+        }
 
         // Make only the 200 write fail, then restore the old disk snapshot.
         let saved = path.with_extension("saved");
@@ -4378,12 +4435,72 @@ mod tests {
         };
         assert_eq!(hit.body.as_str(), "B");
         assert!(hit.cache_path.is_none());
-        rt.mem_cache.lock().clear();
-        let meta = CacheMeta::read(&path).unwrap();
-        assert_eq!(meta.cached_at_secs, 1);
-        assert_eq!(meta.etag.as_deref(), Some("A"));
-        assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Expired(_)));
+        // Use real LRU eviction instead of clearing the map: neither the
+        // old disk body nor another in-flight 304 may republish A.
+        for i in 0..MAX_MEM_CACHE_ENTRIES {
+            insert_mem_cache(&rt, format!("other-{i}"), now_unix_secs(), hit.clone());
+        }
+        assert!(!rt.mem_cache.lock().contains_key(&cache_key(url, false)));
+        assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
+        refresh_cache_meta_only(&rt, url, false, &mut delayed, Some("later".into()));
+        assert!(delayed.cache_path.is_none());
+        assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn failed_write_cleanup_preserves_a_replaced_manifest() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_replaced_{}", std::process::id()));
+        let rt = test_cache(tmp.clone());
+        let url = "https://cache.test/replaced";
+        let path = write_cache(
+            &rt, url, url, false, 200, 1, "text", Some("v1".into()), None, false,
+            Arc::new("A".into()),
+        ).cache_path.unwrap();
+        let _publish = cache_publish_guard(&cache_key(url, false));
+        let before = fs::read(path.with_extension("meta.json")).unwrap();
+        // A different writer can update only metadata for an identical body.
+        let mut newer = CacheMeta::read(&path).unwrap();
+        newer.x_markdown_tokens = Some("123".into());
+        newer.commit(&path).unwrap();
+        CacheMeta::invalidate_if_unchanged(&path, url, &before);
+        let current = fs::read(path.with_extension("meta.json")).unwrap();
+        CacheMeta::invalidate_if_unchanged(&path, "https://cache.test/other", &current);
+        assert_eq!(CacheMeta::read(&path).unwrap().x_markdown_tokens.as_deref(), Some("123"));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn memory_only_refresh_rejects_conflicts_but_accepts_an_uncontested_304() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_mem304_{}", std::process::id()));
+        fs::write(&tmp, "not a directory").unwrap();
+        let rt = test_cache(tmp.clone());
+        let url = "https://cache.test/memory-refresh";
+        let key = cache_key(url, false);
+        let mut old = write_cache(
+            &rt, url, url, false, 200, 1, "text", Some("v1".into()), None, false,
+            Arc::new("A".into()),
+        );
+        assert!(old.cache_path.is_none());
+        for (body, tag) in [("B", "v1"), ("A", "v2")] {
+            let mut conflicting = old.clone();
+            conflicting.body = Arc::new(body.into());
+            conflicting.etag = Some(tag.into());
+            insert_mem_cache(&rt, key.clone(), 1, conflicting);
+            refresh_cache_meta_only(&rt, url, false, &mut old, Some("late".into()));
+            let mem = rt.mem_cache.lock();
+            let entry = mem.get(&key).unwrap();
+            assert_eq!(entry.ts, 1);
+            assert_eq!(entry.record.body.as_str(), body);
+            assert_eq!(entry.record.etag.as_deref(), Some(tag));
+        }
+        rt.mem_cache.lock().clear();
+        refresh_cache_meta_only(&rt, url, false, &mut old, Some("ok".into()));
+        let hit = fresh_mem_record(&rt, &key).unwrap();
+        assert_eq!(hit.body.as_str(), "A");
+        assert_eq!(hit.etag.as_deref(), Some("ok"));
+        assert!(hit.cache_path.is_none());
+        fs::remove_file(tmp).unwrap();
     }
 
     #[test]
@@ -4895,6 +5012,9 @@ mod tests {
         fs::write(&path, "y".repeat(canonical.len())).unwrap();
         refresh_cache_meta_only(&rt, url, false, &mut old, None);
         assert!(old.cache_path.is_none());
+        // Inspect the live map first: clearing it used to hide a stale 304 insertion.
+        assert!(!rt.mem_cache.lock().contains_key(&key));
+        assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
         rt.mem_cache.lock().clear();
         assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
         assert!(read_cached_display_body(url, false, false, Some(&path)).is_none());
