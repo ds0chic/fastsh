@@ -2361,33 +2361,12 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     }
     let pid = std::process::id();
     let tmp_exe = target_exe.with_extension(format!("exe.tmp.{pid}"));
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
     let _ = fs::remove_file(&tmp_exe);
-    let _ = fs::remove_file(&old_exe);
-
     fs::copy(source_exe, &tmp_exe)
         .map_err(|e| format!("failed to copy to {}: {e}", tmp_exe.display()))?;
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to rotate existing binary {}: {e}", target_exe.display()));
-        }
-        true
-    } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(&tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
-        }
+    if let Err(e) = crate::update::replace_exe_atomic(&tmp_exe, target_exe) {
         let _ = fs::remove_file(&tmp_exe);
-        return Err(format!("failed to install {}: {e}", target_exe.display()));
-    }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+        return Err(e);
     }
     crate::update::cleanup_stale_exe_artifacts(target_exe);
     Ok(())
