@@ -462,11 +462,7 @@ fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
         && !has_signal_word(trimmed, lower, "assertion", &["", "s"])
 }
 
-pub(crate) fn classify_signal_line_lower(trimmed: &str, lower: &str) -> SignalLevel {
-    if is_build_chatter_shape(trimmed, lower) || is_passing_test_shape(trimmed, lower) {
-        return SignalLevel::None;
-    }
-
+fn classify_non_chatter_line(trimmed: &str, lower: &str) -> SignalLevel {
     let starts_hard = lower.starts_with("error")
         || lower.starts_with("fatal")
         || lower.starts_with("panic")
@@ -570,7 +566,10 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
         return SignalLevel::None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    classify_signal_line_lower(trimmed, &lower)
+    if is_build_chatter_shape(trimmed, &lower) || is_passing_test_shape(trimmed, &lower) {
+        return SignalLevel::None;
+    }
+    classify_non_chatter_line(trimmed, &lower)
 }
 
 pub(crate) fn is_hard_error_line(trimmed: &str) -> bool {
@@ -649,7 +648,7 @@ pub(crate) fn analyze_signal_line_with_buf(trimmed: &str, lower_buf: &mut String
             is_structured_error: false,
         };
     }
-    let level = classify_signal_line_lower(trimmed, lower);
+    let level = classify_non_chatter_line(trimmed, lower);
     let is_structured_error =
         level == SignalLevel::Error && is_structured_error_line_lower(trimmed, lower);
     LineSignal {
@@ -1173,242 +1172,13 @@ pub(crate) fn resolve_compact_for_codec(explicit: Option<bool>, codec: &OutputCo
     explicit.unwrap_or(matches!(codec, OutputCodec::BuildLog { .. }))
 }
 
-fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
-    let bytes = cmd.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut paren_depth = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => {
-                in_single = true;
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-            }
-            b'(' => {
-                paren_depth += 1;
-                i += 1;
-            }
-            b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            }
-            b';' | b'\n' if !split_pipes && paren_depth == 0 => {
-                let seg = cmd[start..i].trim();
-                if !seg.is_empty() {
-                    parts.push(seg);
-                }
-                i += 1;
-                start = i;
-            }
-            b'&' if !split_pipes && paren_depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
-                let seg = cmd[start..i].trim();
-                if !seg.is_empty() {
-                    parts.push(seg);
-                }
-                i += 2;
-                start = i;
-            }
-            b'|' if paren_depth == 0 => {
-                let is_or = bytes.get(i + 1) == Some(&b'|');
-                if !split_pipes && is_or {
-                    let seg = cmd[start..i].trim();
-                    if !seg.is_empty() {
-                        parts.push(seg);
-                    }
-                    i += 2;
-                    start = i;
-                } else if split_pipes && !is_or {
-                    let seg = cmd[start..i].trim();
-                    if !seg.is_empty() {
-                        parts.push(seg);
-                    }
-                    i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
-                    start = i;
-                } else {
-                    i += if is_or { 2 } else { 1 };
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    let tail = cmd[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
-fn tokenize_stage_without_redirects(stage: &str) -> Vec<String> {
-    let mut raw_tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut has_token = false;
-    let mut chars = stage.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            } else {
-                cur.push(c);
-            }
-            has_token = true;
-            continue;
-        }
-        if in_double {
-            if c == '"' {
-                in_double = false;
-            } else if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if matches!(next, '"' | '\\' | '$' | '`') {
-                        cur.push(chars.next().unwrap());
-                    } else {
-                        cur.push(c);
-                    }
-                } else {
-                    cur.push(c);
-                }
-            } else {
-                cur.push(c);
-            }
-            has_token = true;
-            continue;
-        }
-        match c {
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                    has_token = true;
-                }
-            }
-            ch if ch.is_ascii_whitespace() => {
-                if has_token {
-                    raw_tokens.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            '>' | '<' => {
-                let fd_prefix = !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit());
-                let amp_prefix = cur == "&" && c == '>';
-                if has_token && !fd_prefix && !amp_prefix {
-                    raw_tokens.push(std::mem::take(&mut cur));
-                }
-                cur.push(c);
-                if matches!(chars.peek(), Some('>' | '&' | '<')) {
-                    cur.push(chars.next().unwrap());
-                }
-                // Consume inline fd/target like `2>&1` or `>/dev/null` as part of this redirect token
-                while let Some(&p) = chars.peek() {
-                    if p.is_ascii_whitespace() || matches!(p, '>' | '<') {
-                        break;
-                    }
-                    cur.push(chars.next().unwrap());
-                }
-                raw_tokens.push(std::mem::take(&mut cur));
-                has_token = false;
-            }
-            _ => {
-                cur.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if has_token {
-        raw_tokens.push(cur);
-    }
-
-    let mut out = Vec::with_capacity(raw_tokens.len());
-    let mut skip_next = false;
-    for tok in raw_tokens {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let is_bare_redir = matches!(
-            tok.as_str(),
-            ">" | ">>" | "<" | "<<" | "&>" | "&>>" | "1>" | "1>>" | "2>" | "2>>" | "<>"
-        );
-        if is_bare_redir {
-            skip_next = true;
-            continue;
-        }
-        let is_attached_redir = tok.starts_with(['>', '<'])
-            || tok.starts_with("&>")
-            || tok.split_once(['>', '<']).is_some_and(|(lhs, _)| {
-                !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_digit())
-            });
-        if is_attached_redir {
-            continue;
-        }
-        out.push(tok);
-    }
-    out
-}
-
-fn is_env_assignment_tok(tok: &str) -> bool {
-    let Some((k, _)) = tok.split_once('=') else {
-        return false;
-    };
-    !k.is_empty()
-        && k.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn normalize_cmd_verb(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let low = base.to_ascii_lowercase();
-    low.strip_suffix(".exe")
-        .or_else(|| low.strip_suffix(".cmd"))
-        .or_else(|| low.strip_suffix(".bat"))
-        .unwrap_or(&low)
-        .to_string()
-}
-
-fn args_request_warnings(args: &[String], env_has_warnings: bool) -> bool {
+fn args_request_warnings(args: &[std::borrow::Cow<'_, str>], env_has_warnings: bool) -> bool {
     if env_has_warnings {
         return true;
     }
     let mut prev_cap_d = false;
     for a in args {
+        let a: &str = a.as_ref();
         let low = a.to_ascii_lowercase();
         if prev_cap_d {
             prev_cap_d = false;
@@ -1432,12 +1202,12 @@ fn args_request_warnings(args: &[String], env_has_warnings: bool) -> bool {
 }
 
 fn first_subcommand_skipping<'a>(
-    args: &'a [String],
+    args: &'a [std::borrow::Cow<'_, str>],
     flags_with_val: &[&str],
 ) -> Option<(usize, &'a str)> {
     let mut i = 0usize;
     while i < args.len() {
-        let a = args[i].as_str();
+        let a: &str = args[i].as_ref();
         if a == "--" {
             return None;
         }
@@ -1455,105 +1225,37 @@ fn first_subcommand_skipping<'a>(
 }
 
 pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
-    let cmds = split_shell_top_level(cmd, false);
-    let Some(&last_cmd) = cmds.last() else {
+    use crate::command_analysis::{head, stages};
+    let Some(command) = stages(cmd).last().and_then(head) else {
         return OutputCodec::Auto;
     };
-    let stages = split_shell_top_level(last_cmd, true);
-    let Some(&final_stage) = stages.last() else {
-        return OutputCodec::Auto;
-    };
-    let tokens = tokenize_stage_without_redirects(final_stage);
-    if tokens.is_empty() {
-        return OutputCodec::Auto;
-    }
-
-    let mut idx = 0usize;
-    let mut env_has_warnings = false;
-    loop {
-        while idx < tokens.len() && is_env_assignment_tok(&tokens[idx]) {
-            let low = tokens[idx].to_ascii_lowercase();
-            if low.contains("warnings") || low.contains("clippy::") {
-                env_has_warnings = true;
-            }
-            idx += 1;
-        }
-        if idx >= tokens.len() {
-            return OutputCodec::Auto;
-        }
-        let v = normalize_cmd_verb(&tokens[idx]);
-        match v.as_str() {
-            "env" => {
-                idx += 1;
-                while idx < tokens.len() {
-                    if tokens[idx] == "-u" || tokens[idx] == "-C" {
-                        idx += 2;
-                    } else if tokens[idx].starts_with('-') {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "command" | "exec" | "nohup" | "time" => {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    idx += 1;
-                }
-            }
-            "nice" => {
-                idx += 1;
-                if tokens.get(idx).is_some_and(|t| t == "-n") {
-                    idx += 2;
-                } else if tokens.get(idx).is_some_and(|t| t.starts_with('-')) {
-                    idx += 1;
-                }
-            }
-            "stdbuf" => {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    let take_val = matches!(tokens[idx].as_str(), "-i" | "-o" | "-e");
-                    idx += if take_val { 2 } else { 1 };
-                }
-            }
-            "timeout" => {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    let take_val = matches!(tokens[idx].as_str(), "-k" | "-s" | "--kill-after" | "--signal");
-                    idx += if take_val { 2 } else { 1 };
-                }
-                if idx < tokens.len() {
-                    idx += 1; // duration arg
-                }
-            }
-            _ => break,
-        }
-    }
-    if idx >= tokens.len() {
-        return OutputCodec::Auto;
-    }
-
-    let verb = normalize_cmd_verb(&tokens[idx]);
-    let args = &tokens[idx + 1..];
-
+    let verb = command.verb;
+    // Search and line codecs never inspect arguments; keep the cursor lazy.
     match verb.as_str() {
-        "slice" => OutputCodec::Slice,
-        "rg" | "grep" | "egrep" | "fgrep" | "ripgrep" => OutputCodec::Search,
-        "diff" => OutputCodec::ExactRead {
+        "slice" => return OutputCodec::Slice,
+        "rg" | "grep" | "egrep" | "fgrep" | "ripgrep" => return OutputCodec::Search,
+        "diff" => return OutputCodec::ExactRead {
             kind: ExactReadKind::Diff,
             single_file: None,
         },
         "outline" | "fd" | "find" | "ls" | "dir" | "head" | "tail" | "nl" => {
-            OutputCodec::ExactRead {
+            return OutputCodec::ExactRead {
                 kind: ExactReadKind::Lines,
                 single_file: None,
-            }
+            };
         }
+        _ => {}
+    }
+    let env_has_warnings = command.env_has_warnings;
+    let tokens: Vec<_> = command.args.collect();
+    let args = tokens.as_slice();
+    match verb.as_str() {
         "cat" => {
             let mut squeezes = false;
             let mut files: Vec<&str> = Vec::new();
             let mut after_dd = false;
             for a in args {
+                let a: &str = a.as_ref();
                 if !after_dd && a == "--" {
                     after_dd = true;
                     continue;
@@ -1564,7 +1266,7 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
                     }
                     continue;
                 }
-                files.push(a.as_str());
+                files.push(a);
             }
             let single_file = if !squeezes && files.len() == 1 && files[0] != "-" {
                 Some(files[0].to_string())
@@ -1676,7 +1378,7 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
             }
         }
         "python" | "python3" | "py" => {
-            if let Some(m_pos) = args.iter().position(|a| a == "-m") {
+            if let Some(m_pos) = args.iter().position(|a| a.as_ref() == "-m") {
                 if let Some(mod_name) = args.get(m_pos + 1).map(|s| s.to_ascii_lowercase()) {
                     if matches!(
                         mod_name.as_str(),

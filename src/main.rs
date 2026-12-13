@@ -4,6 +4,7 @@ mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
 mod capture;
+mod command_analysis;
 mod diff;
 mod digest;
 mod encoding;

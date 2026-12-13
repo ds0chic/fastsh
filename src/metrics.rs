@@ -1706,18 +1706,6 @@ pub fn sanitize_project(cwd: Option<&str>) -> String {
     sanitize_project_with_home(cwd, home.as_deref())
 }
 
-fn is_env_assignment_tok(tok: &str) -> bool {
-    if let Some((name, _)) = tok.split_once('=') {
-        !name.is_empty()
-            && !name.starts_with('-')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    } else {
-        false
-    }
-}
-
 fn is_in_process_builtin_op(verb: &str) -> bool {
     matches!(
         verb,
@@ -1847,7 +1835,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             "fastsh"
                 | "curl"
                 | "wget"
-            // Shell setup verbs & command wrappers (see `is_shell_preamble_op` / `is_command_wrapper`)
+            // Shell setup verbs and command wrappers
             | "alias"
             | "declare"
             | "local"
@@ -1964,387 +1952,34 @@ fn is_known_op_verb(verb: &str) -> bool {
     )
 }
 
-fn clean_verb(raw: &str) -> Option<String> {
-    let stripped_quotes = raw.trim_matches(['"', '\'', '`', '(', ')', '{', '}']);
-    if stripped_quotes.is_empty()
-        || stripped_quotes.contains("://")
-        || stripped_quotes.starts_with('$')
-        || stripped_quotes.starts_with('<')
-        || stripped_quotes.starts_with('>')
-        || stripped_quotes.starts_with('-')
-    {
-        return None;
-    }
-    let leaf = stripped_quotes
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(stripped_quotes);
-    let mut low = leaf.to_ascii_lowercase();
-    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
-        if low.ends_with(ext) && low.len() > ext.len() {
-            low.truncate(low.len() - ext.len());
-            break;
-        }
-    }
-    let clean: String = low
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .take(20)
-        .collect();
-    if clean.is_empty() || clean.starts_with('-') {
-        None
-    } else if is_known_op_verb(&clean) {
-        Some(clean)
-    } else {
-        Some("cmd".to_string())
-    }
-}
-
-fn split_unquoted_commands(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut segs = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
+/// Keep at most four unique allowlisted operations. On a silent exit 1,
+/// keep looking past that display cap and classify by the last syntactic
+/// verb, before deduplication. This is attribution, not an execution trace:
+/// a shell short-circuit may skip the last segment.
+fn command_metrics(cmd: &str, out: Option<&RunOutput>) -> (Vec<String>, bool) {
+    let mut ops = Vec::new();
+    let mut failed = out.is_none_or(RunOutput::failed);
+    let inspect_tail = out.is_some_and(|o| {
+        o.exit_code == 1 && !o.timed_out && o.stderr.trim().is_empty()
+    });
+    for stage in crate::command_analysis::stages(cmd) {
+        let Some(head) = crate::command_analysis::head(stage) else {
             continue;
-        }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '\\' if i + 1 < chars.len() => {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(c);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                cur.push(c);
-                i += 1;
-            }
-            '#' if cur.is_empty()
-                || cur
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '{')) =>
-            {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '|' | ';' | '\n' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                i += 2;
-            }
-            _ => {
-                cur.push(c);
-                i += 1;
-            }
-        }
-    }
-    if !cur.trim().is_empty() {
-        segs.push(cur);
-    }
-    segs
-}
-
-fn split_unquoted_tokens(seg: &str) -> Vec<String> {
-    let chars: Vec<char> = seg.chars().collect();
-    let mut toks = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            in_single = true;
-            cur.push(c);
-            i += 1;
-        } else if c == '"' {
-            in_double = true;
-            cur.push(c);
-            i += 1;
-        } else if c.is_whitespace() {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-        } else {
-            cur.push(c);
-            i += 1;
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    toks
-}
-
-/// Extracts up to 4 unique primary command verbs without preserving any arguments or paths.
-pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-
-    for seg in split_unquoted_commands(cmd) {
-        if let Some(verb) = segment_primary_verb(&seg) {
-            if !out.contains(&verb) {
-                out.push(verb);
-                if out.len() >= 4 {
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Tokens that never name the command of a segment: grouping, negation, env assignments,
-/// and shell control keywords.
-fn is_segment_skip_tok(tok: &str) -> bool {
-    matches!(
-        tok,
-        "!" | "("
-            | ")"
-            | "{"
-            | "}"
-            | "&"
-            | ";;"
-            | "if"
-            | "then"
-            | "else"
-            | "elif"
-            | "fi"
-            | "while"
-            | "until"
-            | "do"
-            | "done"
-            | "esac"
-    ) || is_env_assignment_tok(tok)
-}
-
-/// Recognizes a POSIX redirection token (`>`, `>>`, `<`, `<<`, `<<<`, `<>`, `&>`, `&>>`, `2>&1`, `>/dev/null`).
-/// Returns `Some(needs_next_token)` when the token is a leading redirection.
-fn parse_leading_redirect(tok: &str) -> Option<bool> {
-    let bytes = tok.as_bytes();
-    let mut idx = 0;
-    if bytes.first() == Some(&b'&') && bytes.get(1) == Some(&b'>') {
-        idx = 1;
-    } else {
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-    }
-    let rest = &tok[idx..];
-    let op_len = if rest.starts_with("<<<") {
-        3
-    } else if rest.starts_with(">>")
-        || rest.starts_with("<<")
-        || rest.starts_with("<>")
-        || rest.starts_with(">&")
-        || rest.starts_with("<&")
-        || rest.starts_with(">|")
-    {
-        2
-    } else if rest.starts_with('>') || rest.starts_with('<') {
-        1
-    } else {
-        return None;
-    };
-    Some(rest.len() == op_len)
-}
-
-/// Commands and shell prefixes that launch the command named by their remaining arguments.
-fn is_command_wrapper(verb: &str) -> bool {
-    matches!(
-        verb,
-        "env" | "nice" | "nohup" | "sudo" | "timeout" | "time" | "command" | "exec" | "builtin"
-    )
-}
-
-/// Whether `flag` of `wrapper` consumes the following token as its value.
-fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
-    match wrapper {
-        "env" => matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"),
-        "nice" => matches!(flag, "-n" | "--adjustment"),
-        "timeout" => matches!(flag, "-s" | "-k" | "--signal" | "--kill-after"),
-        "exec" => flag == "-a",
-        "sudo" => matches!(
-            flag,
-            "-u" | "-g"
-                | "-C"
-                | "-D"
-                | "-p"
-                | "-r"
-                | "-t"
-                | "-T"
-                | "-U"
-                | "--user"
-                | "--group"
-                | "--close-from"
-                | "--chdir"
-                | "--prompt"
-                | "--role"
-                | "--type"
-                | "--command-timeout"
-                | "--other-user"
-        ),
-        _ => false,
-    }
-}
-
-/// Returns the primary verb of one command segment, or `None` when it holds no command.
-///
-/// Looks through wrappers (`env VAR=1 cargo test` -> `cargo`, `timeout 60 npm test` -> `npm`,
-/// `command -v cargo` -> `cargo`, `time -p cargo test` -> `cargo`, `exec -a x python` -> `python`),
-/// skips leading redirections (`2>&1 cargo test`), compound `for`/`case` headers, and maps
-/// `[` / `[[` to `test`, `.` to `source`, and `:` to `:`. Wrapper flag values are skipped
-/// and never recorded.
-fn segment_primary_verb(seg: &str) -> Option<String> {
-    let mut outer_wrapper: Option<String> = None;
-    let mut wrapper: Option<String> = None;
-    let mut wrapper_accepts_flags = false;
-    let mut skip_value = false;
-    let mut skip_positional = 0u8;
-    let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
-
-    for tok in split_unquoted_tokens(seg) {
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if in_case_header == 2 {
-            in_case_header = 1;
-            continue;
-        }
-        if in_case_header == 1 {
-            in_case_header = 0;
-            if tok == "in" {
-                continue;
-            }
-        }
-        if wrapper.is_none() {
-            if tok == "for" {
-                // `for VAR in ...` consumes the entire segment before `;` / newline.
-                return None;
-            }
-            if tok == "case" {
-                in_case_header = 2;
-                continue;
-            }
-            if let Some(needs_target) = parse_leading_redirect(&tok) {
-                skip_value = needs_target;
-                continue;
-            }
-            if tok.ends_with(')')
-                && tok != ")"
-                && !tok.starts_with('(')
-                && !tok.starts_with('$')
-            {
-                // Case arm pattern like `win*)` or `*)`.
-                continue;
-            }
-        }
-        if is_segment_skip_tok(&tok) {
-            continue;
-        }
-        if let Some(w) = wrapper.as_deref() {
-            if wrapper_accepts_flags && tok.starts_with('-') {
-                if tok == "--" {
-                    wrapper_accepts_flags = false;
-                } else {
-                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, &tok);
-                }
-                continue;
-            }
-            if skip_positional > 0 {
-                // `timeout DURATION cmd`
-                skip_positional -= 1;
-                continue;
-            }
-        }
-        let verb = match tok.as_str() {
-            "[" | "[[" => "test".to_string(),
-            "." => "source".to_string(),
-            ":" => ":".to_string(),
-            "command" | "exec" | "builtin" => tok.clone(),
-            _ => clean_verb(&tok).unwrap_or_else(|| "cmd".to_string()),
         };
-        if !is_command_wrapper(&verb) {
-            return Some(verb);
+        if inspect_tail {
+            failed = !matches!(head.verb.as_str(), "rg" | "grep" | "diff" | "test");
         }
-        skip_positional = u8::from(verb == "timeout");
-        wrapper_accepts_flags = true;
-        if outer_wrapper.is_none() && is_known_op_verb(&verb) {
-            outer_wrapper = Some(verb.clone());
+        if ops.len() < 4 {
+            let verb = if is_known_op_verb(&head.verb) { head.verb } else { "cmd".into() };
+            if !ops.contains(&verb) {
+                ops.push(verb);
+            }
+            if ops.len() == 4 && !inspect_tail {
+                break;
+            }
         }
-        wrapper = Some(verb);
     }
-    outer_wrapper
+    (ops, failed)
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -2361,41 +1996,6 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Returns the command verb of the final non-empty command segment in `cmd`, looking through
-/// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
-fn last_command_verb(cmd: &str) -> Option<String> {
-    split_unquoted_commands(cmd)
-        .iter()
-        .rev()
-        .find_map(|seg| segment_primary_verb(seg))
-}
-
-/// Classifies whether a command result is an actual execution failure.
-///
-/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
-/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
-/// The display/telemetry list is lossy (deduplicated and capped at four entries).
-/// Only inspect the last syntactic verb on an otherwise ambiguous exit 1.
-/// A shell short-circuit can still skip the last segment; we do not record an execution trace.
-fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
-    if out.timed_out {
-        return true;
-    }
-    if out.exit_code == 0 {
-        return false;
-    }
-    if out.exit_code == 1
-        && out.stderr.trim().is_empty()
-        && matches!(
-            last_command_verb(cmd).as_deref(),
-            Some("rg" | "grep" | "diff" | "test")
-        )
-    {
-        return false;
-    }
-    true
-}
-
 pub fn build_run_event(
     client: &str,
     tool: &str,
@@ -2405,14 +2005,13 @@ pub fn build_run_event(
     formatted: &FormattedOutput,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let ops = extract_primary_ops(cmd);
+    let (ops, failed) = command_metrics(cmd, Some(out));
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
     let slowest_op = select_primary_op(&ops, out.used_external);
-    let failed = is_command_failure(cmd, out);
     let mut ext = ExternalSummary::default();
     ext.record(cmd, out);
     MetricEvent {
@@ -2473,7 +2072,7 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
-        let job_ops = extract_primary_ops(&job.cmd);
+        let (job_ops, is_fail) = command_metrics(&job.cmd, res.as_ref().ok());
         for op in &job_ops {
             if ops.len() < 4 && !ops.contains(op) {
                 ops.push(op.clone());
@@ -2487,7 +2086,6 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = is_command_failure(&job.cmd, o);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -3661,6 +3259,14 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
 mod tests {
     use super::*;
 
+    fn extract_primary_ops(cmd: &str) -> Vec<String> {
+        command_metrics(cmd, None).0
+    }
+
+    fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+        command_metrics(cmd, Some(out)).1
+    }
+
     fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
@@ -4105,6 +3711,28 @@ mod tests {
         assert_eq!(resolve_mcp_client_with_env("", pi_env), "pi");
         let pi_session_env = vec![("PI_SESSION_ID".to_string(), "abc".to_string())];
         assert_eq!(resolve_mcp_client_with_env("generic-host", pi_session_env), "pi");
+    }
+
+    #[test]
+    fn codecs_and_metrics_agree_on_wrappers_arguments_and_comments() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let build = r#"2>"my log" sudo --user builder stdbuf -o L env RUSTFLAGS="-D warnings" cargo.ps1 check # skip | cat"#;
+        assert_eq!(extract_primary_ops(build), vec!["cargo"]);
+        assert_eq!(
+            classify_command_codec(build),
+            OutputCodec::BuildLog { preserve_warnings: true }
+        );
+        for cmd in [
+            r#"builtin rg x"#,
+            r#"exec -a alias "C:\tools\rg.EXE" foo"#,
+            r#"timeout --signal TERM 10 rg -e "x|y""#,
+            r#"env A=1 stdbuf --output=L rg foo # skip ; git show"#,
+        ] {
+            assert_eq!(extract_primary_ops(cmd), vec!["rg"], "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+        assert_eq!(extract_primary_ops("9BAD=1 cargo test"), vec!["cmd"]);
+        assert_eq!(classify_command_codec("9BAD=1 cargo test"), OutputCodec::Auto);
     }
 
     #[test]
