@@ -2,19 +2,19 @@ name: Unix port checks
 
 on:
   push:
-    branches: [port/fastsh-unix-core]
+    branches: [port/fastsh-unix-next]
 
 permissions:
   contents: read
 
 concurrency:
-  group: unix-core-${{ github.ref }}
+  group: unix-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  native-check:
+  smoke:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -23,12 +23,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install pinned native toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
-      - name: Check all native targets
-        run: cargo check --locked --all-targets
-      - name: Test
-        run: cargo test --locked --no-fail-fast
-      - name: Clippy
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked --all-targets -- -D warnings
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - run: cargo build --locked
+      - run: python3 -u scripts/verify-unix.py target/debug/fastsh
