@@ -4158,6 +4158,10 @@ mod tests {
             ("cmd /c type big.txt > copy.txt", String::new(), false),
             ("env X=1 cmd /c type big.txt | head -c 3", "aaa".to_string(), true),
         ] {
+            #[cfg(unix)]
+            let cmd = cmd.replace("cmd /c type", "/bin/cat");
+            #[cfg(unix)]
+            let cmd = cmd.as_str();
             let out = run_command(cmd, Some(&cwd), None).await.unwrap();
             assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
             assert_eq!(out.stdout.trim(), expected, "{cmd}");
@@ -5856,10 +5860,12 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
 
-        // cmd /c preserves embedded quotes
-        let r_cmd = run_command(r#"cmd /c 'echo "hello world"'"#, None, Some(5_000))
-            .await
-            .unwrap();
+        // An external command receives embedded quotes intact.
+        #[cfg(windows)]
+        let quoted = r#"cmd /c 'echo "hello world"'"#;
+        #[cfg(unix)]
+        let quoted = r#"/bin/echo '"hello world"'"#;
+        let r_cmd = run_command(quoted, None, Some(5_000)).await.unwrap();
         assert_eq!(r_cmd.exit_code, 0, "stderr={}", r_cmd.stderr);
         assert!(r_cmd.stdout.contains("\"hello world\""), "out={}", r_cmd.stdout);
     }

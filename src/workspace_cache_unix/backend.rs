@@ -200,6 +200,12 @@ impl WorkspaceCache {
         self.invalidate_tree(path);
     }
 
+    // No event queue to drain on Unix: evict the affected subtree immediately
+    // and advance the generation before an in-flight read can publish.
+    pub fn invalidate_tree_external(&self, path: &Path) {
+        self.invalidate_tree(path);
+    }
+
     pub fn invalidate_tree(&self, path: &Path) {
         let key = invalidation_key(path);
         let mut state = self.state.lock();

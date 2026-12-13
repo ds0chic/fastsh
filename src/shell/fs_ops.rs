@@ -668,8 +668,9 @@ fn list_dir_recursive(
 ) {
     if opts.recursive {
         if let Ok(canon) = canonicalize_clean(dir_path) {
-            let ci = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
-            if !visited.insert(ci) {
+            #[cfg(windows)]
+            let canon = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
+            if !visited.insert(canon) {
                 return;
             }
         }
