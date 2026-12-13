@@ -9,9 +9,11 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use crate::install;
 use crate::metrics::{self, TimeWindow};
@@ -83,13 +85,18 @@ fn generate_csrf_token() -> String {
     format!("{:016x}{:016x}", mix(0x9e37_79b9_7f4a_7c15), mix(0xbf58_476d_1ce4_e5b9))
 }
 
-#[derive(Default)]
-struct LedgerCache {
-    initialized: bool,
+#[derive(Clone, Default)]
+struct LedgerSnapshot {
     mtime: Option<SystemTime>,
     len: u64,
-    parsed_offset: u64,
     events: Arc<Vec<metrics::MetricEvent>>,
+}
+
+#[derive(Default)]
+struct LedgerCache {
+    snapshot: LedgerSnapshot,
+    parsed_offset: u64,
+    valid: bool,
 }
 
 struct AgentStatusCache {
@@ -114,7 +121,7 @@ struct SnapshotCacheKey {
 
 struct SnapshotCacheEntry {
     key: SnapshotCacheKey,
-    json: Vec<u8>,
+    json: Arc<Vec<u8>>,
 }
 
 fn agents_status_hash(agents: &[install::AgentStatus]) -> u64 {
@@ -166,122 +173,103 @@ fn parse_ledger_lines(slice: &[u8], out: &mut Vec<metrics::MetricEvent>) {
     }
 }
 
-fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metrics::MetricEvent>> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.initialized = true;
-                guard.mtime = None;
-                guard.len = 0;
-                guard.parsed_offset = 0;
-                if !guard.events.is_empty() {
-                    guard.events = Arc::new(Vec::new());
-                }
-                return guard.events.clone();
+impl LedgerCache {
+    fn refresh<R: Read + Seek>(
+        &mut self,
+        len: u64,
+        mtime: Option<SystemTime>,
+        open: impl FnOnce() -> std::io::Result<R>,
+    ) -> LedgerSnapshot {
+        let current = &mut self.snapshot;
+        let unchanged = self.valid && current.len == len && mtime.is_some() && current.mtime == mtime;
+        if unchanged && self.parsed_offset == len {
+            return current.clone();
+        }
+        if len == 0 {
+            if !current.events.is_empty() {
+                current.events = Arc::default();
             }
-            return Arc::new(Vec::new());
+            current.len = 0;
+            current.mtime = mtime;
+            self.parsed_offset = 0;
+            self.valid = true;
+            return current.clone();
         }
-        Err(_) => return Arc::new(Vec::new()),
-    };
 
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-
-    let Ok(mut guard) = cache.lock() else {
-        return Arc::new(metrics::read_events_from_path(path));
-    };
-
-    if guard.initialized && guard.len == len && mtime.is_some() && guard.mtime == mtime {
-        return guard.events.clone();
-    }
-
-    if len == 0 {
-        guard.initialized = true;
-        guard.mtime = mtime;
-        guard.len = 0;
-        guard.parsed_offset = 0;
-        if !guard.events.is_empty() {
-            guard.events = Arc::new(Vec::new());
-        }
-        return guard.events.clone();
-    }
-
-    // Incremental tail read only when the file grew strictly past our committed offset;
-    // any truncation, rotation, or same-length rewrite triggers a clean full reload.
-    let can_tail = guard.initialized && len > guard.parsed_offset && len > guard.len;
-    let start_offset = if can_tail {
-        guard.parsed_offset
-    } else {
-        guard.events = Arc::new(Vec::new());
-        guard.parsed_offset = 0;
-        0
-    };
-
-    let Ok(mut file) = fs::File::open(path) else {
-        return guard.events.clone();
-    };
-    let mut actual_start = if can_tail { start_offset } else { 0 };
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        guard.events = Arc::new(Vec::new());
-        guard.parsed_offset = 0;
-        actual_start = 0;
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            return guard.events.clone();
-        }
-    }
-
-    let mut tail_buf = Vec::new();
-    if file.read_to_end(&mut tail_buf).is_err() {
-        return guard.events.clone();
-    }
-    if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
-        let complete = &tail_buf[..=last_nl];
-        let trailing = &tail_buf[last_nl + 1..];
-        let events_mut = Arc::make_mut(&mut guard.events);
-        parse_ledger_lines(complete, events_mut);
-        guard.parsed_offset = actual_start + (last_nl + 1) as u64;
-        guard.initialized = true;
-        guard.mtime = mtime;
-
-        if trailing.is_empty() {
-            guard.len = len;
-            guard.events.clone()
+        // A transient failure must neither discard the last good snapshot nor
+        // let the next poll hit the old stamp after a rotation or rewrite.
+        let mut start = if unchanged || (self.valid && len > current.len) {
+            self.parsed_offset
         } else {
-            // Keep `guard.len` behind `len` until the trailing partial line ends with `\n`.
-            guard.len = guard.parsed_offset;
-            let mut transient = (*guard.events).clone();
-            parse_ledger_lines(trailing, &mut transient);
-            Arc::new(transient)
+            0
+        };
+        self.valid = false;
+        let Ok(mut file) = open() else {
+            return current.clone();
+        };
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            if file.rewind().is_err() {
+                return current.clone();
+            }
+            start = 0;
         }
-    } else {
-        guard.initialized = true;
-        guard.mtime = mtime;
-        guard.len = guard.parsed_offset;
-        let mut transient = (*guard.events).clone();
-        parse_ledger_lines(&tail_buf, &mut transient);
-        Arc::new(transient)
+        // Never attribute a concurrent append to an earlier metadata stamp.
+        // A short read means the file changed under us: retry on the next poll.
+        let expected = len - start;
+        let mut bytes = Vec::new();
+        if !matches!(file.take(expected).read_to_end(&mut bytes), Ok(n) if n as u64 == expected) {
+            return current.clone();
+        }
+
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let (complete, partial) = bytes.split_at(end);
+        if start == 0 {
+            let mut events = Vec::new();
+            parse_ledger_lines(complete, &mut events);
+            current.events = Arc::new(events);
+        } else if !complete.is_empty() {
+            parse_ledger_lines(complete, Arc::make_mut(&mut current.events));
+        }
+        self.parsed_offset = start + end as u64;
+        current.len = len;
+        current.mtime = mtime;
+        self.valid = true;
+
+        // Show a complete JSON record even before its newline arrives, but
+        // never commit the partial line: the next append must re-read it.
+        let mut visible = current.clone();
+        if !partial.is_empty() {
+            parse_ledger_lines(partial, Arc::make_mut(&mut visible.events));
+        }
+        visible
     }
+}
+
+fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> LedgerSnapshot {
+    let mut guard = cache.lock();
+    let (len, mtime) = match fs::metadata(path) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+        Err(_) => {
+            guard.valid = false;
+            return guard.snapshot.clone();
+        }
+    };
+    guard.refresh(len, mtime, || fs::File::open(path))
 }
 
 fn inspect_agent_status_cached(
     cache: &Mutex<Option<AgentStatusCache>>,
     ttl: Duration,
 ) -> Vec<install::AgentStatus> {
-    if let Ok(guard) = cache.lock() {
-        if let Some(ref entry) = *guard {
-            if entry.fetched_at.elapsed() < ttl {
-                return entry.agents.clone();
-            }
-        }
+    if let Some(entry) = cache.lock().as_ref().filter(|e| e.fetched_at.elapsed() < ttl) {
+        return entry.agents.clone();
     }
     let agents = install::inspect_agent_status();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(AgentStatusCache {
-            fetched_at: Instant::now(),
-            agents: agents.clone(),
-        });
-    }
+    *cache.lock() = Some(AgentStatusCache {
+        fetched_at: Instant::now(),
+        agents: agents.clone(),
+    });
     agents
 }
 
@@ -502,14 +490,17 @@ fn escape_json_for_inline_script(raw_json: &str) -> String {
 
 fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let packs = load_custom_locales_from_dir(locales_dir);
-    let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
+    let raw_json = serde_json::to_string(&packs).expect("locale packs contain only string keys and values");
     let safe_json = escape_json_for_inline_script(&raw_json);
-    let savings_raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
-        .unwrap_or_else(|_| "null".to_string());
-    let safe_savings = escape_json_for_inline_script(&savings_raw);
+    static SAVINGS_JSON: OnceLock<String> = OnceLock::new();
+    let safe_savings = SAVINGS_JSON.get_or_init(|| {
+        let raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
+            .expect("static savings configuration is JSON");
+        escape_json_for_inline_script(&raw)
+    });
     UI_HTML_TEMPLATE
         .replace("__FASTSH_CSRF_TOKEN__", token)
-        .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
+        .replace("__FASTSH_SAVINGS_CONFIG__", safe_savings)
         .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
 }
 
@@ -888,9 +879,6 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let Ok(mut stream) = stream_res else {
             continue;
         };
-        if state.stop.load(Ordering::SeqCst) {
-            break;
-        }
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -1132,14 +1120,11 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
-            let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
+            let LedgerSnapshot { events, len: ledger_len, mtime: ledger_mtime } =
+                read_events_cached(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
             let now_ms = metrics::now_unix_ms();
-            let (ledger_len, ledger_mtime) = match fs::metadata(&state.ledger_path) {
-                Ok(m) => (m.len(), m.modified().ok()),
-                Err(_) => (0, None),
-            };
             let key = SnapshotCacheKey {
                 events_ptr: Arc::as_ptr(&events) as usize,
                 events_len: events.len(),
@@ -1153,13 +1138,9 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 agents_hash: agents_status_hash(&agents),
                 now_bucket: now_ms / 10_000,
             };
-            let cached_json = match state.snapshot_cache.lock() {
-                Ok(guard) => match guard.as_ref() {
-                    Some(entry) if entry.key == key => Some(entry.json.clone()),
-                    _ => None,
-                },
-                Err(_) => None,
-            };
+            let cached_json = state.snapshot_cache.lock().as_ref()
+                .filter(|entry| entry.key == key)
+                .map(|entry| Arc::clone(&entry.json));
             if let Some(json) = cached_json {
                 write_response(stream, 200, "OK", "application/json", &json);
                 return;
@@ -1176,16 +1157,15 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             );
             match serde_json::to_vec(&snap) {
                 Ok(json) => {
-                    if let Ok(mut guard) = state.snapshot_cache.lock() {
-                        *guard = Some(SnapshotCacheEntry {
-                            key,
-                            json: json.clone(),
-                        });
-                    }
+                    let json = Arc::new(json);
+                    *state.snapshot_cache.lock() = Some(SnapshotCacheEntry {
+                        key,
+                        json: Arc::clone(&json),
+                    });
                     write_response(stream, 200, "OK", "application/json", &json)
                 }
                 Err(e) => {
-                    let msg = format!("{{\"error\":\"{}\"}}", e);
+                    let msg = serde_json::json!({ "error": e.to_string() }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
                 }
             }
@@ -1970,16 +1950,8 @@ mod tests {
         let _ = fs::remove_file(&tmp);
     }
 
-    #[test]
-    fn ledger_cache_hits_on_unchanged_tails_appends_and_resets_on_truncation() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-ledger-cache-{}.jsonl", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-        let cache = Mutex::new(LedgerCache::default());
-
-        // Missing file returns empty without error
-        assert!(read_events_cached(&tmp, &cache).is_empty());
-
-        let mk_ev = |ts: u64| metrics::MetricEvent {
+    fn ledger_event(ts: u64) -> metrics::MetricEvent {
+        metrics::MetricEvent {
             v: 1,
             ts,
             client: "cli".into(),
@@ -2005,32 +1977,126 @@ mod tests {
             slowest_ms: 1,
             slowest_op: None,
             ext: Default::default(),
-        };
+        }
+    }
 
-        metrics::record_event_to_path(&tmp, &mk_ev(1000));
-        let r1 = read_events_cached(&tmp, &cache);
+    fn ledger_line(ts: u64) -> Vec<u8> {
+        let mut row = serde_json::to_vec(&ledger_event(ts)).unwrap();
+        row.push(b'\n');
+        row
+    }
+
+    #[test]
+    fn ledger_reload_failure_preserves_snapshot_and_retries_a_reused_stamp() {
+        use std::io::{Cursor, Error, ErrorKind};
+
+        let mut cache = LedgerCache::default();
+        let stamp = Some(UNIX_EPOCH);
+        let row = ledger_line(1000);
+        let len = row.len() as u64;
+        let first = cache.refresh(len, stamp, || Ok(Cursor::new(&row)));
+        let failed = cache.refresh(len - 1, stamp, || {
+            Err::<Cursor<Vec<u8>>, _>(Error::from(ErrorKind::PermissionDenied))
+        });
+        assert!(Arc::ptr_eq(&first.events, &failed.events));
+        assert_eq!(failed.events[0].ts, 1000);
+        assert_eq!((failed.len, failed.mtime, cache.parsed_offset), (len, stamp, len));
+        assert!(!cache.valid);
+
+        // Even with exactly the old length and mtime, a failed poll must force a full read.
+        let recovered = cache.refresh(len, stamp, || Ok(Cursor::new(ledger_line(2000))));
+        assert_eq!(recovered.events[0].ts, 2000);
+        assert!(cache.valid);
+        assert_eq!(first.events[0].ts, 1000);
+    }
+
+    #[test]
+    fn ledger_seek_failure_keeps_the_committed_prefix() {
+        use std::io::{self, Cursor};
+
+        struct CannotSeek;
+        impl Read for CannotSeek {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a failed rewind must not be read")
+            }
+        }
+        impl Seek for CannotSeek {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Err(io::Error::other("seek failed"))
+            }
+        }
+
+        let mut cache = LedgerCache::default();
+        let row = ledger_line(1000);
+        let len = row.len() as u64;
+        let first = cache.refresh(len, None, || Ok(Cursor::new(row)));
+        let failed = cache.refresh(len + 1, None, || Ok(CannotSeek));
+        assert!(Arc::ptr_eq(&first.events, &failed.events));
+        assert_eq!(cache.parsed_offset, len);
+        assert!(!cache.valid);
+    }
+
+    #[test]
+    fn ledger_short_tail_and_partial_newline_never_duplicate_events() {
+        use std::io::Cursor;
+
+        let mut cache = LedgerCache::default();
+        let stamp = Some(UNIX_EPOCH);
+        let mut data = ledger_line(1000);
+        let len = data.len() as u64;
+        let first = cache.refresh(len, stamp, || Ok(Cursor::new(&data)));
+        let short = cache.refresh(len + 1, stamp, || Ok(Cursor::new(&data)));
+        assert!(Arc::ptr_eq(&short.events, &first.events));
+        assert_eq!(cache.parsed_offset, len);
+        assert!(!cache.valid);
+
+        data.extend(ledger_line(2000));
+        let total = data.len() as u64;
+        let partial = cache.refresh(total - 1, stamp, || Ok(Cursor::new(&data)));
+        assert_eq!(partial.events.len(), 2);
+        assert_eq!(cache.snapshot.events.len(), 1);
+        assert_eq!(cache.parsed_offset, len);
+
+        let complete = cache.refresh(total, stamp, || Ok(Cursor::new(&data)));
+        assert_eq!(complete.events.len(), 2);
+        assert_eq!(complete.events[1].ts, 2000);
+        assert_eq!(cache.parsed_offset, total);
+        assert_eq!(first.events.len(), 1);
+    }
+
+    #[test]
+    fn ledger_cache_hits_on_unchanged_tails_appends_and_resets_on_truncation() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-ledger-cache-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let cache = Mutex::new(LedgerCache::default());
+
+        // Missing file returns empty without error
+        assert!(read_events_cached(&tmp, &cache).events.is_empty());
+
+        metrics::record_event_to_path(&tmp, &ledger_event(1000));
+        let r1 = read_events_cached(&tmp, &cache).events;
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].ts, 1000);
 
         // Unchanged (mtime, len) returns exact same Arc allocation
-        let r2 = read_events_cached(&tmp, &cache);
+        let r2 = read_events_cached(&tmp, &cache).events;
         assert!(Arc::ptr_eq(&r1, &r2));
 
         // Append a second event -> incremental tail read picks it up
-        metrics::record_event_to_path(&tmp, &mk_ev(2000));
-        let r3 = read_events_cached(&tmp, &cache);
+        metrics::record_event_to_path(&tmp, &ledger_event(2000));
+        let r3 = read_events_cached(&tmp, &cache).events;
         assert_eq!(r3.len(), 2);
         assert_eq!(r3[1].ts, 2000);
 
         // Truncate/rewrite to a smaller event -> full reload drops old events
-        fs::write(&tmp, format!("{}\n", serde_json::to_string(&mk_ev(3000)).unwrap())).unwrap();
-        let r4 = read_events_cached(&tmp, &cache);
+        fs::write(&tmp, ledger_line(3000)).unwrap();
+        let r4 = read_events_cached(&tmp, &cache).events;
         assert_eq!(r4.len(), 1);
         assert_eq!(r4[0].ts, 3000);
 
         // Reset to empty -> clears cache
         fs::write(&tmp, b"").unwrap();
-        let r5 = read_events_cached(&tmp, &cache);
+        let r5 = read_events_cached(&tmp, &cache).events;
         assert!(r5.is_empty());
 
         let _ = fs::remove_file(&tmp);
@@ -2042,7 +2108,7 @@ mod tests {
         let first = inspect_agent_status_cached(&cache, Duration::from_secs(15));
         assert!(!first.is_empty());
         {
-            let guard = cache.lock().unwrap();
+            let guard = cache.lock();
             assert!(guard.is_some());
         }
         // Within TTL: returns cached snapshot cleanly

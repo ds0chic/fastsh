@@ -1468,54 +1468,34 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
             continue;
         }
         let ts = extract_ts_ms(line);
-        let client = extract_client_str(line);
-        if let Some(t) = ts {
-            if t < min_ts {
-                out.total_events += 1;
-                match client {
-                    Some(c) => {
-                        out.all_clients.insert(c);
-                    }
-                    None => {
-                        if let Ok(s) = std::str::from_utf8(line) {
-                            if let Ok(ev) = serde_json::from_str::<MetricEvent>(s) {
-                                out.all_clients.insert(ev.client);
-                            }
-                        }
-                    }
-                }
-                continue;
+        // Validate the entire line, even for fields newer than our schema.
+        // On a full parse the event already owns its client: do not scan and
+        // allocate that field a second time.
+        let parse = || {
+            let text = std::str::from_utf8(line).ok()?;
+            serde_json::from_str::<MetricEvent>(text).ok()
+        };
+        if ts.is_some_and(|t| t < min_ts) {
+            out.total_events += 1;
+            if let Some(client) = extract_client_str(line).or_else(|| parse().map(|ev| ev.client)) {
+                out.all_clients.insert(client);
             }
-        }
-        match std::str::from_utf8(line) {
-            Ok(s) => match serde_json::from_str::<MetricEvent>(s) {
-                Ok(ev) => {
-                    out.total_events += 1;
-                    out.all_clients.insert(ev.client.clone());
-                    out.events.push(ev);
-                }
-                Err(_) => {
-                    if ts.is_some() {
-                        out.total_events += 1;
-                        if let Some(c) = client {
-                            out.all_clients.insert(c);
-                        }
-                    }
-                }
-            },
-            Err(_) => {
-                if ts.is_some() {
-                    out.total_events += 1;
-                    if let Some(c) = client {
-                        out.all_clients.insert(c);
-                    }
-                }
+        } else if let Some(ev) = parse() {
+            out.total_events += 1;
+            out.all_clients.insert(ev.client.clone());
+            out.events.push(ev);
+        } else if ts.is_some() {
+            // Keep historical counts for timestamped but torn or malformed rows.
+            out.total_events += 1;
+            if let Some(client) = extract_client_str(line) {
+                out.all_clients.insert(client);
             }
         }
     }
     out
 }
 
+#[cfg(test)]
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
     if !path.exists() && !ledger_lock_path(path).exists() {
         return Vec::new();
@@ -3287,6 +3267,30 @@ mod tests {
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,
         }
+    }
+
+    #[test]
+    fn window_reader_keeps_counts_but_not_corrupt_payloads() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-window-invalid-{}.jsonl", std::process::id()));
+        let mut bytes = Vec::new();
+        for (ts, client) in [(10, "old\"name"), (50, "recent")] {
+            serde_json::to_writer(&mut bytes, &make_dated_event(ts, client, "test")).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"{\"ts\":70,\"client\":\"torn\",\"ops\":\n");
+        serde_json::to_writer(&mut bytes, &make_dated_event(80, "invalid", "test")).unwrap();
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(b",\"extra\":\"\xff\"}\n\xff\n");
+        fs::write(&tmp, bytes).unwrap();
+
+        let ledger = read_events_from_path_window(&tmp, 50);
+        assert_eq!(ledger.total_events, 4);
+        assert_eq!(ledger.events.len(), 1);
+        assert_eq!(ledger.events[0].client, "recent");
+        for client in ["old\"name", "recent", "torn", "invalid"] {
+            assert!(ledger.all_clients.contains(client));
+        }
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]

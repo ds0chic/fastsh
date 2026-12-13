@@ -1772,7 +1772,7 @@ fn digest_json(
             _ => "value".to_string(),
         };
         let skel = json_skeleton(val, 0);
-        let pretty = serde_json::to_string_pretty(&skel).unwrap_or_else(|_| skel.to_string());
+        let pretty = format!("{skel:#}");
         let hdr = format!("[json {shape} · {total_bytes}B, {total_lines} lines]\n");
         let footer = if jump.is_empty() {
             String::new()
@@ -1787,18 +1787,18 @@ fn digest_json(
         .render(budget_bytes, output::CutMode::Head);
     }
 
-    // Try NDJSON
-    let lines: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.len() >= 2 {
-        if let Ok(first_v) = serde_json::from_str::<Value>(lines[0].trim()) {
+    // NDJSON needs only the count and both endpoints; avoid storing every line.
+    let mut lines = trimmed.lines().map(str::trim).filter(|line| !line.is_empty());
+    if let (Some(first), Some(last)) = (lines.next(), lines.next_back()) {
+        if let Ok(first_v) = serde_json::from_str::<Value>(first) {
             let skel = json_skeleton(&first_v, 0);
-            let p1 = serde_json::to_string_pretty(&skel).unwrap_or_default();
-            let hdr = format!("[ndjson: {} records · {total_bytes}B]\nfirst record:\n", lines.len());
-            let mut body = hdr + &p1;
-            if let Ok(last_v) = serde_json::from_str::<Value>(lines.last().unwrap().trim()) {
+            let count = 2 + lines.count();
+            let mut body = format!(
+                "[ndjson: {count} records · {total_bytes}B]\nfirst record:\n{skel:#}"
+            );
+            if let Ok(last_v) = serde_json::from_str::<Value>(last) {
                 let sk_last = json_skeleton(&last_v, 0);
-                let plast = serde_json::to_string(&sk_last).unwrap_or_default();
-                body.push_str(&format!("\nlast record: {plast}"));
+                body.push_str(&format!("\nlast record: {sk_last}"));
             }
             let footer = if jump.is_empty() {
                 String::new()
@@ -3401,6 +3401,18 @@ mod tests {
     }
 
     #[test]
+    fn ndjson_preview_counts_nonempty_rows_and_preserves_endpoints() {
+        let input = "\n  {\"x\":1}\r\n \n {\"x\":2}\n\t\n {\"x\":3} \n";
+        let preview = digest_json(input, 512, &JumpHint::None, None, false);
+        assert!(preview.contains("ndjson: 3 records"));
+        assert!(preview.contains("first record:\n{\n  \"x\": 1\n}"));
+        assert!(preview.ends_with("last record: {\"x\":3}"));
+        let torn = digest_json("{\"x\":1}\n\n{\"x\":", 512, &JumpHint::None, None, false);
+        assert!(torn.contains("ndjson: 2 records"));
+        assert!(!torn.contains("last record:"));
+    }
+
+    #[test]
     fn json_500kb_ndjson_and_truncated_json_digest_cleanly() {
         let mut items = Vec::new();
         for i in 0..4500 {
@@ -3423,6 +3435,8 @@ mod tests {
         let dn = smart_digest(&ndjson, 1400, Some("json"), 0, &JumpHint::None);
         assert!(dn.len() <= 1400);
         assert!(dn.contains("ndjson: 200 records"));
+        assert!(dn.contains("first record:\n{\n  \"id\": 1,"));
+        assert!(dn.contains("last record: {\"id\":2,\"ok\":false}"));
 
         let broken = format!("{{\"key\":\"val\",\"long\":\"{}\"", "a".repeat(2500));
         let db = smart_digest(&broken, 1300, Some("json"), 0, &JumpHint::None);
