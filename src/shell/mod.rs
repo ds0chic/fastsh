@@ -19,7 +19,7 @@ pub(crate) use exec::{dispatch_subcommand, is_builtin_enabled, lookup_env_ci, wr
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
 pub(crate) use fence::{
-    check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
+    check_path_within_clean_root, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 #[allow(unused_imports)]

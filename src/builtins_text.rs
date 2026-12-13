@@ -1695,12 +1695,13 @@ pub(crate) fn run_path_util_sync(
         }
         PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
-                let canonical = crate::shell::canonicalize_clean(&resolved).unwrap_or(resolved);
-                if let Some(ref r) = ctx.root {
-                    if let Err(msg) = crate::shell::check_path_within_root_access(r, &canonical, PathAccess::Read) {
-                        return (1, String::new(), format!("{msg}\n"));
-                    }
-                }
+                // Rooted reads already return the approved canonical path, including
+                // explicitly permitted batch artifacts. Don't resolve a different path.
+                let canonical = if ctx.root.is_some() {
+                    resolved
+                } else {
+                    crate::shell::canonicalize_clean(&resolved).unwrap_or(resolved)
+                };
                 (
                     0,
                     format!("{}\n", crate::shell::display_separators(&canonical.to_string_lossy())),
@@ -6685,6 +6686,28 @@ mod tests {
         assert_eq!(nl_w.exit_code, 0, "stderr: {}", nl_w.stderr);
         assert!(nl_w.stdout.len() <= MAX_FMT_WIDTH + 32);
         assert!(nl_w.stdout.contains("1\thello"));
+    }
+    #[test]
+    fn realpath_respects_only_the_granted_batch_file() {
+        let base = std::env::temp_dir().join(format!("fastsh_realpath_dep_{}", std::process::id()));
+        fs::create_dir_all(base.join("project")).unwrap();
+        fs::write(base.join("artifact.txt"), b"result").unwrap();
+        fs::write(base.join("other.txt"), b"ordinary").unwrap();
+        let root = crate::shell::canonicalize_clean(&base.join("project")).unwrap();
+        let artifact = crate::shell::canonicalize_clean(&base.join("artifact.txt")).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(vec![artifact.clone()]),
+        };
+        let resolve = |name: &str| run_path_util_sync(PathUtilKind::Realpath, &[name.into()], &root, &ctx);
+        let (code, path, err) = resolve("../artifact.txt");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(path, format!("{}\n", crate::shell::display_separators(&artifact.to_string_lossy())));
+        assert_eq!(resolve("../other.txt").0, 1);
+        assert!(ctx.resolve_path(&root, "../artifact.txt", PathAccess::Write).is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
