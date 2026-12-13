@@ -3173,7 +3173,7 @@ pub(crate) fn run_outline_sync(
                 globs: &[],
                 types: &[],
             };
-            let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
+            let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx) {
                 Ok(o) => o,
                 Err(msg) => return (1, String::new(), format!("outline: {msg}\n")),
             };

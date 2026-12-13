@@ -322,14 +322,12 @@ pub(crate) struct WalkConfig<'a> {
     pub types: &'a [String],
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
-    pub rel_path: String,
     pub watched: bool,
 }
 
-pub(crate) struct WalkedEntryRef<'a> {
+struct WalkedEntryRef<'a> {
     pub abs_path: &'a Path,
     pub rel_path: std::borrow::Cow<'a, str>,
     pub file_name: &'a str,
@@ -340,18 +338,8 @@ pub(crate) struct WalkedEntryRef<'a> {
     pub watched: bool,
 }
 
-impl WalkedEntryRef<'_> {
-    fn to_owned_file(&self) -> WalkedFile {
-        WalkedFile {
-            abs_path: self.abs_path.to_path_buf(),
-            rel_path: self.rel_path.as_ref().to_string(),
-            watched: self.watched,
-        }
-    }
-}
-
-pub(crate) struct WalkOutcome {
-    pub files: Vec<WalkedFile>,
+pub(crate) struct WalkOutcome<T> {
+    pub files: Vec<T>,
     pub skipped_ignored: usize,
     pub errors: Vec<String>,
     pub aborted: bool,
@@ -426,39 +414,38 @@ impl WorkspaceWalk {
         }
     }
 
-    /// Collect only the paths and watch state needed by `rg --files` and `outline`.
+    /// Outline needs only absolute paths and watch state, not owned display names.
     pub(crate) fn collect_files(
         cfg: &WalkConfig<'_>,
         ctx: &ExecCtx,
-        files_only: bool,
-        include_root_dir: bool,
-    ) -> Result<WalkOutcome, String> {
-        Self::collect_files_or_list(cfg, ctx, files_only, include_root_dir, None)
+    ) -> Result<WalkOutcome<WalkedFile>, String> {
+        Self::collect_projected(cfg, ctx, false, None, |entry| WalkedFile {
+            abs_path: entry.abs_path.to_path_buf(),
+            watched: entry.watched,
+        })
     }
 
-    fn collect_files_or_list(
+    fn collect_projected<T: Send>(
         cfg: &WalkConfig<'_>,
         ctx: &ExecCtx,
-        files_only: bool,
         include_root_dir: bool,
         listing: Option<&mut FlatListing<'_>>,
-    ) -> Result<WalkOutcome, String> {
+        project: impl Fn(WalkedEntryRef<'_>) -> T + Sync,
+    ) -> Result<WalkOutcome<T>, String> {
         let ov_base = Self::override_base(cfg.roots, cfg.cwd);
         let ov = Self::compile_overrides(ov_base, cfg.globs)?;
-        let out_entries: Mutex<Vec<WalkedFile>> = Mutex::new(Vec::new());
+        let out_entries: Mutex<Vec<T>> = Mutex::new(Vec::new());
 
         let outcome = Self::visit_entries_parallel(
             cfg,
             ctx,
             ov.as_ref(),
             false,
-            files_only,
+            true,
             include_root_dir,
             listing,
-            Vec::<WalkedFile>::new,
-            |local, entry, _bytes| {
-                local.push(entry.to_owned_file());
-            },
+            Vec::<T>::new,
+            |local, entry, _| local.push(project(entry)),
             |mut local| {
                 if !local.is_empty() {
                     if let Ok(mut g) = out_entries.lock() {
@@ -477,6 +464,66 @@ impl WorkspaceWalk {
         })
     }
 
+    // Keep the single-root slice borrowed. Multi-root callers resolve their
+    // already-deduplicated entries back to the owning tree and display prefix.
+    fn visit_cached<'a, T: Sync, S>(
+        items: &'a [T],
+        abort: &AtomicBool,
+        resolve: impl Fn(&'a T) -> (&'a CachedFileEntry, &'a Path, &'a DisplayPrefix) + Sync,
+        visible: impl Fn(&CachedFileEntry) -> bool + Sync,
+        init_worker: impl Fn() -> S + Sync,
+        visit: impl Fn(&mut S, WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
+        flush_worker: impl Fn(S) + Sync,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        const STEAL_CHUNK: usize = 16;
+        let permit = WalkPermit::acquire();
+        let workers = permit.threads().min(items.len());
+        let next = AtomicUsize::new(0);
+        let worker = || {
+            let mut state = init_worker();
+            while !abort.load(Ordering::Relaxed) {
+                let start = next.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                if start >= items.len() {
+                    break;
+                }
+                for item in &items[start..(start + STEAL_CHUNK).min(items.len())] {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (entry, root, prefix) = resolve(item);
+                    if !visible(entry) {
+                        continue;
+                    }
+                    let rel_path = if entry.rel_path.is_empty() {
+                        prefix.format_walk_entry(root, &entry.abs_path, None)
+                    } else {
+                        prefix.format_rel(&entry.rel_path)
+                    };
+                    let walked = WalkedEntryRef {
+                        abs_path: &entry.abs_path,
+                        rel_path,
+                        file_name: &entry.file_name,
+                        ext_lower: &entry.ext_lower,
+                        is_dir: entry.is_dir,
+                        is_file: entry.is_file,
+                        is_symlink: entry.is_symlink,
+                        watched: true,
+                    };
+                    visit(&mut state, walked, None);
+                }
+            }
+            flush_worker(state);
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(worker);
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit_entries_parallel<S, Init, Visit, Flush>(
         cfg: &WalkConfig<'_>,
@@ -493,7 +540,7 @@ impl WorkspaceWalk {
     where
         S: Send,
         Init: Fn() -> S + Sync,
-        Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
+        Visit: Fn(&mut S, WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
         Flush: Fn(S) + Sync,
     {
         if cfg.roots.is_empty() {
@@ -518,6 +565,28 @@ impl WorkspaceWalk {
         // exactly the `(hidden=true, no_ignore=true)` tree record shape, so
         // grep reuses the same cached trees as `rg --hidden -u`.
         let cache_filters_ok = cfg.standard_filters || cfg.no_ignore;
+        let visible = |e: &CachedFileEntry| {
+            if files_only && !e.is_file {
+                return false;
+            }
+            if ctx.root.is_some()
+                && e.is_symlink
+                && ctx
+                    .resolve_path(
+                        cfg.cwd,
+                        &e.abs_path.to_string_lossy(),
+                        PathAccess::Read,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+            matches_types(&e.ext_lower, cfg.types)
+                && ov.is_none_or(|rules| {
+                    Self::override_allows(rules, &e.abs_path, e.is_dir)
+                })
+        };
+
         let mut lead_guard: Option<TreeBuildGuard> = None;
         if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             let hot_tree = match cache.get_or_lead_tree(
@@ -539,28 +608,6 @@ impl WorkspaceWalk {
                 let tree_root = tree.root.as_path();
                 if !entries.is_empty() {
                     let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
-                    let visible = |e: &CachedFileEntry| {
-                        if files_only && !e.is_file {
-                            return false;
-                        }
-                        if ctx.root.is_some()
-                            && e.is_symlink
-                            && ctx
-                                .resolve_path(
-                                    cfg.cwd,
-                                    &e.abs_path.to_string_lossy(),
-                                    PathAccess::Read,
-                                )
-                                .is_err()
-                        {
-                            return false;
-                        }
-                        matches_types(&e.ext_lower, cfg.types)
-                            && ov.is_none_or(|rules| {
-                                Self::override_allows(rules, &e.abs_path, e.is_dir)
-                            })
-                    };
-
                     // Use this exact hit. A miss or a concurrent build continues through
                     // the original lead/bypass path without probing the cache twice.
                     // Keep path globs and ancestor exclusions parallel: matching
@@ -581,53 +628,15 @@ impl WorkspaceWalk {
                             });
                         }
                     }
-                    const STEAL_CHUNK: usize = 16;
-                    let _permit = WalkPermit::acquire();
-                    let workers = _permit.threads().min(entries.len()).max(1);
-                    let next_idx = AtomicUsize::new(0);
-                    let worker = || {
-                        let mut state = init_worker();
-                        loop {
-                            let start = next_idx.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                            if start >= entries.len() {
-                                break;
-                            }
-                            let end = (start + STEAL_CHUNK).min(entries.len());
-                            for e in &entries[start..end] {
-                                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                if !visible(e) {
-                                    continue;
-                                }
-                                let rel = if !e.rel_path.is_empty() {
-                                    display_prefix.format_rel(&e.rel_path)
-                                } else {
-                                    display_prefix.format_walk_entry(tree_root, &e.abs_path, None)
-                                };
-                                let walked = WalkedEntryRef {
-                                    abs_path: &e.abs_path,
-                                    rel_path: rel,
-                                    file_name: &e.file_name,
-                                    ext_lower: &e.ext_lower,
-                                    is_dir: e.is_dir,
-                                    is_file: e.is_file,
-                                    is_symlink: e.is_symlink,
-                                    watched: true,
-                                };
-                                visit(&mut state, &walked, None);
-                            }
-                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                        }
-                        flush_worker(state);
-                    };
-                    std::thread::scope(|scope| {
-                        for _ in 0..workers {
-                            scope.spawn(worker);
-                        }
-                    });
+                    Self::visit_cached(
+                        entries,
+                        &ctx.stats.abort_flag,
+                        |e| (e, tree_root, &display_prefix),
+                        visible,
+                        init_worker,
+                        visit,
+                        flush_worker,
+                    );
                 }
                 return Ok(VisitOutcome {
                     errors: Vec::new(),
@@ -671,88 +680,15 @@ impl WorkspaceWalk {
                         }
                     }
                 }
-                if !merged.is_empty() {
-                    const STEAL_CHUNK: usize = 16;
-                    let _permit = WalkPermit::acquire();
-                    let workers = _permit.threads().min(merged.len()).max(1);
-                    let next_idx = AtomicUsize::new(0);
-                    std::thread::scope(|s| {
-                        for _ in 0..workers {
-                            let init_ref = &init_worker;
-                            let visit_ref = &visit;
-                            let flush_ref = &flush_worker;
-                            let next_ref = &next_idx;
-                            let merged_ref = &merged;
-                            let trees_ref = &trees;
-                            let display_ref = &display_prefixes;
-                            s.spawn(move || {
-                                let mut state = init_ref();
-                                loop {
-                                    let start =
-                                        next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                                    if start >= merged_ref.len() {
-                                        break;
-                                    }
-                                    let end = (start + STEAL_CHUNK).min(merged_ref.len());
-                                    for &(e, tree_idx) in &merged_ref[start..end] {
-                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        if files_only && !e.is_file {
-                                            continue;
-                                        }
-                                        if ctx.root.is_some()
-                                            && e.is_symlink
-                                            && ctx
-                                                .resolve_path(
-                                                    cfg.cwd,
-                                                    &e.abs_path.to_string_lossy(),
-                                                    PathAccess::Read,
-                                                )
-                                                .is_err()
-                                        {
-                                            continue;
-                                        }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
-                                            continue;
-                                        }
-                                        if let Some(ov_ref) = ov {
-                                            if !Self::override_allows(
-                                                ov_ref,
-                                                &e.abs_path,
-                                                e.is_dir,
-                                            ) {
-                                                continue;
-                                            }
-                                        }
-                                        let tree_root: &Path = &trees_ref[tree_idx].root;
-                                        let rel = if !e.rel_path.is_empty() {
-                                            display_ref[tree_idx].format_rel(&e.rel_path)
-                                        } else {
-                                            display_ref[tree_idx]
-                                                .format_walk_entry(tree_root, &e.abs_path, None)
-                                        };
-                                        let walked = WalkedEntryRef {
-                                            abs_path: &e.abs_path,
-                                            rel_path: rel,
-                                            file_name: &e.file_name,
-                                            ext_lower: &e.ext_lower,
-                                            is_dir: e.is_dir,
-                                            is_file: e.is_file,
-                                            is_symlink: e.is_symlink,
-                                            watched: true,
-                                        };
-                                        visit_ref(&mut state, &walked, None);
-                                    }
-                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                }
-                                flush_ref(state);
-                            });
-                        }
-                    });
-                }
+                Self::visit_cached(
+                    &merged,
+                    &ctx.stats.abort_flag,
+                    |&(e, idx)| (e, trees[idx].root.as_path(), &display_prefixes[idx]),
+                    visible,
+                    init_worker,
+                    visit,
+                    flush_worker,
+                );
                 return Ok(VisitOutcome {
                     errors: Vec::new(),
                     skipped_ignored: skipped_total,
@@ -1133,7 +1069,7 @@ impl WorkspaceWalk {
                         watched: record_any_tree || (cfg!(unix) && cache_active && cache_small_bytes),
                     };
                     if let Some(ref mut s) = wf.state {
-                        visit_ref(s, &walked, preloaded);
+                        visit_ref(s, walked, preloaded);
                     }
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         WalkState::Quit
@@ -1296,87 +1232,58 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
-pub(super) const RG_FLAGS: &[FlagSpec] = &[
-    FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
-    FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
-    FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
-    FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
-    FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
-    FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
-    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
-    FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
-    FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
-    FlagSpec::flag("count", Some('c'), Some("count")),
-    FlagSpec::flag("counts", None, Some("counts")),
-    FlagSpec::flag("files", None, Some("files")),
-    FlagSpec::flag("quiet", Some('q'), Some("quiet")),
-    FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
-    FlagSpec::flag("hidden", Some('.'), Some("hidden")),
-    FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
-    FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
-    FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("no_filename", Some('I'), None),
-    FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", None, Some("recursive")),
-    FlagSpec::flag("recursive", Some('R'), None),
-    FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
-    FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("glob", Some('g'), Some("glob")),
-    FlagSpec::str("type", Some('t'), Some("type")),
-    FlagSpec::str("type_not", Some('T'), Some("type-not")),
-    FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
-    FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
-    FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
-    FlagSpec::usize_range("after_context", Some('A'), Some("after-context"), 0, usize::MAX),
-    FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
-    FlagSpec::str("regexp", Some('e'), Some("regexp")),
-    FlagSpec::str("encoding", Some('E'), Some("encoding")),
-    FlagSpec::flag("no_messages", None, Some("no-messages")),
-];
+// The two dialects share long options. -I changes meaning, -r is grep-only,
+// and -E selects an encoding in rg but extended regular expressions in grep.
+const fn search_flags(is_rg: bool) -> [FlagSpec; 38] {
+    let (recursive, extended, encoding) = if is_rg {
+        (None, None, Some('E'))
+    } else {
+        (Some('r'), Some('E'), None)
+    };
+    [
+        FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
+        FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
+        FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
+        FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
+        FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
+        FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
+        FlagSpec::flag("line_number", Some('n'), Some("line-number")),
+        FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+        FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
+        FlagSpec::flag("count", Some('c'), Some("count")),
+        FlagSpec::flag("counts", None, Some("counts")),
+        FlagSpec::flag("files", None, Some("files")),
+        FlagSpec::flag("quiet", Some('q'), Some("quiet")),
+        FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
+        FlagSpec::flag("hidden", Some('.'), Some("hidden")),
+        FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
+        FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
+        FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
+        FlagSpec::flag(if is_rg { "no_filename" } else { "ignore_binary" }, Some('I'), None),
+        FlagSpec::flag("text", Some('a'), Some("text")),
+        FlagSpec::flag("recursive", recursive, Some("recursive")),
+        FlagSpec::flag("recursive", Some('R'), None),
+        FlagSpec::flag("extended_regexp", extended, Some("extended-regexp")),
+        FlagSpec::flag("heading", None, Some("heading")),
+        FlagSpec::flag("no_heading", None, Some("no-heading")),
+        FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
+        FlagSpec::opt_str("color", None, Some("color")),
+        FlagSpec::str("glob", Some('g'), Some("glob")),
+        FlagSpec::str("type", Some('t'), Some("type")),
+        FlagSpec::str("type_not", Some('T'), Some("type-not")),
+        FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
+        FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
+        FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
+        FlagSpec::usize_range("after_context", Some('A'), Some("after-context"), 0, usize::MAX),
+        FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
+        FlagSpec::str("regexp", Some('e'), Some("regexp")),
+        FlagSpec::str("encoding", encoding, Some("encoding")),
+        FlagSpec::flag("no_messages", None, Some("no-messages")),
+    ]
+}
 
-pub(super) const GREP_FLAGS: &[FlagSpec] = &[
-    FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
-    FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
-    FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
-    FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
-    FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
-    FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
-    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
-    FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
-    FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
-    FlagSpec::flag("count", Some('c'), Some("count")),
-    FlagSpec::flag("counts", None, Some("counts")),
-    FlagSpec::flag("files", None, Some("files")),
-    FlagSpec::flag("quiet", Some('q'), Some("quiet")),
-    FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
-    FlagSpec::flag("hidden", Some('.'), Some("hidden")),
-    FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
-    FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
-    FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("ignore_binary", Some('I'), None),
-    FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
-    FlagSpec::flag("recursive", Some('R'), None),
-    FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
-    FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("glob", Some('g'), Some("glob")),
-    FlagSpec::str("type", Some('t'), Some("type")),
-    FlagSpec::str("type_not", Some('T'), Some("type-not")),
-    FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
-    FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
-    FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
-    FlagSpec::usize_range("after_context", Some('A'), Some("after-context"), 0, usize::MAX),
-    FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
-    FlagSpec::str("regexp", Some('e'), Some("regexp")),
-    FlagSpec::str("encoding", None, Some("encoding")),
-    FlagSpec::flag("no_messages", None, Some("no-messages")),
-];
+pub(super) const RG_FLAGS: &[FlagSpec] = &search_flags(true);
+pub(super) const GREP_FLAGS: &[FlagSpec] = &search_flags(false);
 
 pub(super) struct SearchCommand {
     pub is_rg: bool,
@@ -2416,7 +2323,7 @@ pub(super) fn run_search_sync(
                 &found_any,
                 &stats.abort_flag,
             ) {
-                Ok(Some(chunk)) => ws.local.push((entry.rel_path.to_string(), chunk)),
+                Ok(Some(chunk)) => ws.local.push((entry.rel_path.into_owned(), chunk)),
                 Ok(None) => {}
                 Err(err) => {
                     if is_rg {
@@ -2730,9 +2637,10 @@ fn run_rg_files(
         limit: None,
         rendered: None,
     };
-    let outcome =
-        WorkspaceWalk::collect_files_or_list(walk_cfg, ctx, true, true, Some(&mut listing))
-            .map_err(|e| (2, e))?;
+    let outcome = WorkspaceWalk::collect_projected(walk_cfg, ctx, true, Some(&mut listing), |entry| {
+        entry.rel_path.into_owned()
+    })
+    .map_err(|e| (2, e))?;
     if outcome.aborted {
         return Ok((124, String::new(), String::new()));
     }
@@ -2748,7 +2656,7 @@ fn run_rg_files(
     for e in outcome.errors {
         err_out.push_str(&format!("rg: {e}\n"));
     }
-    let mut list: Vec<String> = outcome.files.into_iter().map(|f| f.rel_path).collect();
+    let mut list = outcome.files;
     list.sort();
     let code = search_exit_code(!list.is_empty(), false, !err_out.is_empty());
     let mut out = list.join("\n");
@@ -3015,7 +2923,7 @@ pub(super) fn run_fd_sync(
             local.push(if absolute_path {
                 crate::shell::display_separators(&entry.abs_path.to_string_lossy())
             } else {
-                entry.rel_path.as_ref().to_string()
+                entry.rel_path.into_owned()
             });
         },
         |mut local| {

@@ -3314,6 +3314,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_files_keeps_globs_and_prefixes_on_repeat_and_overlapping_roots() {
+        let base = std::env::temp_dir().join(format!("fastsh_listing_filters_{}", std::process::id()));
+        fs::create_dir_all(base.join("A/sub")).unwrap();
+        fs::create_dir_all(base.join("B")).unwrap();
+        for file in ["A/main.rs", "A/sub/other.rs", "A/data.txt", "B/second.rs"] {
+            fs::write(base.join(file), b"needle\n").unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg --files -g '*.rs' A", "A/main.rs\nA/sub/other.rs\n"),
+            ("rg --files A", "A/data.txt\nA/main.rs\nA/sub/other.rs\n"),
+            ("rg --files -g '!sub/**' A", "A/data.txt\nA/main.rs\n"),
+            ("rg --files B", "B/second.rs\n"),
+            ("rg --files -g '*.rs' B A A", "A/main.rs\nA/sub/other.rs\nB/second.rs\n"),
+            ("rg -l -g '*.rs' needle A B", "A/main.rs\nA/sub/other.rs\nB/second.rs\n"),
+            ("rg --files A/sub", "A/sub/other.rs\n"),
+            ("rg --files -g '*.rs' A/sub A", "A/main.rs\nA/sub/other.rs\n"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
     async fn overlapping_and_duplicate_roots_do_not_poison_per_root_trees() {
         let base = std::env::temp_dir().join(format!("fastsh_r1_overlap_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
