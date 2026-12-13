@@ -991,29 +991,13 @@ fn allow_json(host: HookHost) -> String {
 }
 
 fn deny_json(host: HookHost) -> String {
+    // Constant one-line responses: no fallible serialization or allow fallback.
     match host {
-        HookHost::Antigravity => serde_json::to_string(&json!({
-            "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) for POSIX searches/reads/builds. Do NOT wrap `cmd /c` or `powershell` inside `fastsh run` — for PowerShell cmdlets, `cmd /c`, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`, keep using `run_command` with `# allow-shell` in the command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`)."
-        }))
-        .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
-        HookHost::Zcode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
+        HookHost::Antigravity => r##"{"decision":"deny","reason":"Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) for POSIX searches/reads/builds. Do NOT wrap `cmd /c` or `powershell` inside `fastsh run` — for PowerShell cmdlets, `cmd /c`, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`, keep using `run_command` with `# allow-shell` in the command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`)."}"##,
+        HookHost::ClaudeCode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
+        HookHost::Zcode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
     }
+    .to_owned()
 }
 
 #[cfg(test)]
@@ -1340,9 +1324,16 @@ fn evaluate_pre_tool_use_hook_with_homes(
     deny_json(host)
 }
 
-pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
-    let homes = HomePaths::from_env().ok();
-    evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
+fn evaluate_hook_reader(
+    host: HookHost,
+    reader: &mut dyn std::io::Read,
+    homes: Option<&HomePaths>,
+) -> Result<String, String> {
+    let mut input = Vec::new();
+    crate::capture::read_piped_input(reader, &mut input)
+        .map_err(|e| format!("could not read hook input: {e}"))?;
+    // Preserve valid fields when a host emits a malformed byte inside a JSON string.
+    Ok(evaluate_pre_tool_use_hook_with_homes(host, &String::from_utf8_lossy(&input), homes))
 }
 
 pub fn hook_fallback_json(host_raw: &str) -> String {
@@ -1357,9 +1348,8 @@ fn run_hook_from_reader(
     reader: &mut dyn std::io::Read,
 ) -> Result<String, String> {
     let host = HookHost::parse(host_raw)?;
-    let mut input = String::new();
-    let _ = reader.read_to_string(&mut input);
-    Ok(evaluate_pre_tool_use_hook(host, &input))
+    let homes = HomePaths::from_env().ok();
+    evaluate_hook_reader(host, reader, homes.as_ref())
 }
 
 pub fn run_hook(host_raw: &str) -> Result<String, String> {
@@ -5206,6 +5196,10 @@ mod tests {
         );
         let cc_deny_v: Value = serde_json::from_str(&cc_deny).unwrap();
         assert_eq!(cc_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        let mut input = &b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -la\"},\"note\":\"\xff\"}"[..];
+        let recovered = evaluate_hook_reader(HookHost::ClaudeCode, &mut input, Some(&homes)).unwrap();
+        assert_eq!(recovered, cc_deny, "an invalid byte in an unrelated field must not erase the command");
 
         let cc_allow = evaluate_pre_tool_use_hook_with_homes(
             HookHost::ClaudeCode,
