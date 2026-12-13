@@ -2611,16 +2611,6 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-                if paths_equal_ci(&sc, &tc) {
-                    err.push_str(&format!(
-                        "cp: '{src_raw}' and '{}' are the same file\n",
-                        target.display()
-                    ));
-                    code = 1;
-                    continue;
-                }
-            }
             let copy_res = copy_file_with_force(&src, &target, force, ctx);
             if copy_res.is_ok() && preserve {
                 if let Ok(src_meta) = fs::metadata(&src) {
@@ -2678,15 +2668,49 @@ fn directory_transfer_source(src: &Path, target: &Path, conflict: impl FnOnce() 
     Ok(canon_src)
 }
 
-fn check_copy_target(target: &Path) -> io::Result<()> {
+fn check_copy_target(target: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(target) {
         Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "refusing to write through destination symlink/junction",
         )),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
+}
+
+// Both top-level and recursive copies reach this guard before opening the
+// destination for writing. Distinct canonical paths may be hard links.
+fn check_distinct_copy(src: &Path, target: &Path) -> io::Result<()> {
+    let Some(meta) = check_copy_target(target)? else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let input = fs::metadata(src)?;
+        input.dev() == meta.dev() && input.ino() == meta.ino()
+    };
+    #[cfg(windows)]
+    let same = windows_move::same_file(src, target).unwrap_or_else(|_| {
+        // Retain the name-based check for providers without FileIdInfo.
+        // This fallback is not sufficient to authorize removal in mv.
+        match (canonicalize_clean(src), canonicalize_clean(target)) {
+            (Ok(a), Ok(b)) => paths_equal_ci(&a, &b),
+            _ => paths_equal_ci(src, target),
+        }
+    });
+    if same {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("source and '{}' are the same file", target.display()),
+        ));
+    }
+    Ok(())
 }
 
 // Never unlink the old destination to make a retry possible. Only a regular
@@ -2730,6 +2754,12 @@ fn transfer_failure(
         return 124;
     }
     stderr.push_str(&format!("{command}: {src}: {error}\n"));
+    // A cancelled move that already published its destination is not an
+    // ordinary interruption. Preserve both the diagnostic and cancellation.
+    #[cfg(windows)]
+    if error.get_ref().is_some_and(|e| e.is::<windows_move::CommittedBeforeCancellation>()) {
+        return 124;
+    }
     1
 }
 
@@ -2784,7 +2814,7 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
     static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
 
     check_transfer(ctx)?;
-    check_copy_target(dst)?;
+    let _ = check_copy_target(dst)?;
     // Only explicit file symlinks in cp may resolve to a regular source.
     // Never turn a move into a copy-and-delete of a link's target.
     let resolved;
@@ -2811,6 +2841,13 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
             "a staged transfer requires a regular file"));
     }
     let size = meta.len();
+    let (force, plan) = match op {
+        WindowsStage::ForcedCopy => (true, None),
+        WindowsStage::Move { force } => {
+            let plan = windows_move::RemovalPlan::probe(&input, meta.permissions().readonly())?;
+            (force, Some(plan))
+        }
+    };
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let sequence = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
     let suffix = format!("{}-{nonce:x}-{sequence:x}", std::process::id());
@@ -2830,11 +2867,11 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
             fs::set_permissions(&staged, perms)?;
         }
         check_transfer(ctx)?;
-        let (force, removal) = match op {
-            WindowsStage::ForcedCopy => (true, None),
-            WindowsStage::Move { force } => {
-                (force, Some(windows_move::PendingRemoval::prepare(src, input)?))
-            }
+        // Retain the input lease through publication for a forced copy.
+        let removal = if let Some(plan) = plan {
+            Some(plan.prepare(src, input)?)
+        } else {
+            None
         };
         rename_with_force(&staged, dst, force, ctx)?;
         Ok(removal)
@@ -2850,8 +2887,7 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
     }
     let _ = fs::remove_dir(&dir);
     if let Some(source) = result? {
-        check_transfer(ctx)?;
-        source.remove()?;
+        source.remove(ctx.stats.abort_flag.load(Ordering::Acquire))?;
     }
     Ok(())
 }
@@ -2868,7 +2904,7 @@ fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Re
 }
 
 fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
-    check_copy_target(target)?;
+    check_distinct_copy(src, target)?;
     check_transfer(ctx)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
@@ -2925,7 +2961,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io:
     let root = ctx.root.as_deref();
     check_transfer(ctx)?;
     check_recursive_roots(src, dst, root)?;
-    check_copy_target(dst)?;
+    let _ = check_copy_target(dst)?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         check_transfer(ctx)?;
@@ -3158,6 +3194,36 @@ mod transfer_tests {
     }
 
     #[tokio::test]
+    async fn copies_reject_hard_link_aliases_before_overwrite_including_recursive_force() {
+        let base = fixture("copy_alias");
+        let cwd = base.to_string_lossy();
+        let src = base.join("source/file");
+        let dst = base.join("out/source/file");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"original").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        for cmd in [
+            "cp source/file source/file",
+            "cp source/file out/source/file",
+            "cp -f source/file out/source/file",
+            "cp -r source out",
+            "cp -rf source out",
+        ] {
+            let result = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}");
+            assert!(result.stderr.contains("same file"), "{cmd}: {}", result.stderr);
+            assert_eq!(fs::read(&src).unwrap(), b"original");
+            assert_eq!(fs::read(&dst).unwrap(), b"original");
+        }
+        fs::write(&src, b"still linked").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"still linked");
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn recursive_force_copy_replaces_nested_readonly_files_without_changing_source() {
         let base = fixture("recursive_force");
         let src = base.join("source/sub/file.txt");
@@ -3237,7 +3303,8 @@ mod transfer_tests {
         fs::write(&dst, b"old").unwrap();
         // Same length, different file identity.
         let other = File::open(&dst).unwrap();
-        assert!(windows_move::PendingRemoval::prepare(&src, other).is_err());
+        let plan = windows_move::RemovalPlan::probe(&other, false).unwrap();
+        assert!(plan.prepare(&src, other).is_err());
         // This independent reader permits the copy but not source deletion.
         let reader = File::options().read(true).share_mode(FILE_SHARE_READ).open(&src).unwrap();
         assert!(stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
@@ -3255,6 +3322,56 @@ mod transfer_tests {
         let perms = fs::metadata(&dst).unwrap().permissions();
         assert!(perms.readonly());
         clear_readonly(&dst, perms).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_after_publication_warns_and_retains_both_files() {
+        let base = fixture("committed_cancel");
+        let ctx = transfer_context(&base);
+        let src = base.join("source");
+        let dst = base.join("target");
+        let tmp = base.join("staged");
+        fs::write(&src, b"published").unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        fs::copy(&src, &tmp).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        rename_with_force(&tmp, &dst, false, &ctx).unwrap();
+
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        let err = removal.remove(ctx.stats.abort_flag.load(Ordering::Acquire)).unwrap_err();
+        let mut stderr = String::from("earlier diagnostic\n");
+        assert_eq!(transfer_failure(&ctx, "mv", "source", &err, &mut stderr), 124);
+        assert_eq!(stderr,
+            "earlier diagnostic\nmv: source: destination committed before cancellation; source was left intact\n");
+        assert_eq!(fs::read(src).unwrap(), b"published");
+        assert_eq!(fs::read(dst).unwrap(), b"published");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn source_removal_preserves_other_readers_and_accepts_a_late_readonly_attribute() {
+        use std::io::Read;
+
+        let base = fixture("late_readonly");
+        let src = base.join("source");
+        fs::write(&src, b"visible").unwrap();
+        let mut reader = File::open(&src).unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        removal.remove(false).unwrap();
+        assert!(!src.exists());
+        let mut contents = Vec::new();
+        reader.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"visible");
+        drop(reader);
         fs::remove_dir_all(base).unwrap();
     }
 
