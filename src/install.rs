@@ -729,7 +729,7 @@ fn render_rule_content(
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
         RuleNaming::AntigravityCallMcp => (
-            "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
+            "`mcp_fastsh_run` for `run` when advertised; for lazy tools use `call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
             if cfg!(windows) { "PowerShell (`run_command`)" } else { "the native shell (`run_command`)" },
@@ -782,7 +782,7 @@ fn render_rule_content(
         );
         #[cfg(windows)]
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and use the advertised fastsh tools above. If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
         );
     }
     if include_allow_shell {
@@ -1000,7 +1000,7 @@ fn allow_json(host: HookHost) -> String {
 fn deny_json(host: HookHost) -> String {
     // Constant one-line responses: no fallible serialization or allow fallback.
     match host {
-        HookHost::Antigravity => r##"{"decision":"deny","reason":"Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) for POSIX searches/reads/builds. Do NOT wrap `cmd /c` or `powershell` inside `fastsh run` — for PowerShell cmdlets, `cmd /c`, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`, keep using `run_command` with `# allow-shell` in the command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`)."}"##,
+        HookHost::Antigravity => r##"{"decision":"deny","reason":"Blocked by fastsh hook: for POSIX searches/reads/builds, use mcp_fastsh_run when advertised or call_mcp_tool with ServerName \"fastsh\" for lazy tools (run, run_batch, or session). Do NOT wrap `cmd /c` or `powershell` inside `fastsh run` — for PowerShell cmdlets, `cmd /c`, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`, keep using `run_command` with `# allow-shell` in the command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`)."}"##,
         HookHost::ClaudeCode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
         HookHost::Zcode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
     }
@@ -1845,6 +1845,7 @@ pub fn run_install_filtered(
                 shape,
                 ensure_schema_version,
             } => upsert_json_servers(
+                t.id,
                 &t.config_path,
                 path,
                 shape,
@@ -3377,6 +3378,7 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
 }
 
 fn upsert_json_servers(
+    agent_id: &str,
     file_path: &Path,
     json_path: &[&str],
     shape: JsonServerShape,
@@ -3409,6 +3411,11 @@ fn upsert_json_servers(
         .unwrap_or_default();
     match shape {
         JsonServerShape::Standard => {
+            // This is an Antigravity client preference, not an MCP schema
+            // attribute. An existing server can intentionally leave all tools lazy.
+            if agent_id == "antigravity" && !servers_obj.contains_key("fastsh") {
+                entry.insert("tools".into(), json!({ "run": { "eager": true } }));
+            }
             entry.insert(
                 "command".to_string(),
                 Value::String(command.to_string_lossy().into_owned()),
@@ -5120,11 +5127,16 @@ mod tests {
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][0], "mcp");
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][1], "--root");
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][2], root_str);
+        assert_eq!(
+            agy_json["mcpServers"]["fastsh"]["tools"],
+            json!({ "run": { "eager": true } })
+        );
 
         // Check Claude Code kept numStartups
         let claude_json: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         assert_eq!(claude_json["numStartups"], 5);
         assert!(claude_json["mcpServers"]["fastsh"].is_object());
+        assert!(claude_json["mcpServers"]["fastsh"].get("tools").is_none());
 
         // Check Codex preserved comment + other server
         let codex_txt = fs::read_to_string(&codex_cfg).unwrap();
@@ -5146,6 +5158,46 @@ mod tests {
         assert!(!codex_after.contains("[mcp_servers.fastsh]"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_reinstall_preserves_lazy_defaults_and_tool_preferences() {
+        let (base, _) = temp_homes("agy_eager");
+        let config = base.join("mcp_config.json");
+        for mut entry in [
+            json!({}),
+            json!({ "tools": { "session": { "background": "off" } } }),
+            json!({
+                "disabled": true,
+                "enabledTools": ["run_batch"],
+                "disabledTools": ["run"],
+                "tools": {
+                    "run": { "eager": false, "background": "off" },
+                    "run_batch": { "eager": true },
+                    "custom": { "background": "always" }
+                }
+            }),
+        ] {
+            let original = json!({ "mcpServers": { "fastsh": entry } });
+            fs::write(&config, original.to_string()).unwrap();
+            entry["command"] = json!("fastsh");
+            entry["args"] = json!(["mcp"]);
+            for _ in 0..2 {
+                upsert_json_servers(
+                    "antigravity",
+                    &config,
+                    &["mcpServers"],
+                    JsonServerShape::Standard,
+                    None,
+                    Path::new("fastsh"),
+                    &["mcp".into()],
+                )
+                .unwrap();
+                let updated = read_json_object_or_empty(&config).unwrap();
+                assert_eq!(updated["mcpServers"]["fastsh"], entry);
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -5215,6 +5267,7 @@ mod tests {
         fs::create_dir_all(&agy_cfg_dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         upsert_json_servers(
+            "antigravity",
             &agy_cfg_dir.join("mcp_config.json"),
             &["mcpServers"],
             JsonServerShape::Standard,
@@ -5224,6 +5277,7 @@ mod tests {
         )
         .unwrap();
         upsert_json_servers(
+            "claude-code",
             &homes.user_profile.join(".claude.json"),
             &["mcpServers"],
             JsonServerShape::Standard,
@@ -7080,6 +7134,7 @@ model:
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
         let agy_rule = render_rule_content(true, RuleNaming::AntigravityCallMcp, true);
+        assert!(agy_rule.contains("mcp_fastsh_run"), "{agy_rule}");
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
@@ -7105,6 +7160,7 @@ model:
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
+        assert!(deny.contains("mcp_fastsh_run"), "{deny}");
         assert!(deny.contains("call_mcp_tool"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
         assert!(deny.contains("fastsh batch"), "{deny}");
