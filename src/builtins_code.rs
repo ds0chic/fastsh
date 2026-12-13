@@ -672,7 +672,7 @@ pub(crate) fn run_jq_sync<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>
         }
     }
 
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut last_truthy = false;
     for v in &mut results {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -684,21 +684,24 @@ pub(crate) fn run_jq_sync<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>
         last_truthy = !matches!(v, Value::Null | Value::Bool(false));
         if raw_out {
             if let Value::String(s) = v {
-                out.push_str(s);
-                out.push('\n');
+                out.extend_from_slice(s.as_bytes());
+                out.push(b'\n');
                 continue;
             }
         }
-        let s = if compact {
-            serde_json::to_string(&*v).unwrap_or_default()
+        let encoded = if compact {
+            serde_json::to_writer(&mut out, &*v)
         } else {
-            serde_json::to_string_pretty(&*v).unwrap_or_default()
+            serde_json::to_writer_pretty(&mut out, &*v)
         };
-        out.push_str(&s);
-        out.push('\n');
+        if let Err(e) = encoded {
+            let _ = stderr.write_line(&format!("jq: {e}"));
+            return 5;
+        }
+        out.push(b'\n');
     }
     if !out.is_empty() {
-        let _ = stdout.write_all(out.as_bytes());
+        let _ = stdout.write_all(&out);
     }
     if exit_status && (!last_truthy || results.is_empty()) {
         1
@@ -1571,7 +1574,7 @@ fn jq_truthy(v: &Value) -> bool {
 fn jq_value_to_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        _ => serde_json::to_string(v).unwrap_or_default(),
+        _ => serde_json::to_string(v).expect("jq values have JSON-compatible types and string keys"),
     }
 }
 
@@ -4042,6 +4045,27 @@ mod tests {
         assert!(eval_jq(&expr, &doc, &aborted).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn jq_outputs_pretty_compact_and_raw_streams_without_changing_framing() {
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        for (args, expected) in [
+            (vec![".".into()], "{\n  \"x\": 1\n}\n\"界\"\n"),
+            (vec!["-c".into(), ".".into()], "{\"x\":1}\n\"界\"\n"),
+            (vec!["-cr".into(), ".".into()], "{\"x\":1}\n界\n"),
+        ] {
+            let mut input = "{\"x\":1}\n\"界\"\n".as_bytes();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_jq_sync(&args, Path::new("."), &ctx, &mut input, &mut out, &mut err);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            assert_eq!(out, expected.as_bytes());
+            assert!(err.is_empty());
+        }
     }
 
     #[tokio::test]
