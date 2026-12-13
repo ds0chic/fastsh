@@ -2187,6 +2187,9 @@ fn exec_blocking_fs_mut(
     let mut stderr = context.stderr;
     async move {
         let code = tokio::task::spawn_blocking(move || {
+            if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                return 124;
+            }
             let (c, _, err) = run(&args, &cwd, &ctx);
             if !err.is_empty() {
                 let _ = stderr.write_all(err.as_bytes());
@@ -2299,6 +2302,9 @@ pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if raw.is_empty() {
             err.push_str("mkdir: cannot create directory '': No such file or directory\n");
             code = 1;
@@ -2381,6 +2387,9 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if raw.is_empty() {
             if !force {
                 err.push_str("rm: cannot remove '': No such file or directory\n");
@@ -2546,6 +2555,9 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if src_raw.is_empty() {
             err.push_str("cp: cannot stat '': No such file or directory\n");
             code = 1;
@@ -2586,7 +2598,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             if recursive {
                 directory_transfer_source(&src, &target, || format!(
                     "cannot copy directory '{src_raw}' into itself"
-                )).and_then(|_| copy_dir_recursive(&src, &target, ctx.root.as_deref(), false))
+                )).and_then(|_| copy_dir_recursive(&src, &target, ctx))
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2604,7 +2616,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                     continue;
                 }
             }
-            let copy_res = copy_file_with_force(&src, &target, force, ctx.root.as_deref());
+            let copy_res = copy_file_with_force(&src, &target, force, ctx);
             if copy_res.is_ok() && preserve {
                 if let Ok(src_meta) = fs::metadata(&src) {
                     if let Ok(mtime) = src_meta.modified() {
@@ -2684,7 +2696,7 @@ fn retry_replacement(target: &Path, initial: io::Error, retry: impl FnOnce() -> 
     clear_readonly(target, perms.clone())?;
     if let Err(e) = retry() {
         if let Err(restore) = fs::set_permissions(target, perms) {
-            return Err(io::Error::new(e.kind(), format!(
+            return Err(io::Error::other(format!(
                 "{e}; could not restore permissions on '{}': {restore}", target.display()
             )));
         }
@@ -2693,36 +2705,124 @@ fn retry_replacement(target: &Path, initial: io::Error, retry: impl FnOnce() -> 
     Ok(())
 }
 
-fn copy_file_with_force(src: &Path, target: &Path, force: bool, root: Option<&Path>) -> io::Result<()> {
+fn check_transfer(ctx: &ExecCtx) -> io::Result<()> {
+    if ctx.stats.abort_flag.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer cancelled"));
+    }
+    Ok(())
+}
+
+fn rename_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    let rename = || {
+        check_transfer(ctx)?;
+        fs::rename(src, dst)
+    };
+    match rename() {
+        Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+            retry_replacement(dst, e, rename)
+        }
+        result => result,
+    }
+}
+
+// Windows fs::copy uses the native copy API, unlike a byte stream which
+// would silently drop alternate data streams. Stage on the target volume.
+#[cfg(windows)]
+fn stage_windows_copy(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    check_transfer(ctx)?;
+    check_copy_target(dst)?;
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "a staged transfer requires a regular file"));
+    }
+    // Hold a read-only sharing lease through the copy and destination commit.
+    let input = File::options().read(true).share_mode(FILE_SHARE_READ).open(src)?;
+    let size = input.metadata()?.len();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = dst.with_file_name(format!(".fastsh-transfer-{}-{nonce}", std::process::id()));
+    if let Some(root) = &ctx.root {
+        check_path_within_clean_root(root, &dir, PathAccess::Write)
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+    }
+    fs::create_dir(&dir)?;
+    let staged = dir.join("data");
+    let result = (|| {
+        if fs::copy(src, &staged)? != size {
+            return Err(io::Error::other("incomplete staged copy"));
+        }
+        let perms = fs::metadata(&staged)?.permissions();
+        if perms.readonly() {
+            clear_readonly(&staged, perms.clone())?;
+        }
+        File::options().write(true).open(&staged)?.sync_all()?;
+        if perms.readonly() {
+            fs::set_permissions(&staged, perms)?;
+        }
+        rename_with_force(&staged, dst, force, ctx)
+    })();
+    // Clean only our staging file and the empty directory, never a tree.
+    if result.is_err() {
+        if let Ok(m) = fs::symlink_metadata(&staged) {
+            if m.is_file() && !is_reparse_or_symlink(&m) && m.permissions().readonly() {
+                let _ = clear_readonly(&staged, m.permissions());
+            }
+        }
+        let _ = fs::remove_file(&staged);
+    }
+    let _ = fs::remove_dir(&dir);
+    result
+}
+
+fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    let result = rename_with_force(src, dst, force, ctx);
+    // Preserve Windows regular-file moves across volumes, including EXDEV
+    // from the retry. Unix keeps its original native cross-device error.
+    #[cfg(windows)]
+    if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::CrossesDevices) {
+        stage_windows_copy(src, dst, force, ctx)?;
+        check_transfer(ctx)?;
+        return fs::remove_file(src);
+    }
+    result
+}
+
+fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
     check_copy_target(target)?;
+    check_transfer(ctx)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
         Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-            let mut input = File::open(src)?;
-            let meta = input.metadata()?;
-            if !meta.is_file() {
-                return Err(e);
+            #[cfg(windows)]
+            {
+                stage_windows_copy(src, target, true, ctx)
             }
-            retry_replacement(target, e, || {
-                let mut staged = crate::atomic_fs::SafeAtomicFile::create(target, root, false)?;
-                if io::copy(&mut input, &mut staged)? != meta.len() {
-                    return Err(io::Error::other("source size changed during copy"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut input = File::open(src)?;
+                let meta = input.metadata()?;
+                if !meta.is_file() {
+                    return Err(e);
                 }
-                staged.flush()?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
+                retry_replacement(target, e, || {
+                    let mut staged = crate::atomic_fs::SafeAtomicFile::create(
+                        target, ctx.root.as_deref(), false,
+                    )?;
+                    if io::copy(&mut input, &mut staged)? != meta.len() {
+                        return Err(io::Error::other("source size changed during copy"));
+                    }
+                    staged.flush()?;
                     let mode = meta.permissions().mode() & 0o777;
                     staged.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
-                }
-                staged.commit()?;
-                Ok(())
-            })?;
-            #[cfg(windows)]
-            if meta.permissions().readonly() {
-                fs::set_permissions(target, meta.permissions())?;
+                    check_transfer(ctx)?;
+                    staged.commit()?;
+                    Ok(())
+                })
             }
-            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -2744,22 +2844,16 @@ fn check_copy_pair(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()
     check_copy_target(dst)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>, moving: bool) -> io::Result<()> {
+fn copy_dir_recursive(src: &Path, dst: &Path, ctx: &ExecCtx) -> io::Result<()> {
+    let root = ctx.root.as_deref();
+    check_transfer(ctx)?;
     check_copy_pair(src, dst, root)?;
-    if moving {
-        // A cross-device move must not merge a partial tree into an existing one.
-        fs::create_dir(dst)?;
-    } else {
-        fs::create_dir_all(dst)?;
-    }
+    fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
+        check_transfer(ctx)?;
         let entry = entry?;
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path)?;
-        if moving && (is_reparse_or_symlink(&meta) || !(meta.is_dir() || meta.is_file())) {
-            return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "cannot move links or special files across devices"));
-        }
         if is_reparse_or_symlink(&meta) {
             if let Some(r) = root {
                 match canonicalize_clean(&entry_path) {
@@ -2773,7 +2867,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>, moving: bool)
         }
         let out_path = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_dir_recursive(&entry_path, &out_path, root, moving)?;
+            copy_dir_recursive(&entry_path, &out_path, ctx)?;
         } else {
             check_copy_pair(&entry_path, &out_path, root)?;
             fs::copy(&entry_path, &out_path)?;
@@ -2820,6 +2914,9 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if src_raw.is_empty() {
             err.push_str("mv: cannot stat '': No such file or directory\n");
             code = 1;
@@ -2909,29 +3006,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        let rename = || fs::rename(&src, &target);
-        let attempt = match rename() {
-            Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-                retry_replacement(&target, e, rename)
-            }
-            result => result,
-        };
-        // Handle a cross-device result from either rename. Numeric error 17
-        // means something else on Unix. Never remove a source after a partial copy.
-        let result = match attempt {
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices && !src_is_sym => {
-                if src_is_dir {
-                    copy_dir_recursive(&src, &target, ctx.root.as_deref(), true)
-                        .and_then(|()| fs::remove_dir_all(&src))
-                } else if src_meta.is_file() {
-                    copy_file_with_force(&src, &target, force, ctx.root.as_deref())
-                        .and_then(|()| fs::remove_file(&src))
-                } else {
-                    Err(e)
-                }
-            }
-            result => result,
-        };
+        let result = move_with_force(&src, &target, force, ctx);
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         workspace_cache::global().invalidate_file_mutation(&canon_target, true);
         if let Err(e) = result {
@@ -2956,6 +3031,58 @@ mod transfer_tests {
         let path = std::env::temp_dir().join(format!("fastsh_transfer_{name}_{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         canonicalize_clean(&path).unwrap()
+    }
+
+    fn transfer_context(base: &Path) -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(base.to_owned()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_file_commands_leave_both_paths_intact() {
+        let base = fixture("cancel");
+        let ctx = transfer_context(&base);
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        fs::write(base.join("src"), b"new").unwrap();
+        fs::write(base.join("dst"), b"old").unwrap();
+        let args = ["-f".into(), "src".into(), "dst".into()];
+        assert_eq!(run_cp_sync(&args, &base, &ctx).0, 124);
+        assert_eq!(run_mv_sync(&args, &base, &ctx).0, 124);
+        assert_eq!(run_rm_sync(&["src".into()], &base, &ctx).0, 124);
+        assert_eq!(run_mkdir_sync(&["dir".into()], &base, &ctx).0, 124);
+        assert!(!base.join("dir").exists());
+        assert_eq!(fs::read(base.join("src")).unwrap(), b"new");
+        assert_eq!(fs::read(base.join("dst")).unwrap(), b"old");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_staging_rejects_directories_and_replaces_only_after_a_complete_copy() {
+        let base = fixture("staging");
+        let ctx = transfer_context(&base);
+        let dir = base.join("directory");
+        let src = dir.join("file");
+        let dst = base.join("prior");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"previous").unwrap();
+        assert!(stage_windows_copy(&dir, &dst, true, &ctx).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        let locked = File::options().read(true).write(true).open(&src).unwrap();
+        assert!(stage_windows_copy(&src, &dst, true, &ctx).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        drop(locked);
+        stage_windows_copy(&src, &dst, true, &ctx).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
