@@ -4,6 +4,7 @@ mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
 mod capture;
+mod cold_trace;
 mod diff;
 mod digest;
 mod encoding;
@@ -413,6 +414,7 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
+        let mut trace = cold_trace::Trace::start();
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -428,12 +430,14 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
+                trace.mark("execute");
                 let measured = output::format_capped_run_measured_for_cmd_opt(
                     &out,
                     Some(&args.cmd),
                     cap,
                     args.compact,
                 );
+                trace.mark("format");
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -443,6 +447,8 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
+                trace.mark("metrics_enqueue");
+                trace.emit("mcp_run");
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {

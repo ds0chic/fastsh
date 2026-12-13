@@ -496,6 +496,7 @@ impl WorkspaceWalk {
         Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
         Flush: Fn(S) + Sync,
     {
+        let mut trace = crate::cold_trace::Trace::start();
         if cfg.roots.is_empty() {
             return Ok(VisitOutcome {
                 errors: Vec::new(),
@@ -761,6 +762,7 @@ impl WorkspaceWalk {
             }
         }
 
+        trace.mark("cache_lookup");
         let permit = WalkPermit::acquire();
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
         let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
@@ -807,6 +809,7 @@ impl WorkspaceWalk {
         // therefore skip recording entirely; their output is unaffected
         // (dedup_paths below), and complete trees recorded by single-root
         // calls still serve the hot merge path.
+        trace.mark("root_policy");
         let mut multi_tickets: Vec<MultiRootWalk<'_>> = if cache_active
             && cache_filters_ok
             && deduped_roots.len() > 1
@@ -832,6 +835,7 @@ impl WorkspaceWalk {
         } else {
             Vec::new()
         };
+        trace.mark("watchers");
         let record_tree_multi =
             !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
         let (reset_epoch_before, mutation_seq_before) = walk_ticket
@@ -917,8 +921,11 @@ impl WorkspaceWalk {
         let dedup_paths: Option<Arc<Mutex<HashSet<PathBuf>>>> =
             (cfg.roots.len() > 1).then(|| Arc::new(Mutex::new(HashSet::new())));
 
+        trace.mark("walk_setup");
+        let trace_ref = &trace;
         std::thread::scope(|_scope| {
             wb.build_parallel().run(|| {
+                let mut timer = trace_ref.worker();
                 let mut wf = WorkerFlush {
                     state: Some(init_worker()),
                     flush_fn: &flush_worker,
@@ -961,12 +968,15 @@ impl WorkspaceWalk {
                         return WalkState::Continue;
                     }
                     let path = e.path();
+                    timer.begin();
                     if let Some(ref seen_set) = dedup_ref {
                         let mut g = seen_set.lock().unwrap_or_else(|e| e.into_inner());
+                        timer.tick(|s| &mut s.lock_wait);
                         if !g.insert(path.to_path_buf()) {
                             return WalkState::Continue;
                         }
                     }
+                    timer.tick(|s| &mut s.lock_insert);
                     let ft = e.file_type();
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
@@ -1046,12 +1056,16 @@ impl WorkspaceWalk {
                         }
                     }
 
+                    timer.tick(|s| &mut s.entry);
                     let preloaded = if collect_small_bytes && is_f {
                         if let Some(cached) = cache.probe_raw_watched_bytes(path) {
                             Some(cached)
                         } else {
+                            timer.tick(|s| &mut s.cache_probe_miss);
                             fs::File::open(path).ok().and_then(|mut f| {
+                                timer.tick(|s| &mut s.open);
                                 let m = f.metadata().ok()?;
+                                timer.tick(|s| &mut s.metadata);
                                 let is_reparse_file = {
                                     #[cfg(windows)]
                                     {
@@ -1076,6 +1090,7 @@ impl WorkspaceWalk {
                                     )
                                     .read_to_end(&mut bytes)
                                     .ok()?;
+                                    timer.tick(|s| &mut s.small_read);
                                     if bytes.len() > workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES {
                                         return None;
                                     }
@@ -1113,6 +1128,7 @@ impl WorkspaceWalk {
                         None
                     };
 
+                    timer.tick(|s| &mut s.preload_rest);
                     let rel = match (root_disp_ref, rel_from_base.as_deref()) {
                         (Some(dp), Some(r)) => dp.format_rel(r),
                         _ => std::borrow::Cow::Owned(format_path_display(cfg.cwd, path)),
@@ -1128,7 +1144,9 @@ impl WorkspaceWalk {
                         watched: record_any_tree,
                     };
                     if let Some(ref mut s) = wf.state {
+                        timer.tick(|s| &mut s.display);
                         visit_ref(s, &walked, preloaded);
+                        timer.finish_visit();
                     }
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         WalkState::Quit
@@ -1139,6 +1157,7 @@ impl WorkspaceWalk {
             });
         });
 
+        trace.mark("walk");
         let aborted = ctx.stats.abort_flag.load(Ordering::Relaxed);
         let errs = errors
             .lock()
@@ -1217,6 +1236,7 @@ impl WorkspaceWalk {
                 };
                 ticket.entries.push(entry);
             }
+            trace.mark("tree_group");
             if !incomplete {
                 for ticket in &mut multi_tickets {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1239,6 +1259,7 @@ impl WorkspaceWalk {
                         Some((ticket.watcher.clone(), ticket.tree_epoch)),
                     );
                 }
+                trace.mark("tree_publish");
                 if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                     let batch_bytes = std::mem::take(
                         &mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1263,20 +1284,26 @@ impl WorkspaceWalk {
                                 multi_tickets[idx].binaries.push(item);
                             }
                         }
+                        trace.mark("content_group");
                         for ticket in &mut multi_tickets {
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                 break;
                             }
                             ticket.store_preloads(cache);
                         }
+                        trace.mark("content_publish");
                     } else {
                         cache.put_file_bytes_batch(batch_bytes);
                         cache.put_binary_batch(batch_bins);
+                        trace.mark("content_validate_publish");
                     }
                 }
             }
         }
         drop(lead_guard);
+        if record_tree_multi && cache_small_bytes {
+            trace.emit("cold_walk");
+        }
 
         Ok(VisitOutcome {
             errors: errs,
@@ -2133,6 +2160,7 @@ pub(super) fn run_search_sync(
         return run_rg_files(&walk_cfg, ctx);
     }
 
+    let mut resolve_trace = crate::cold_trace::Trace::start();
     let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
         Vec::new()
     } else if path_args.is_empty() {
@@ -2152,6 +2180,10 @@ pub(super) fn run_search_sync(
     .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
     .collect();
 
+    if roots.len() > 1 && per_pattern_counts {
+        resolve_trace.mark("resolve");
+        resolve_trace.emit("roots");
+    }
     let fallback_enc = if encoding_mode == EncodingMode::Auto {
         fallback_encoding_from_env_map(env)
     } else {
