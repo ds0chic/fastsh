@@ -26,24 +26,22 @@ def record(message):
 
 
 PINS = {
-  "fastsh-linux-x86_64": {
+  "fastsh-windows-arm64": {
     "A": {
-      "run": 49140607946,
-      "id": 16686679515,
+      "run": 49140605425,
+      "id": 16687587913,
       "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
       "branch": "release/fastsh-1.5.2",
-      "zipsha": "56d2079f23c67d3da5c963474fa90cecff8af76ae9988f27776e6f0bcae4a39e",
-      "tarsha": "be4b1764c5027559e51fcebadfcf1934b0378c8d9436e76dbe2e46f285b867d7",
-      "binsha": "6e03cf16385f28f6d87c07cd638ff057dba7501f84aa0bff2ff96080d604ef3c"
+      "zipsha": "83975aee91946312d597fb5044e37422beb304d69aee3ae7ea6fd5ea2c897874",
+      "binsha": "b28a1d96aabb26d0017d55a8fb4ca339ad8e5948d6b55e91a551d2994edbe4c2"
     },
     "B": {
-      "run": 49157743192,
-      "id": 16693649418,
+      "run": 49157738410,
+      "id": 16694842910,
       "commit": "0a425bef48f09974271250e091bb873eb516deab",
       "branch": "opt/fastsh-omp-essential",
-      "zipsha": "c0bc1f7093d3d4ecd6912216807c94e2d90273f7a549614b45ed6bba15cd4a6f",
-      "binsha": "b5034d7131b72c37435f0e4df340ec240c2d201fc352e49e7f240a006cf77148",
-      "tarsha": "a4023a551d393ef4c6e3f3c961bd55991e9a6c3daae915e4099ba3d20396ed0b"
+      "zipsha": "6480838e05cf5d303d5340b4202363f5823267074e6a15e968479fea8021b402",
+      "binsha": "f22d0ab2fd4c6950cc911337155a06e463227b080967947f4f09c31f85178da4"
     }
   }
 }
@@ -101,8 +99,8 @@ def acquire(side, base):
     run_id, tag = pin["run"], pin["id"]
     run = json.loads(gh_api(f"actions/runs/{run_id}"))
     if side == "B":
-        live = json.loads(gh_api("actions/jobs/151219139597"))
-        check(live["head_sha"]==pin["commit"] and live["name"]==NAME and live["run_id"]==run_id and live["conclusion"]=="success","incomplete Linux build")
+        live = json.loads(gh_api("actions/jobs/151219123274"))
+        check(live["head_sha"]==pin["commit"] and live["name"]=="Build Windows ARM64 Standalone" and live["run_id"]==run_id and live["conclusion"]=="success","incomplete Windows ARM64 build")
     check(run["head_sha"] == pin["commit"] and (run["conclusion"] == "success" or (side=="B" and run["status"]=="in_progress"))
           and run["head_branch"] == pin["branch"], "unexpected build revision")
     item = json.loads(gh_api(f"actions/artifacts/{tag}"))
