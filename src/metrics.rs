@@ -2149,11 +2149,10 @@ fn split_unquoted_tokens(seg: &str) -> Vec<String> {
 /// Extracts up to 4 unique primary command verbs without preserving any arguments or paths.
 pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
 
     for seg in split_unquoted_commands(cmd) {
         if let Some(verb) = segment_primary_verb(&seg) {
-            if seen.insert(verb.clone()) {
+            if !out.contains(&verb) {
                 out.push(verb);
                 if out.len() >= 4 {
                     return out;
@@ -2364,7 +2363,6 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
 
 /// Returns the command verb of the final non-empty command segment in `cmd`, looking through
 /// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
-#[allow(dead_code)]
 fn last_command_verb(cmd: &str) -> Option<String> {
     split_unquoted_commands(cmd)
         .iter()
@@ -2376,8 +2374,10 @@ fn last_command_verb(cmd: &str) -> Option<String> {
 ///
 /// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
 /// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
-#[allow(dead_code)]
-pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+/// The display/telemetry list is lossy (deduplicated and capped at four entries).
+/// Only inspect the last syntactic verb on an otherwise ambiguous exit 1.
+/// A shell short-circuit can still skip the last segment; we do not record an execution trace.
+fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.timed_out {
         return true;
     }
@@ -2388,27 +2388,8 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
         && out.stderr.trim().is_empty()
         && matches!(
             last_command_verb(cmd).as_deref(),
-            Some("rg" | "grep" | "diff" | "test" | "[")
+            Some("rg" | "grep" | "diff" | "test")
         )
-    {
-        return false;
-    }
-    true
-}
-
-/// Ops-derived variant of `is_command_failure` for callers that already ran the
-/// tokenizer via `extract_primary_ops`: avoids a second full command rescan on
-/// the exit-1 path. Uses the last extracted primary op as the final verb.
-fn is_command_failure_from_ops(out: &RunOutput, ops: &[String]) -> bool {
-    if out.timed_out {
-        return true;
-    }
-    if out.exit_code == 0 {
-        return false;
-    }
-    if out.exit_code == 1
-        && out.stderr.trim().is_empty()
-        && matches!(ops.last().map(String::as_str), Some("rg" | "grep" | "diff" | "test"))
     {
         return false;
     }
@@ -2431,7 +2412,7 @@ pub fn build_run_event(
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
     let slowest_op = select_primary_op(&ops, out.used_external);
-    let failed = is_command_failure_from_ops(out, &ops);
+    let failed = is_command_failure(cmd, out);
     let mut ext = ExternalSummary::default();
     ext.record(cmd, out);
     MetricEvent {
@@ -2477,7 +2458,6 @@ pub fn build_batch_event(
         .any(|j| !j.after.is_empty() || !j.after_any.is_empty());
 
     let mut ops = Vec::new();
-    let mut seen_ops = HashSet::new();
     let mut builtin = 0u32;
     let mut external = 0u32;
     let mut ext = ExternalSummary::default();
@@ -2495,7 +2475,7 @@ pub fn build_batch_event(
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
         let job_ops = extract_primary_ops(&job.cmd);
         for op in &job_ops {
-            if seen_ops.insert(op.clone()) && ops.len() < 4 {
+            if ops.len() < 4 && !ops.contains(op) {
                 ops.push(op.clone());
             }
         }
@@ -2507,7 +2487,7 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = is_command_failure_from_ops(o, &job_ops);
+                let is_fail = is_command_failure(&job.cmd, o);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -5293,6 +5273,68 @@ mod tests {
         assert!(!is_command_failure("rg needle src\n# trailing comment", &no_match));
         assert!(!is_command_failure("[[ -f missing ]]", &no_match));
         assert!(is_command_failure("timeout 30 cargo test", &no_match));
+    }
+
+    #[test]
+    fn compound_exit_one_uses_final_verb_without_widening_metrics() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 0,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let exit_one = mk_run_out("", true, 1, 0, 0);
+        let cases: &[(&str, &[&str], u32)] = &[
+            ("rg a src && cargo test && rg b src", &["rg", "cargo"], 0),
+            ("python a.py && rg foo && python b.py", &["python", "rg"], 1),
+            ("tool_a && rg foo && tool_b", &["cmd", "rg"], 1),
+            ("echo a; git status; cat f; cargo test; grep x f", &["echo", "git", "cat", "cargo"], 0),
+            ("echo a; git status; cat f; grep x f; cargo test", &["echo", "git", "cat", "grep"], 1),
+            ("grep x f; git status; timeout 3 grep -q y f # done", &["grep", "git"], 0),
+            ("diff a b; cargo test; diff a c", &["diff", "cargo"], 0),
+            ("test -f a; pwd; [ -f b ]", &["test", "pwd"], 0),
+        ];
+        for &(cmd, ops, expected) in cases {
+            let event = build_run_event("cli", "run", cmd, None, &exit_one, &fmt);
+            assert_eq!(event.failed, expected, "{cmd}");
+            assert_eq!(event.ops, ops, "{cmd}");
+        }
+
+        let jobs: Vec<_> = cases.iter().map(|&(cmd, _, _)| BatchJob {
+            cmd: cmd.to_string(),
+            id: None,
+            cwd: None,
+            timeout_ms: None,
+            after: Vec::new(),
+            after_any: Vec::new(),
+        }).collect();
+        let batch = BatchOutput {
+            results: jobs.iter().map(|_| Ok(exit_one.clone())).collect(),
+            total_elapsed_ms: 8,
+        };
+        let event = build_batch_event("cli", "batch", &jobs, &batch, &fmt);
+        assert_eq!(event.failed, 3);
+        assert_eq!(event.ops, ["rg", "cargo", "python", "cmd"]);
+        assert_eq!(event.op_sig, hash_op_sig(&event.project, &jobs[1].cmd));
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("tool_a") && !json.contains("tool_b"));
+    }
+
+    #[test]
+    fn a_predicate_does_not_mask_timeouts_diagnostics_or_errors() {
+        let cmd = "rg x; cargo test; rg y";
+        let mut out = mk_run_out("", false, 1, 0, 0);
+        out.stderr = "  \n".into();
+        assert!(!is_command_failure(cmd, &out));
+        out.stderr = "missing file".into();
+        assert!(is_command_failure(cmd, &out));
+        out.stderr.clear();
+        out.exit_code = 2;
+        assert!(is_command_failure(cmd, &out));
+        out.exit_code = 0;
+        assert!(!is_command_failure(cmd, &out));
+        out.timed_out = true;
+        assert!(is_command_failure(cmd, &out));
     }
 
     #[test]
