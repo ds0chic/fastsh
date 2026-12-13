@@ -2611,16 +2611,6 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-                if paths_equal_ci(&sc, &tc) {
-                    err.push_str(&format!(
-                        "cp: '{src_raw}' and '{}' are the same file\n",
-                        target.display()
-                    ));
-                    code = 1;
-                    continue;
-                }
-            }
             let copy_res = copy_file_with_force(&src, &target, force, ctx);
             if copy_res.is_ok() && preserve {
                 if let Ok(src_meta) = fs::metadata(&src) {
@@ -2678,15 +2668,49 @@ fn directory_transfer_source(src: &Path, target: &Path, conflict: impl FnOnce() 
     Ok(canon_src)
 }
 
-fn check_copy_target(target: &Path) -> io::Result<()> {
+fn check_copy_target(target: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(target) {
         Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "refusing to write through destination symlink/junction",
         )),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
+}
+
+// Both top-level and recursive copies reach this guard before opening the
+// destination for writing. Distinct canonical paths may be hard links.
+fn check_distinct_copy(src: &Path, target: &Path) -> io::Result<()> {
+    let Some(meta) = check_copy_target(target)? else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let input = fs::metadata(src)?;
+        input.dev() == meta.dev() && input.ino() == meta.ino()
+    };
+    #[cfg(windows)]
+    let same = windows_move::same_file(src, target).unwrap_or_else(|_| {
+        // Retain the name-based check for providers without FileIdInfo.
+        // This fallback is not sufficient to authorize removal in mv.
+        match (canonicalize_clean(src), canonicalize_clean(target)) {
+            (Ok(a), Ok(b)) => paths_equal_ci(&a, &b),
+            _ => paths_equal_ci(src, target),
+        }
+    });
+    if same {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("source and '{}' are the same file", target.display()),
+        ));
+    }
+    Ok(())
 }
 
 // Never unlink the old destination to make a retry possible. Only a regular
@@ -2790,7 +2814,7 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
     static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
 
     check_transfer(ctx)?;
-    check_copy_target(dst)?;
+    let _ = check_copy_target(dst)?;
     // Only explicit file symlinks in cp may resolve to a regular source.
     // Never turn a move into a copy-and-delete of a link's target.
     let resolved;
@@ -2880,7 +2904,7 @@ fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Re
 }
 
 fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
-    check_copy_target(target)?;
+    check_distinct_copy(src, target)?;
     check_transfer(ctx)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
@@ -2937,7 +2961,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io:
     let root = ctx.root.as_deref();
     check_transfer(ctx)?;
     check_recursive_roots(src, dst, root)?;
-    check_copy_target(dst)?;
+    let _ = check_copy_target(dst)?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         check_transfer(ctx)?;
@@ -3167,6 +3191,36 @@ mod transfer_tests {
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
         assert_eq!(transfer_failure(&ctx, "mv", "three", &denied, &mut err), 1);
         assert!(err.ends_with("mv: three: access denied\n"));
+    }
+
+    #[tokio::test]
+    async fn copies_reject_hard_link_aliases_before_overwrite_including_recursive_force() {
+        let base = fixture("copy_alias");
+        let cwd = base.to_string_lossy();
+        let src = base.join("source/file");
+        let dst = base.join("out/source/file");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"original").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        for cmd in [
+            "cp source/file source/file",
+            "cp source/file out/source/file",
+            "cp -f source/file out/source/file",
+            "cp -r source out",
+            "cp -rf source out",
+        ] {
+            let result = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}");
+            assert!(result.stderr.contains("same file"), "{cmd}: {}", result.stderr);
+            assert_eq!(fs::read(&src).unwrap(), b"original");
+            assert_eq!(fs::read(&dst).unwrap(), b"original");
+        }
+        fs::write(&src, b"still linked").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"still linked");
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

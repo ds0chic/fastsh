@@ -1,5 +1,5 @@
-//! Win32 cross-volume moves: acquire permission and identify the copied file
-//! before publishing the destination. Never unlink a reopened pathname.
+//! Win32 copy identity and cross-volume moves: acquire permission and identify
+//! the copied file before publishing. Never unlink a reopened pathname.
 
 use std::fs::File;
 use std::io;
@@ -34,6 +34,15 @@ fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "missing source file identity"));
     }
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+/// For ordinary copies only, identity can be unavailable on some providers.
+/// Compare two live handles; do not substitute size, timestamps or a 64-bit ID.
+pub(super) fn same_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    let open = |path: &Path| File::options().access_mode(FILE_READ_ATTRIBUTES).open(path);
+    let input = open(src)?;
+    let output = open(dst)?;
+    Ok(identity(&input)? == identity(&output)?)
 }
 
 fn supports_posix_unlink(file: &File) -> io::Result<bool> {
