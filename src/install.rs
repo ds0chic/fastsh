@@ -1599,11 +1599,6 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
     hooks
 }
 
-#[allow(dead_code)]
-pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false, None, None)
-}
-
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
@@ -1653,8 +1648,8 @@ pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
     run_uninstall_with_paths(&homes, dry_run)
 }
 
-#[allow(dead_code)]
-pub fn run_install_with_paths(
+#[cfg(test)]
+fn run_install_with_paths(
     homes: &HomePaths,
     source_exe: &Path,
     dry_run: bool,
@@ -1663,8 +1658,8 @@ pub fn run_install_with_paths(
     run_install_filtered(homes, source_exe, dry_run, root, false, false, None)
 }
 
-#[allow(dead_code)]
-pub fn run_install_with_opts(
+#[cfg(test)]
+fn run_install_with_opts(
     homes: &HomePaths,
     source_exe: &Path,
     dry_run: bool,
@@ -1680,7 +1675,7 @@ pub fn agent_ids() -> Vec<&'static str> {
     AGENTS.iter().map(|a| a.id).collect()
 }
 
-/// [`run_install_with_opts`] limited to the agent ids in `only` (all agents when `None`):
+/// Limit installation to the agent ids in `only` (all agents when `None`).
 /// MCP configs, usage rules, and enforcement hooks of other agents are left untouched.
 pub fn run_install_filtered(
     homes: &HomePaths,
