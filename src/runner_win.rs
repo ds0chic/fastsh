@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -117,6 +117,15 @@ pub fn signal_event(handle: &OwnedHandle) {
             SetEvent(handle.raw());
         }
     }
+}
+
+fn abort_requested(flag: &AtomicBool, event: Option<&OwnedHandle>) -> bool {
+    // A zero-time probe neither waits nor resets our manual-reset event.
+    // Check before spawning and before classifying a deadline as a timeout.
+    flag.load(Ordering::Acquire)
+        || event.is_some_and(|ev| {
+            ev.is_valid() && unsafe { WaitForSingleObject(ev.raw(), 0) == WAIT_OBJECT_0 }
+        })
 }
 
 /// Gives this process a console exactly once when it has none (for example an
@@ -1643,7 +1652,7 @@ impl ManagedChild {
         let mut stdout_slot = self.stdout_slot.take().expect("stdout_slot");
         let mut stderr_slot = self.stderr_slot.take().expect("stderr_slot");
 
-        let cancelled = abort_flag.load(Ordering::Acquire);
+        let cancelled = abort_requested(abort_flag, abort_event);
         if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
@@ -1703,7 +1712,7 @@ impl ManagedChild {
                 break;
             }
 
-            let cancelled = abort_flag.load(Ordering::Acquire);
+            let cancelled = abort_requested(abort_flag, abort_event);
             if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
                 aborted = true;
                 timed_out = !cancelled;
@@ -1739,11 +1748,9 @@ impl ManagedChild {
                 .into_iter()
                 .flatten()
                 .min();
-            let wait_ms = match next_dl {
-                Some(dl) => compute_wait_ms(Some(dl), Instant::now()),
-                None if _abort_guard.is_some() => INFINITE,
-                None => 50,
-            };
+            let wait_ms = compute_wait_ms(next_dl, Instant::now());
+            // If wait registration failed, poll even with a distant deadline.
+            let wait_ms = if _abort_guard.is_some() { wait_ms } else { wait_ms.min(50) };
 
             let mut bytes_transferred: u32 = 0;
             let mut completion_key: usize = 0;
@@ -2089,7 +2096,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     stdout_sink: &mut PipeSink,
     stderr_sink: &mut PipeSink,
 ) -> Result<ChildOutcome, String> {
-    let cancelled = abort_flag.load(Ordering::Acquire);
+    let cancelled = abort_requested(abort_flag, abort_event);
     if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return Ok(ChildOutcome {
             exit_code: 124,
@@ -2501,6 +2508,26 @@ mod tests {
         utf8_sink.push("a日".as_bytes());
         assert!(utf8_sink.was_truncated());
         assert_eq!(utf8_sink.into_bytes(), b"a");
+    }
+
+    #[test]
+    fn signaled_event_alone_skips_spawn_and_wins_over_a_deadline() {
+        let flag = AtomicBool::new(false);
+        let event = create_manual_reset_event().unwrap();
+        assert!(!abort_requested(&flag, Some(&event)));
+        assert!(abort_requested(&AtomicBool::new(true), Some(&event)));
+        signal_event(&event);
+        for deadline in [None, Some(Instant::now())] {
+            let result = run_external::<std::io::Empty>(
+                Path::new(""), &[], &std::env::temp_dir(), &HashMap::new(), None,
+                deadline, &flag, Some(&event),
+            ).unwrap();
+            assert_eq!(result.exit_code, 124);
+            assert!(!result.timed_out);
+            assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        }
+        assert!(abort_requested(&flag, Some(&event)));
+        assert!(!flag.load(Ordering::Acquire));
     }
 
     #[test]
