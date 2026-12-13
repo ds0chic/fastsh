@@ -6,7 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -720,12 +720,9 @@ fn metrics_path_uncached() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("metrics.jsonl");
-        }
-    }
-    std::env::temp_dir().join("fastsh").join("metrics.jsonl")
+    crate::install::fastsh_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh"))
+        .join("metrics.jsonl")
 }
 
 pub fn record_event(event: &MetricEvent) {
@@ -931,6 +928,14 @@ fn ledger_lock_path(path: &Path) -> PathBuf {
     ))
 }
 
+fn ledger_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
     acquire_ledger_lock_with_timeout(path, exclusive, LEDGER_LOCK_TIMEOUT)
 }
@@ -946,8 +951,7 @@ fn acquire_ledger_lock_with_timeout(
         }
     }
     let lock_path = ledger_lock_path(path);
-    let file = OpenOptions::new()
-        .create(true)
+    let file = ledger_open_options()
         .read(true)
         .write(true)
         .truncate(false)
@@ -961,29 +965,37 @@ fn acquire_ledger_lock_with_timeout(
 }
 
 fn lock_handle(file: &File, exclusive: bool, timeout: Duration) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
-        let flags =
-            LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
         let deadline = Instant::now() + timeout;
         let mut backoff_ms = 2u64;
         loop {
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle() as HANDLE,
-                    flags,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut ov,
-                )
+            #[cfg(windows)]
+            let locked = {
+                let flags =
+                    LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                unsafe {
+                    LockFileEx(file.as_raw_handle() as HANDLE, flags, 0, u32::MAX, u32::MAX, &mut ov) != 0
+                }
             };
-            if ok != 0 {
+            #[cfg(unix)]
+            let locked = {
+                use std::os::fd::AsRawFd;
+                let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+                // The guard owns this fd. Closing it releases the advisory lock.
+                unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
+            };
+            if locked {
                 return true;
             }
             let err = std::io::Error::last_os_error();
+            #[cfg(windows)]
             if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return false;
+            }
+            #[cfg(unix)]
+            if !matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
                 return false;
             }
             let now = Instant::now();
@@ -996,7 +1008,7 @@ fn lock_handle(file: &File, exclusive: bool, timeout: Duration) -> bool {
             backoff_ms = (backoff_ms * 2).min(10);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (file, exclusive, timeout);
         true
@@ -1017,9 +1029,11 @@ fn unlock_handle(file: &File) {
             )
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = file;
+        use std::os::fd::AsRawFd;
+        // Unlike temporary ledger guards, the background writer keeps this file open.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -1030,7 +1044,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return;
     };
-    let opened = match OpenOptions::new().create(true).append(true).open(path) {
+    let opened = match ledger_open_options().append(true).open(path) {
         Ok(f) => Ok(f),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -1038,7 +1052,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            OpenOptions::new().create(true).append(true).open(path)
+            ledger_open_options().append(true).open(path)
         }
         Err(err) => Err(err),
     };
@@ -1124,6 +1138,13 @@ fn ledger_path_identity_matches(ledger: &File, path: &Path) -> bool {
             Err(_) => return false,
         }
     }
+    // File identity survives same-sized replacement even on coarse timestamps.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((ledger.metadata(), fs::metadata(path)), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(windows)]
     // Fallback: live metadata from both handles must agree.
     match (ledger.metadata(), fs::metadata(path)) {
         (Ok(a), Ok(b)) => {
@@ -1148,15 +1169,13 @@ impl WriterHandles {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let lock_file = OpenOptions::new()
-            .create(true)
+        let lock_file = ledger_open_options()
             .read(true)
             .write(true)
             .truncate(false)
             .open(ledger_lock_path(path))
             .ok()?;
-        let ledger = OpenOptions::new()
-            .create(true)
+        let ledger = ledger_open_options()
             .append(true)
             .open(path)
             .ok();
@@ -1172,7 +1191,7 @@ impl WriterHandles {
             return FlushOutcome::Written;
         }
         if self.ledger.is_none() {
-            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
         }
         let Some(_) = self.ledger.as_mut() else {
             return FlushOutcome::NotWritten;
@@ -1185,7 +1204,7 @@ impl WriterHandles {
         // onto the old file. Drop and reopen on mismatch or missing path.
         if !ledger_path_identity_matches(self.ledger.as_ref().expect("checked above"), &self.path)
         {
-            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
             if self.ledger.is_none() {
                 unlock_handle(&self.lock_file);
                 return FlushOutcome::NotWritten;
@@ -1206,7 +1225,7 @@ impl WriterHandles {
             // while the lock stays held on the lock file throughout.
             self.ledger = None;
             maybe_rotate_ledger(&self.path.clone());
-            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
         }
         unlock_handle(&self.lock_file);
         if write_err {
@@ -1562,7 +1581,9 @@ pub use crate::agents::normalize_client;
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars_os().filter_map(|(k, v)| {
+        Some((k.into_string().ok()?, v.into_string().ok()?))
+    }))
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1680,10 +1701,7 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
 pub fn sanitize_project(cwd: Option<&str>) -> String {
     static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let home = USER_HOME.get_or_init(|| {
-        std::env::var("USERPROFILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+        crate::install::user_home().and_then(|home| home.to_str().map(str::to_owned))
     });
     sanitize_project_with_home(cwd, home.as_deref())
 }
@@ -4627,7 +4645,7 @@ mod tests {
         assert!(crosses_rotate_boundary(64, 64));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn ledger_lock_times_out_promptly_when_contended_and_recovers_after_release() {
         let path = std::env::temp_dir().join(format!(
@@ -4695,6 +4713,11 @@ mod tests {
         let ev = build_run_event("cli", "run", "echo ok", Some("F:\\w\\projA"), &ok_out, &fmt);
         record_event_to_path(&path, &ev);
         assert_eq!(read_events_from_path(&path).len(), 1);
+        #[cfg(unix)]
+        for file in [&path, &lock_path] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert!(reset_metrics_at_path(&path).is_ok());
         assert!(read_events_from_path(&path).is_empty());
 

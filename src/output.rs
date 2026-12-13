@@ -158,7 +158,11 @@ fn save_temp_file_with_writer(
     for _ in 0..8 {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
         let save_path = temp_dir.join(format!("{prefix}-{pid}-{ms}-{seq}.txt"));
-        match OpenOptions::new().write(true).create_new(true).open(&save_path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&save_path) {
             Ok(f) => {
                 opened = Some((f, save_path));
                 break;
