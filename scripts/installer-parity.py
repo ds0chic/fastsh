@@ -90,8 +90,14 @@ def digest(data):
 
 
 def gh_api(path):
-    return subprocess.check_output(
-        ["gh", "api", "--allow-escape-sequences", f"repos/{REPO}/{path}"], timeout=120)
+    # Retry transient failures on read-only GitHub downloads, never a tool execution.
+    for attempt in range(4):
+        try:
+            return subprocess.check_output(
+                ["gh", "api", "--allow-escape-sequences", f"repos/{REPO}/{path}"], timeout=120)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            if attempt==3: raise
+            time.sleep(2**attempt)
 
 
 def acquire(side, base):
