@@ -26,6 +26,86 @@ def record(message):
 
 
 PINS = {
+  "fastsh-linux-arm64": {
+    "A": {
+      "run": 49140607946,
+      "id": 16686744700,
+      "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
+      "branch": "release/fastsh-1.5.2",
+      "zipsha": "c8645b5d2701d02d67347270e70e021b42f59c33b248891d8569552fce207f4d",
+      "tarsha": "053ec8eb07275645e34cc0cd01b0efa56437a440cba36f149f7c6764baaecf4c",
+      "binsha": "a74d3632e66e48cb0af3d199bc7ba14b3a352c87da5b87fbb324ebb4ae76cd69"
+    },
+    "B": {
+      "run": 49157743192,
+      "id": 16694358788,
+      "commit": "0a425bef48f09974271250e091bb873eb516deab",
+      "branch": "opt/fastsh-omp-essential",
+      "zipsha": "dccfb3429a0f0a03841ed34c250204c9b5d8ca464b4b744a16d5d52b00bad7f8",
+      "binsha": "a28eaeeb68f04ebe9aa56067bf210564a5235c99d901cd42a6f6d85f7488552f",
+      "tarsha": "9d508d8c9a0fb906f5711d8e8777b71e9c7b898a9460ead89843c24d7ef2da8b"
+    }
+  },
+  "fastsh-linux-x86_64": {
+    "A": {
+      "run": 49140607946,
+      "id": 16686679515,
+      "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
+      "branch": "release/fastsh-1.5.2",
+      "zipsha": "56d2079f23c67d3da5c963474fa90cecff8af76ae9988f27776e6f0bcae4a39e",
+      "tarsha": "be4b1764c5027559e51fcebadfcf1934b0378c8d9436e76dbe2e46f285b867d7",
+      "binsha": "6e03cf16385f28f6d87c07cd638ff057dba7501f84aa0bff2ff96080d604ef3c"
+    },
+    "B": {
+      "run": 49157743192,
+      "id": 16693649418,
+      "commit": "0a425bef48f09974271250e091bb873eb516deab",
+      "branch": "opt/fastsh-omp-essential",
+      "zipsha": "c0bc1f7093d3d4ecd6912216807c94e2d90273f7a549614b45ed6bba15cd4a6f",
+      "binsha": "b5034d7131b72c37435f0e4df340ec240c2d201fc352e49e7f240a006cf77148",
+      "tarsha": "a4023a551d393ef4c6e3f3c961bd55991e9a6c3daae915e4099ba3d20396ed0b"
+    }
+  },
+  "fastsh-macos-arm64": {
+    "A": {
+      "run": 49140607946,
+      "id": 16688271367,
+      "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
+      "branch": "release/fastsh-1.5.2",
+      "zipsha": "21c51bfa76a988390985c34293261fce4d84af7d255f2fd815e72e43772936a5",
+      "tarsha": "0202429a58c789f32d2487ac788bb910e97c6ecf56db4e834856d2c6604a2def",
+      "binsha": "8783a134cd42b8ac955b4e66dc4466e3149dbdbd669caa7db1311ceec1d294da"
+    },
+    "B": {
+      "run": 49157743192,
+      "id": 16694962435,
+      "commit": "0a425bef48f09974271250e091bb873eb516deab",
+      "branch": "opt/fastsh-omp-essential",
+      "zipsha": "9cc1ec68e487598514da214fead7296ca379cd2c7241052c94505779ca1d9d2d",
+      "binsha": "35ae8082ae6718890757db9c6dfe9a2ed4a45359e3386820c03421e42e68b660",
+      "tarsha": "656b5af4ea0dc5372eedbf4a12ae9bbb7a9a24cef8029708afdcfec6b8adfe60"
+    }
+  },
+  "fastsh-macos-x86_64": {
+    "A": {
+      "run": 49140607946,
+      "id": 16686978852,
+      "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
+      "branch": "release/fastsh-1.5.2",
+      "zipsha": "23bd15846786c34b47fcf5798fdf98c8d9513182a4b12c3d70f76edbccaae8af",
+      "tarsha": "c625c69a31af4bedc3dcf4473b13f1c7b597202db5b3ae687a9948f65ed29ec3",
+      "binsha": "f9e38491a5ae7481c305ff9ff4d0e87cc7e223a80792df2f7317406b8f328531"
+    },
+    "B": {
+      "run": 49157743192,
+      "id": 16696221018,
+      "commit": "0a425bef48f09974271250e091bb873eb516deab",
+      "branch": "opt/fastsh-omp-essential",
+      "zipsha": "c8367f488fa4f00fe733e1b74303487e9e17e89e4f7009bcca9d683803cbaab3",
+      "binsha": "aa162f50e6cab266b016b83f5995837b65cb67c6e1dde2c61c65fa8d9422a8af",
+      "tarsha": "3dbf9c9d7e9270d9abe6ed3facce58470df713eb2143460cf8063ca66be2cf04"
+    }
+  },
   "fastsh-windows-arm64": {
     "A": {
       "run": 49140605425,
@@ -42,6 +122,24 @@ PINS = {
       "branch": "opt/fastsh-omp-essential",
       "zipsha": "6480838e05cf5d303d5340b4202363f5823267074e6a15e968479fea8021b402",
       "binsha": "f22d0ab2fd4c6950cc911337155a06e463227b080967947f4f09c31f85178da4"
+    }
+  },
+  "fastsh-windows-amd64": {
+    "A": {
+      "run": 49140605425,
+      "id": 16687946337,
+      "commit": "11fcc73e6e4c413affd30eecf6e84201c24fa693",
+      "branch": "release/fastsh-1.5.2",
+      "zipsha": "9d3ff43d41d2f7627581607b84e83009214c20ef8a29d8e1c8bc283aac70b993",
+      "binsha": "a43fba4dd756c6a9cca97a7da1469f83b0911dad6c62f4acf9a6f6a275ca8985"
+    },
+    "B": {
+      "run": 49157738410,
+      "id": 16693879618,
+      "commit": "0a425bef48f09974271250e091bb873eb516deab",
+      "branch": "opt/fastsh-omp-essential",
+      "zipsha": "bfe072dfbede3e326cfb20a6c3132ecb997e61afcfe48340ef435721cc9311c1",
+      "binsha": "ad9ac180ab378aad14e88cd6f1b3258ec3051dc5c36ad691079ccf470ce061f2"
     }
   }
 }
@@ -104,10 +202,7 @@ def acquire(side, base):
     pin = PINS[NAME][side]
     run_id, tag = pin["run"], pin["id"]
     run = json.loads(gh_api(f"actions/runs/{run_id}"))
-    if side == "B":
-        live = json.loads(gh_api("actions/jobs/151219123274"))
-        check(live["head_sha"]==pin["commit"] and live["name"]=="Build Windows ARM64 Standalone" and live["run_id"]==run_id and live["conclusion"]=="success","incomplete Windows ARM64 build")
-    check(run["head_sha"] == pin["commit"] and (run["conclusion"] == "success" or (side=="B" and run["status"]=="in_progress"))
+    check(run["head_sha"] == pin["commit"] and run["conclusion"] == "success"
           and run["head_branch"] == pin["branch"], "unexpected build revision")
     item = json.loads(gh_api(f"actions/artifacts/{tag}"))
     check(item["name"] == NAME and not item["expired"]

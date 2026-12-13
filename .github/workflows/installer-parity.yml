@@ -1,4 +1,4 @@
-name: Preflight archived Windows ARM64 package and Oh My Pi client integration
+name: Verify archived fastsh packages and Oh My Pi client integration
 
 on:
   push:
@@ -17,8 +17,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: windows-latest
+            asset: fastsh-windows-amd64
           - os: windows-11-arm
             asset: fastsh-windows-arm64
+          - os: ubuntu-24.04
+            asset: fastsh-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: fastsh-linux-arm64
+          - os: macos-15-intel
+            asset: fastsh-macos-x86_64
+          - os: macos-15
+            asset: fastsh-macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
