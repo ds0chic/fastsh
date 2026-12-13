@@ -3068,11 +3068,37 @@ impl ShellCommand for TestBlockLocalsetCommand {
 
 const BG_ASYNC_GRACE_MS: u64 = 150;
 const BG_ABORT_GRACE_MS: u64 = 20;
-const WATCHDOG_GRACE_MS: u64 = 1000;
+const WATCHDOG_GRACE: Duration = Duration::from_secs(1);
 const WATCHDOG_STDERR_MARKER: &str =
     "[fastsh: watchdog fired — internal deadlock, worker thread leaked]\n";
 const WATCHDOG_HINT: &str =
     "command stalled an internal worker thread; please report an issue with the command";
+
+fn cancel_drain_deadline(now: Instant, watchdog: Option<Instant>) -> (Instant, AbortReason) {
+    let limit = now + WATCHDOG_GRACE;
+    match watchdog {
+        Some(original) if original <= limit => (original, AbortReason::Timeout),
+        _ => (limit, AbortReason::Cancelled),
+    }
+}
+
+fn watchdog_stderr(stats: &ExecStats, started: &AtomicBool) -> CapturedPipe {
+    // The blocking pool may be saturated. A job cancelled in the queue never
+    // owned a worker thread and is not evidence of a stalled LocalSet.
+    if !started.load(Ordering::Acquire) {
+        return CapturedPipe::default();
+    }
+    stats.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
+    CapturedPipe {
+        bytes: WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+        truncated: false,
+    }
+}
+
+fn final_timeout(stats: &ExecStats, watchdog_timed_out: Option<bool>) -> bool {
+    // A late cancellation cannot undo a timeout already observed by the worker.
+    stats.timed_out.load(Ordering::Acquire) || watchdog_timed_out == Some(true)
+}
 
 struct PwdCommand {
     ctx: ExecCtx,
@@ -4889,9 +4915,10 @@ impl DirectRun<'_> {
         let inline = fallback.is_none()
             && builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
         let deadline = self.timeout_ms.map(|ms| self.start + Duration::from_millis(ms));
+        let cancel = self.cancel.cloned();
         let execute = move |cwd: &Path, ctx: &ExecCtx| {
-            // A queued blocking task can start during its caller's drain grace.
-            if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            // The worker can leave the queue before its caller polls the signal.
+            if ctx.abort_before_start(cancel.as_ref(), deadline) {
                 return (124, String::new(), String::new());
             }
             if let Some((spec, dispatch)) = builtin {
@@ -5151,11 +5178,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let ctx_for_decode = ctx.clone();
 
     let cancel_outer = cancel.clone();
+    let started = Arc::new(AtomicBool::new(false));
+    let worker_started = Arc::clone(&started);
     let mut exec_handle = tokio::task::spawn_blocking(
         move || -> anyhow::Result<(i32, CapturedPipe, CapturedPipe)> {
             if ctx.abort_before_start(cancel.as_ref(), deadline) {
                 return Ok((124, CapturedPipe::default(), CapturedPipe::default()));
             }
+            worker_started.store(true, Ordering::Release);
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let mut custom_commands =
@@ -5263,15 +5293,15 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 
     // This watchdog is deliberately outside the LocalSet: a stalled worker
     // cannot poll its own deadline. Let normal cancellation and draining finish.
-    let grace = Duration::from_millis(WATCHDOG_GRACE_MS);
-    let watchdog = deadline.map(|dl| dl + grace);
+    let watchdog = deadline.map(|dl| dl + WATCHDOG_GRACE);
     let outcome = match race_task(&mut exec_handle, cancel_outer.as_ref(), watchdog).await {
         Err(AbortReason::Cancelled) => {
             // Wake native children even if the LocalSet is not currently polling.
             ctx_for_decode.request_abort(AbortReason::Cancelled);
-            tokio::time::timeout(grace, &mut exec_handle)
+            let (until, reason) = cancel_drain_deadline(Instant::now(), watchdog);
+            tokio::time::timeout_at(until.into(), &mut exec_handle)
                 .await
-                .map_err(|_| AbortReason::Cancelled)
+                .map_err(|_| reason)
         }
         other => other,
     };
@@ -5286,14 +5316,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 // A running blocking task remains cooperative; a queued one
                 // must not start after this watchdog has returned.
                 exec_handle.abort();
-                stats.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
                 (
                     124,
                     CapturedPipe::default(),
-                    CapturedPipe {
-                        bytes: WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
-                        truncated: false,
-                    },
+                    watchdog_stderr(&stats, &started),
                     Some(reason == AbortReason::Timeout),
                 )
             }
@@ -5358,7 +5384,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Acquire)),
+        timed_out: final_timeout(&stats, watchdog_timed_out),
         web_tag,
         hint,
         source_ref,
@@ -5562,15 +5588,80 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
-    fn compound_work_cancelled_or_expired_in_the_queue_does_not_run() {
+    fn cancellation_drain_never_extends_the_original_watchdog() {
+        let now = Instant::now();
+        let limit = now + WATCHDOG_GRACE;
+        let earlier = now + Duration::from_millis(15);
+        for watchdog in [now, earlier, limit] {
+            assert_eq!(
+                cancel_drain_deadline(now, Some(watchdog)),
+                (watchdog, AbortReason::Timeout)
+            );
+        }
+        for watchdog in [Some(limit + WATCHDOG_GRACE), None] {
+            assert_eq!(
+                cancel_drain_deadline(now, watchdog),
+                (limit, AbortReason::Cancelled)
+            );
+        }
+    }
+
+    #[test]
+    fn watchdog_only_reports_started_workers_and_never_clears_a_timeout() {
+        let stats = ExecStats::default();
+        let started = AtomicBool::new(false);
+        assert!(watchdog_stderr(&stats, &started).bytes.is_empty());
+        assert!(stats.meta.lock().hint.is_none());
+        assert!(!final_timeout(&stats, Some(false)));
+        assert!(final_timeout(&stats, Some(true)));
+
+        started.store(true, Ordering::Release);
+        stats.timed_out.store(true, Ordering::Release);
+        assert!(final_timeout(&stats, Some(false)));
+        assert!(final_timeout(&stats, None));
+        assert_eq!(
+            watchdog_stderr(&stats, &started).bytes,
+            WATCHDOG_STDERR_MARKER.as_bytes()
+        );
+        assert_eq!(stats.meta.lock().hint.as_deref(), Some(WATCHDOG_HINT));
+    }
+
+    #[tokio::test]
+    async fn expired_direct_instant_builtin_never_produces_output() {
+        let allowed = Arc::new(Vec::new());
+        let direct = DirectRun {
+            cwd: Path::new("."),
+            root: None,
+            allowed_read_files: &allowed,
+            ephemeral: false,
+            start: Instant::now() - Duration::from_millis(10),
+            timeout_ms: Some(1),
+            cancel: None,
+        };
+        let out = direct
+            .try_run(("echo".into(), vec!["late".into()]), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.exit_code, 124);
+        assert!(out.timed_out);
+        assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn direct_and_compound_work_cancelled_or_expired_in_the_queue_does_not_run() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .max_blocking_threads(4)
             .build()
             .unwrap();
         runtime.block_on(async {
-            for timeout in [None, Some(1)] {
-                // Occupy every worker until the compound command is actually queued.
+            for (cmd, timeout) in [
+                ("echo one; echo two", None),
+                ("echo one; echo two", Some(1)),
+                ("printf queued", None),
+            ] {
+                // Occupy every worker until the command is actually queued.
                 let mut gates = Vec::new();
                 for _ in 0..4 {
                     let (started, ready) = tokio::sync::oneshot::channel();
@@ -5584,7 +5675,7 @@ mod tests {
                 }
                 let cancel = CancelHandle::new();
                 let request = run_command_with_root_cancel(
-                    "echo one; echo two", None, timeout, None, Some(cancel.clone()),
+                    cmd, None, timeout, None, Some(cancel.clone()),
                 );
                 tokio::pin!(request);
                 assert!(futures::poll!(request.as_mut()).is_pending());
@@ -5593,6 +5684,12 @@ mod tests {
                 } else {
                     cancel.cancel();
                 }
+                // Let one worker process the queued job, then a barrier, before
+                // the caller can poll its cancellation future and set abort_flag.
+                let (release, worker) = gates.pop().unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
                 for (release, worker) in gates {
                     release.send(()).unwrap();
                     worker.await.unwrap();
