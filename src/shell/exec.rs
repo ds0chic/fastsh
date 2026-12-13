@@ -3074,9 +3074,12 @@ const WATCHDOG_STDERR_MARKER: &str =
 const WATCHDOG_HINT: &str =
     "command stalled an internal worker thread; please report an issue with the command";
 
-fn cancel_drain_deadline(now: Instant, watchdog: Option<Instant>) -> Instant {
+fn cancel_drain_deadline(now: Instant, watchdog: Option<Instant>) -> (Instant, AbortReason) {
     let limit = now + WATCHDOG_GRACE;
-    watchdog.map_or(limit, |original| original.min(limit))
+    match watchdog {
+        Some(original) if original <= limit => (original, AbortReason::Timeout),
+        _ => (limit, AbortReason::Cancelled),
+    }
 }
 
 fn watchdog_stderr(stats: &ExecStats, started: &AtomicBool) -> CapturedPipe {
@@ -5295,10 +5298,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         Err(AbortReason::Cancelled) => {
             // Wake native children even if the LocalSet is not currently polling.
             ctx_for_decode.request_abort(AbortReason::Cancelled);
-            let until = cancel_drain_deadline(Instant::now(), watchdog);
+            let (until, reason) = cancel_drain_deadline(Instant::now(), watchdog);
             tokio::time::timeout_at(until.into(), &mut exec_handle)
                 .await
-                .map_err(|_| AbortReason::Cancelled)
+                .map_err(|_| reason)
         }
         other => other,
     };
@@ -5588,11 +5591,19 @@ mod tests {
     fn cancellation_drain_never_extends_the_original_watchdog() {
         let now = Instant::now();
         let limit = now + WATCHDOG_GRACE;
-        let late = now + Duration::from_millis(15);
-        assert_eq!(cancel_drain_deadline(now, Some(late)), late);
-        assert_eq!(cancel_drain_deadline(now, Some(now)), now);
-        assert_eq!(cancel_drain_deadline(now, Some(limit + WATCHDOG_GRACE)), limit);
-        assert_eq!(cancel_drain_deadline(now, None), limit);
+        let earlier = now + Duration::from_millis(15);
+        for watchdog in [now, earlier, limit] {
+            assert_eq!(
+                cancel_drain_deadline(now, Some(watchdog)),
+                (watchdog, AbortReason::Timeout)
+            );
+        }
+        for watchdog in [Some(limit + WATCHDOG_GRACE), None] {
+            assert_eq!(
+                cancel_drain_deadline(now, watchdog),
+                (limit, AbortReason::Cancelled)
+            );
+        }
     }
 
     #[test]
