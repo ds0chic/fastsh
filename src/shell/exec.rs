@@ -4560,6 +4560,23 @@ const CANCEL_GRACE: Duration = Duration::from_millis(120);
 const TIMEOUT_GRACE: Duration = Duration::from_millis(200);
 
 impl ExecCtx {
+    // The caller can cancel while a blocking job is queued, or while the
+    // LocalSet prepares its pipes. Both checks must precede any command work.
+    fn abort_before_start(&self, cancel: Option<&CancelHandle>, deadline: Option<Instant>) -> bool {
+        if self.stats.abort_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let reason = if cancel.is_some_and(CancelHandle::is_cancelled) {
+            AbortReason::Cancelled
+        } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            AbortReason::Timeout
+        } else {
+            return false;
+        };
+        self.request_abort(reason);
+        true
+    }
+
     fn request_abort(&self, reason: AbortReason) {
         // Publish the cause before waking the blocking runner and its pipe sinks.
         if reason == AbortReason::Timeout {
@@ -4611,12 +4628,20 @@ async fn race_task<F: std::future::Future>(
 
 /// Foreground completion starts a short grace period for asynchronous helpers.
 /// Keep polling the shell after reaping them; a real user abort can still win.
-async fn wait_for_shell(
-    command: impl std::future::Future<Output = i32>,
+async fn wait_for_shell<F: std::future::Future<Output = i32>>(
+    start: impl FnOnce() -> F,
     foreground: Option<&FgAsyncTracker>,
     ctx: &ExecCtx,
     kill: &KillSignal,
+    cancel: Option<&CancelHandle>,
+    deadline: Option<Instant>,
 ) -> (i32, bool) {
+    // race_task polls a ready result first. Check on this first poll only:
+    // never start a stale command, but keep that priority for completed work.
+    if ctx.abort_before_start(cancel, deadline) {
+        return (124, false);
+    }
+    let command = start();
     let Some(tracker) = foreground else {
         return (command.await, false);
     };
@@ -5128,6 +5153,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let cancel_outer = cancel.clone();
     let mut exec_handle = tokio::task::spawn_blocking(
         move || -> anyhow::Result<(i32, CapturedPipe, CapturedPipe)> {
+            if ctx.abort_before_start(cancel.as_ref(), deadline) {
+                return Ok((124, CapturedPipe::default(), CapturedPipe::default()));
+            }
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let mut custom_commands =
@@ -5176,10 +5204,12 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 // writers it still holds) before awaiting the pipe readers.
                 let (raw_exit_code, reaped) = {
                     let command = wait_for_shell(
-                        execute_with_pipes(list, state, stdin, stdout_w, stderr_w),
+                        || execute_with_pipes(list, state, stdin, stdout_w, stderr_w),
                         fg_tracker.as_deref(),
                         &ctx,
                         &kill_signal,
+                        cancel.as_ref(),
+                        deadline,
                     );
                     tokio::pin!(command);
                     match race_task(&mut command, cancel.as_ref(), deadline).await {
@@ -5236,9 +5266,13 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let grace = Duration::from_millis(WATCHDOG_GRACE_MS);
     let watchdog = deadline.map(|dl| dl + grace);
     let outcome = match race_task(&mut exec_handle, cancel_outer.as_ref(), watchdog).await {
-        Err(AbortReason::Cancelled) => tokio::time::timeout(grace, &mut exec_handle)
-            .await
-            .map_err(|_| AbortReason::Cancelled),
+        Err(AbortReason::Cancelled) => {
+            // Wake native children even if the LocalSet is not currently polling.
+            ctx_for_decode.request_abort(AbortReason::Cancelled);
+            tokio::time::timeout(grace, &mut exec_handle)
+                .await
+                .map_err(|_| AbortReason::Cancelled)
+        }
         other => other,
     };
     let (exit_code, stdout_capture_result, stderr_capture_result, watchdog_timed_out) =
@@ -5249,8 +5283,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             }
             Err(reason) => {
                 ctx_for_decode.request_abort(reason);
+                // A running blocking task remains cooperative; a queued one
+                // must not start after this watchdog has returned.
+                exec_handle.abort();
                 stats.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
-                drop(exec_handle);
                 (
                     124,
                     CapturedPipe::default(),
@@ -5524,6 +5560,81 @@ pub(crate) fn dispatch_subcommand(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn compound_work_cancelled_or_expired_in_the_queue_does_not_run() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(4)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for timeout in [None, Some(1)] {
+                // Occupy every worker until the compound command is actually queued.
+                let mut gates = Vec::new();
+                for _ in 0..4 {
+                    let (started, ready) = tokio::sync::oneshot::channel();
+                    let (release, gate) = std::sync::mpsc::channel();
+                    let worker = tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        let _ = gate.recv_timeout(Duration::from_secs(5));
+                    });
+                    ready.await.unwrap();
+                    gates.push((release, worker));
+                }
+                let cancel = CancelHandle::new();
+                let request = run_command_with_root_cancel(
+                    "echo one; echo two", None, timeout, None, Some(cancel.clone()),
+                );
+                tokio::pin!(request);
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                if timeout.is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else {
+                    cancel.cancel();
+                }
+                for (release, worker) in gates {
+                    release.send(()).unwrap();
+                    worker.await.unwrap();
+                }
+                let out = request.await.unwrap();
+                assert_eq!(out.exit_code, 124);
+                assert_eq!(out.timed_out, timeout.is_some());
+                assert!(out.stdout.is_empty() && out.stderr.is_empty());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn cold_shell_checks_cancel_before_start_but_ready_work_keeps_priority() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let cancel = CancelHandle::new();
+        let kill = KillSignal::default();
+        let started = std::cell::Cell::new(false);
+        let shell = wait_for_shell(
+            || {
+                started.set(true);
+                std::future::ready(0)
+            },
+            None,
+            &ctx,
+            &kill,
+            Some(&cancel),
+            None,
+        );
+        cancel.cancel();
+        assert_eq!(shell.await, (124, false));
+        assert!(!started.get());
+        assert!(ctx.stats.abort_flag.load(Ordering::Acquire));
+        assert!(!ctx.stats.timed_out.load(Ordering::Acquire));
+        let ready = race_task(std::future::ready(7), Some(&cancel), None).await;
+        assert_eq!(ready, Ok(7));
+    }
 
     #[tokio::test]
     async fn active_external_cancel_is_not_a_timeout() {
