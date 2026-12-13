@@ -751,17 +751,18 @@ enum CacheLookup {
     Miss,
 }
 
-fn insert_mem_cache(rt: &WebRuntime, key: String, ts: u64, entry: CachedRecord) {
-    insert_mem_cache_locked(rt, &mut rt.mem_cache.lock(), key, ts, entry);
+/// Serialize publication for each cache key without holding the global memory
+/// mutex during I/O. Bounded stripes may also serialize unrelated keys. These
+/// are process-local only: atomic file replacement and manifest validation
+/// still do not provide a transaction across files or multiple processes.
+fn cache_publish_guard(key: &str) -> parking_lot::MutexGuard<'static, ()> {
+    static STRIPES: [Mutex<()>; 64] = [const { parking_lot::const_mutex(()) }; 64];
+    let prefix = key.get(..2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+    STRIPES[usize::from(prefix) % STRIPES.len()].lock()
 }
 
-fn insert_mem_cache_locked(
-    rt: &WebRuntime,
-    mem: &mut HashMap<String, MemCacheEntry>,
-    key: String,
-    ts: u64,
-    entry: CachedRecord,
-) {
+fn insert_mem_cache(rt: &WebRuntime, key: String, ts: u64, entry: CachedRecord) {
+    let mut mem = rt.mem_cache.lock();
     let last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
     mem.insert(key, MemCacheEntry { ts, last_access, record: entry });
     let mut total_bytes: usize = mem.values().map(|e| e.record.approx_bytes()).sum();
@@ -774,14 +775,26 @@ fn insert_mem_cache_locked(
     }
 }
 
+fn fresh_mem_record(rt: &WebRuntime, key: &str) -> Option<CachedRecord> {
+    let mut mem = rt.mem_cache.lock();
+    let hit = mem.get_mut(key)?;
+    if now_unix_secs().saturating_sub(hit.ts) >= CACHE_TTL_SECS {
+        return None;
+    }
+    hit.last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
+    Some(hit.record.clone())
+}
+
 fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     let key = cache_key(url, raw);
-    let now = now_unix_secs();
-    if let Some(hit) = rt.mem_cache.lock().get_mut(&key) {
-        if now.saturating_sub(hit.ts) < CACHE_TTL_SECS {
-            hit.last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
-            return CacheLookup::Fresh(hit.record.clone());
-        }
+    if let Some(hit) = fresh_mem_record(rt, &key) {
+        return CacheLookup::Fresh(hit);
+    }
+    // Disk hits also publish into memory. A newer response may have landed
+    // while we waited for the key, including one that could not be persisted.
+    let _publish = cache_publish_guard(&key);
+    if let Some(hit) = fresh_mem_record(rt, &key) {
+        return CacheLookup::Fresh(hit);
     }
 
     // Best-effort cleanup of legacy `.cache` files
@@ -827,7 +840,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         display_body,
         structure,
     };
-    if now.saturating_sub(meta.cached_at_secs) < CACHE_TTL_SECS {
+    if now_unix_secs().saturating_sub(meta.cached_at_secs) < CACHE_TTL_SECS {
         insert_mem_cache(rt, key, meta.cached_at_secs, rec.clone());
         CacheLookup::Fresh(rec)
     } else {
@@ -962,7 +975,6 @@ fn write_cache(
     body: Arc<String>,
 ) -> CachedRecord {
     let key = cache_key(url, raw);
-    let now = now_unix_secs();
     let body_path = rt.cache_dir.join(format!("{key}.txt"));
     let (display_body, structure) = compute_cache_extras(raw, kind, final_url, is_link_hub, &body);
     let mut rec = CachedRecord {
@@ -977,27 +989,40 @@ fn write_cache(
         display_body,
         structure,
     };
+    let publish = cache_publish_guard(&key);
+    let now = now_unix_secs();
     rec.cache_path = write_disk_cache(&body_path, url, status, now, &rec);
+    // Publish even memory-only results before allowing a late 304 to run.
+    insert_mem_cache(rt, key.clone(), now, rec.clone());
+    drop(publish);
     if rec.cache_path.is_some() {
         let _ = fs::remove_file(body_path.with_extension("cache"));
         maybe_gc_web_cache(&rt.cache_dir, now, Some(&key));
     }
-    // Retain the fresh result even on read-only or full disks; callers use
-    // this same snapshot instead of looking up a potentially newer response.
-    insert_mem_cache(rt, key, now, rec.clone());
     rec
 }
 
 fn refresh_cache_meta_only(
     rt: &WebRuntime, url: &str, raw: bool, rec: &mut CachedRecord, new_etag: Option<String>,
 ) {
+    let key = cache_key(url, raw);
+    let _publish = cache_publish_guard(&key);
     let now = now_unix_secs();
+    // The validator came from an expired record. Check before touching the
+    // manifest: a newer 200 may be present only in memory after a failed write.
+    if rt.mem_cache.lock().get(&key).is_some_and(|hit| now.saturating_sub(hit.ts) < CACHE_TTL_SECS) {
+        rec.cache_path = None;
+        return;
+    }
     let mut superseded = false;
     // A 304 refresh must not invent sidecar lengths or pair a previous ETag
     // with a different response published while the request was in flight.
     rec.cache_path = rec.cache_path.take().filter(|path| {
         let Some(mut meta) = CacheMeta::read(path) else { return false };
-        if meta.etag != rec.etag || !meta.matches_body(url, &rec.body) {
+        if now.saturating_sub(meta.cached_at_secs) < CACHE_TTL_SECS
+            || meta.etag != rec.etag
+            || !meta.matches_body(url, &rec.body)
+        {
             superseded = true;
             return false;
         }
@@ -1015,14 +1040,7 @@ fn refresh_cache_meta_only(
         return;
     }
     rec.etag = new_etag.or(rec.etag.take());
-    let key = cache_key(url, raw);
-    let mut mem = rt.mem_cache.lock();
-    // A conditional request started from an expired snapshot. A fresh entry
-    // arrived later, even if its disk write failed. Check and insert atomically.
-    if mem.get(&key).is_some_and(|hit| now.saturating_sub(hit.ts) < CACHE_TTL_SECS) {
-        return;
-    }
-    insert_mem_cache_locked(rt, &mut mem, key, now, rec.clone());
+    insert_mem_cache(rt, key, now, rec.clone());
 }
 
 fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
@@ -4284,6 +4302,13 @@ mod tests {
         }
     }
 
+    fn expire_disk_snapshot(rt: &WebRuntime, path: &Path) {
+        let mut meta = CacheMeta::read(path).unwrap();
+        meta.cached_at_secs = 1;
+        meta.commit(path).unwrap();
+        rt.mem_cache.lock().clear();
+    }
+
     #[test]
     fn late_304_preserves_newer_body_and_etag_in_memory_and_on_disk() {
         let tmp = std::env::temp_dir().join(format!("fastsh_web_late304_{}", std::process::id()));
@@ -4293,23 +4318,71 @@ mod tests {
             &rt, url, url, false, 200, body.len(), "text", Some(tag.into()), None, false,
             Arc::new(body.to_owned()),
         );
-        for (body, tag, memory_only) in [("B", "v1", false), ("A", "v2", false), ("B", "v2", true)] {
+        for (body, tag, memory_only) in [
+            ("B", "v1", false), ("A", "v2", false), ("A", "v1", false), ("B", "v2", true),
+        ] {
             let mut old = publish("A", "v1");
-            publish(body, tag);
+            let newer = publish(body, tag);
+            let expired = !memory_only && (body != "A" || tag != "v1");
             if memory_only {
-                old.cache_path = None; // Exercise the lock guard without a disk comparison.
+                old.cache_path = None; // Exercise the memory guard without a disk comparison.
+            } else if expired {
+                // Even an expired manifest must still match both body and validator.
+                expire_disk_snapshot(&rt, newer.cache_path.as_deref().unwrap());
+            } else {
+                // A matching but freshly published manifest wins after memory eviction.
+                rt.mem_cache.lock().clear();
             }
             refresh_cache_meta_only(&rt, url, false, &mut old, Some("late".into()));
             assert!(old.cache_path.is_none());
             for _ in 0..2 {
-                let CacheLookup::Fresh(hit) = read_cache_status(&rt, url, false) else {
-                    panic!("lost the newer response");
+                let hit = match (read_cache_status(&rt, url, false), expired) {
+                    (CacheLookup::Fresh(rec), false) | (CacheLookup::Expired(rec), true) => rec,
+                    _ => panic!("lost the newer response or changed its freshness"),
                 };
                 assert_eq!(hit.body.as_str(), body);
                 assert_eq!(hit.etag.as_deref(), Some(tag));
                 rt.mem_cache.lock().clear();
             }
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn late_304_cannot_refresh_expired_disk_after_a_memory_only_200() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_late304_mem_{}", std::process::id()));
+        let rt = test_cache(tmp.clone());
+        let url = "https://cache.test/memory-only";
+        let publish = |value: &str| write_cache(
+            &rt, url, url, false, 200, value.len(), "text", Some(value.into()), None, false,
+            Arc::new(value.to_owned()),
+        );
+        let path = publish("A").cache_path.unwrap();
+        expire_disk_snapshot(&rt, &path);
+        let CacheLookup::Expired(mut old) = read_cache_status(&rt, url, false) else {
+            panic!("expected an expired snapshot for revalidation");
+        };
+
+        // Make only the 200 write fail, then restore the old disk snapshot.
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(publish("B").cache_path.is_none());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&saved, &path).unwrap();
+
+        refresh_cache_meta_only(&rt, url, false, &mut old, Some("late".into()));
+        assert!(old.cache_path.is_none());
+        let CacheLookup::Fresh(hit) = read_cache_status(&rt, url, false) else {
+            panic!("lost the memory-only 200");
+        };
+        assert_eq!(hit.body.as_str(), "B");
+        assert!(hit.cache_path.is_none());
+        rt.mem_cache.lock().clear();
+        let meta = CacheMeta::read(&path).unwrap();
+        assert_eq!(meta.cached_at_secs, 1);
+        assert_eq!(meta.etag.as_deref(), Some("A"));
+        assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Expired(_)));
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -4346,9 +4419,11 @@ mod tests {
                 continue;
             }
             // A 304 must not resurrect sidecars that only exist in memory.
+            expire_disk_snapshot(&rt, &path);
             refresh_cache_meta_only(&rt, url, false, &mut rec, None);
             assert_eq!(rec.cache_path.as_deref(), Some(path.as_path()));
             let meta = CacheMeta::read(&path).unwrap();
+            assert!(meta.cached_at_secs > 1);
             assert_eq!(meta.display_bytes > 0, blocked == "struct.json");
             assert_eq!(meta.struct_bytes, 0);
             rt.mem_cache.lock().clear();
@@ -4816,6 +4891,7 @@ mod tests {
         // An interrupted rewrite must not pair new bytes with the old ETag,
         // even if the canonical file still has the expected length.
         let mut old = hit;
+        expire_disk_snapshot(&rt, &path);
         fs::write(&path, "y".repeat(canonical.len())).unwrap();
         refresh_cache_meta_only(&rt, url, false, &mut old, None);
         assert!(old.cache_path.is_none());
