@@ -3371,6 +3371,40 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn multi_root_preloads_respect_sibling_prefixes_and_invalidation() {
+        let base = std::env::temp_dir().join(format!("fastsh_multi_preload_{}", std::process::id()));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("src-extra")).unwrap();
+        fs::write(base.join("src/file.txt"), b"NEEDLE\n").unwrap();
+        fs::write(base.join("src-extra/file.txt"), b"NEEDLE\n").unwrap();
+        fs::write(base.join("src-extra/raw.bin"), b"NEED\0E\n").unwrap();
+        fs::write(base.join("src/.ignore"), "ignored.txt\n").unwrap();
+        fs::write(base.join("src/ignored.txt"), b"NEEDLE\n").unwrap();
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+
+        // Equal-length edits must invalidate both the text and binary caches.
+        for (cmd, count) in [
+            ("rg --counts NEEDLE src src-extra", Some(2)),
+            ("rg --counts NEEDLE src-extra src", Some(2)),
+            ("rg --counts NEEDLE src", Some(1)),
+            ("printf 'BEFORE\\n' > src/file.txt", None),
+            ("rg --counts NEEDLE src src-extra", Some(1)),
+            ("printf 'NEEDLE\\n' > src-extra/raw.bin", None),
+            ("rg --counts NEEDLE src-extra src", Some(2)),
+            ("rg --counts NEEDLE src-extra", Some(2)),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            if let Some(n) = count {
+                assert_eq!(result.stdout.trim_end(), format!("NEEDLE\t{n}"), "{cmd}");
+            }
+        }
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn junction_root_combined_with_target_does_not_poison_trees() {

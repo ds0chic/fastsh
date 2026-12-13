@@ -45,6 +45,38 @@ type SharedCachedByteRecords = Arc<Mutex<Vec<CachedByteRecord>>>;
 type BinaryProbeRecord = (PathBuf, u64, u128);
 type SharedBinaryProbeRecords = Arc<Mutex<Vec<BinaryProbeRecord>>>;
 
+// Keep the content generations from *before* the walk with the watcher
+// that owns this root. A tree epoch alone does not cover in-place writes.
+struct MultiRootWalk<'a> {
+    root: &'a PathBuf,
+    watcher: Arc<DirWatcher>,
+    tree_epoch: u64,
+    content_epochs: (u64, u64),
+    entries: Vec<CachedFileEntry>,
+    bytes: Vec<CachedByteRecord>,
+    binaries: Vec<BinaryProbeRecord>,
+}
+
+impl MultiRootWalk<'_> {
+    fn store_preloads(&mut self, cache: &workspace_cache::WorkspaceCache) {
+        let (reset, mutation) = self.content_epochs;
+        // Both helpers recheck the original generations under each shard lock.
+        // Drop stale preloads rather than resnapshotting after a write.
+        cache.put_watched_walk_bytes_batch(
+            &self.watcher,
+            reset,
+            mutation,
+            std::mem::take(&mut self.bytes),
+        );
+        cache.put_watched_walk_binary_batch(
+            &self.watcher,
+            reset,
+            mutation,
+            std::mem::take(&mut self.binaries),
+        );
+    }
+}
+
 struct WalkPermit;
 impl WalkPermit {
     fn acquire() -> Self {
@@ -775,7 +807,7 @@ impl WorkspaceWalk {
         // therefore skip recording entirely; their output is unaffected
         // (dedup_paths below), and complete trees recorded by single-root
         // calls still serve the hot merge path.
-        let multi_tickets: Vec<(PathBuf, Arc<DirWatcher>, u64)> = if cache_active
+        let mut multi_tickets: Vec<MultiRootWalk<'_>> = if cache_active
             && cache_filters_ok
             && deduped_roots.len() > 1
             && !roots_prefix_related
@@ -784,10 +816,17 @@ impl WorkspaceWalk {
         {
             deduped_roots
                 .iter()
-                .filter_map(|r| {
-                    cache
-                        .begin_watched_walk(r)
-                        .map(|(dw, ep)| (r.clone(), dw, ep))
+                .filter_map(|root| {
+                    let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
+                    Some(MultiRootWalk {
+                        root,
+                        content_epochs: watcher.snapshot_epochs(),
+                        watcher,
+                        tree_epoch,
+                        entries: Vec::new(),
+                        bytes: Vec::new(),
+                        binaries: Vec::new(),
+                    })
                 })
                 .collect()
         } else {
@@ -803,11 +842,13 @@ impl WorkspaceWalk {
         let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
         let defer_override = lead_guard.is_some();
         let record_any_tree = record_tree || record_tree_multi;
-        let root_is_canonical = record_tree
-            && canonicalize_clean(&cfg.roots[0])
-                .is_ok_and(|c| workspace_cache::paths_equal_raw(&cfg.roots[0], &c));
-        let saw_reparse_dir = AtomicBool::new(false);
         let collect_small_bytes = cache_small_bytes && record_any_tree;
+        let roots_are_canonical = collect_small_bytes
+            && cfg.roots.iter().all(|root| {
+                canonicalize_clean(root).is_ok_and(|c| workspace_cache::paths_equal_raw(root, &c))
+            });
+        let check_multi = record_tree_multi && roots_are_canonical;
+        let saw_reparse = AtomicBool::new(false);
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -892,7 +933,7 @@ impl WorkspaceWalk {
                     shared_errs: errors.clone(),
                 };
                 let visit_ref = &visit;
-                let saw_reparse_ref = &saw_reparse_dir;
+                let saw_reparse_ref = &saw_reparse;
                 let base_root_w = base_root.clone();
                 let root_disp_ref = single_root_display.as_ref();
                 let dedup_ref = dedup_paths.clone();
@@ -930,10 +971,12 @@ impl WorkspaceWalk {
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-                    if record_any_tree && ((is_d && e.depth() > 0) || is_l) {
+                    if record_any_tree && ((is_d && e.depth() > 0) || is_l || (check_multi && is_f)) {
                         let is_reparse = is_l
                             || e.path_is_symlink()
-                            || e.metadata().is_ok_and(|m| {
+                            // Directory-entry metadata is already available from the Windows walk.
+                            // If uncertain, retain the validated multi-root fallback.
+                            || e.metadata().map_or(check_multi, |m| {
                                 #[cfg(windows)]
                                 {
                                     (m.file_attributes() & 0x0400) != 0
@@ -963,7 +1006,8 @@ impl WorkspaceWalk {
                     };
 
                     // Preserve files, symlinks, and non-root directories in the cached snapshot.
-                    let rel_from_base: Option<String> = if record_any_tree || root_disp_ref.is_some() {
+                    // Multi-root records get their relative path from the owning root below.
+                    let rel_from_base: Option<String> = if root_disp_ref.is_some() {
                         Some(if let Ok(r) = path.strip_prefix(&base_root_w) {
                             let s = r.to_string_lossy();
                             if s.is_empty() {
@@ -1036,7 +1080,8 @@ impl WorkspaceWalk {
                                         return None;
                                     }
                                     let arc_bytes = Arc::new(bytes);
-                                    if can_cache_entry {
+                                    // A short or growing read is not a stable text or binary sample.
+                                    if can_cache_entry && (!record_tree_multi || arc_bytes.len() as u64 == sz) {
                                         let sample = &arc_bytes[..arc_bytes.len().min(8192)];
                                         if workspace_cache::is_binary_sample(sample) {
                                             wf.local_binaries.push((path.to_path_buf(), sz, mt));
@@ -1123,7 +1168,7 @@ impl WorkspaceWalk {
                     &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                 );
                 let epoch_clean = dw.is_unchanged(reset_epoch_before, mutation_seq_before);
-                let can_fast_insert = root_is_canonical && !saw_reparse_dir.load(Ordering::Relaxed);
+                let can_fast_insert = roots_are_canonical && !saw_reparse.load(Ordering::Relaxed);
                 if can_fast_insert && epoch_clean {
                     cache.put_watched_walk_bytes_batch(
                         &dw,
@@ -1144,47 +1189,40 @@ impl WorkspaceWalk {
             }
         }
         if record_tree_multi && errs.is_empty() && !aborted {
-            // Bucket collected entries by longest matching deduped root,
-            // rewriting rel_path against the bucket root. Recording only
-            // reaches here for disjoint deduped roots. Any entry that cannot
-            // be bucketed makes the whole recording incomplete, so skip it
-            // rather than caching a partial tree.
+            // Roots are disjoint. Use component prefixes, not string prefixes
+            // (e.g. "src" cannot own a file under "src-extra").
+            let owner = |path: &Path| deduped_roots.iter().position(|r| path.starts_with(r));
             let all_entries =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut buckets: Vec<Vec<CachedFileEntry>> = vec![Vec::new(); deduped_roots.len()];
             let mut incomplete = false;
             for mut entry in all_entries {
-                let mut best: Option<usize> = None;
-                for (idx, r) in deduped_roots.iter().enumerate() {
-                    if entry.abs_path.starts_with(r)
-                        && best.is_none_or(|b| {
-                            r.as_os_str().len() > deduped_roots[b].as_os_str().len()
-                        })
-                    {
-                        best = Some(idx);
-                    }
+                let Some(idx) = owner(&entry.abs_path) else {
+                    // Never publish a partial tree from an ambiguous walk.
+                    incomplete = true;
+                    break;
+                };
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    incomplete = true;
+                    break;
                 }
-                match best {
-                    Some(idx) => {
-                        let root = &deduped_roots[idx];
-                        match entry.abs_path.strip_prefix(root) {
-                            Ok(rel) => {
-                                let rel_s = rel.to_string_lossy();
-                                entry.rel_path = if rel_s.is_empty() {
-                                    ".".to_string()
-                                } else {
-                                    rel_s.replace('\\', "/")
-                                };
-                                buckets[idx].push(entry);
-                            }
-                            Err(_) => incomplete = true,
-                        }
-                    }
-                    None => incomplete = true,
-                }
+                let ticket = &mut multi_tickets[idx];
+                let Ok(rel) = entry.abs_path.strip_prefix(ticket.root) else {
+                    incomplete = true;
+                    break;
+                };
+                entry.rel_path = if rel.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    rel.to_string_lossy().replace('\\', "/")
+                };
+                ticket.entries.push(entry);
             }
             if !incomplete {
-                for ((root, dw, epoch), entries) in multi_tickets.iter().zip(buckets) {
+                for ticket in &mut multi_tickets {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let root = ticket.root;
                     let skipped = Self::count_skipped_root(
                         std::slice::from_ref(root),
                         cfg.hidden,
@@ -1196,20 +1234,45 @@ impl WorkspaceWalk {
                         cfg.hidden,
                         cfg.no_ignore,
                         cfg.max_depth,
-                        entries,
+                        std::mem::take(&mut ticket.entries),
                         skipped,
-                        Some((dw.clone(), *epoch)),
+                        Some((ticket.watcher.clone(), ticket.tree_epoch)),
                     );
                 }
-                if cache_small_bytes {
+                if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                     let batch_bytes = std::mem::take(
                         &mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()),
                     );
                     let batch_bins = std::mem::take(
                         &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                     );
-                    cache.put_file_bytes_batch(batch_bytes);
-                    cache.put_binary_batch(batch_bins);
+                    if check_multi && !saw_reparse.load(Ordering::Relaxed) {
+                        for item in batch_bytes {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(idx) = owner(&item.0) {
+                                multi_tickets[idx].bytes.push(item);
+                            }
+                        }
+                        for item in batch_bins {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(idx) = owner(&item.0) {
+                                multi_tickets[idx].binaries.push(item);
+                            }
+                        }
+                        for ticket in &mut multi_tickets {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            ticket.store_preloads(cache);
+                        }
+                    } else {
+                        cache.put_file_bytes_batch(batch_bytes);
+                        cache.put_binary_batch(batch_bins);
+                    }
                 }
             }
         }
@@ -1218,7 +1281,7 @@ impl WorkspaceWalk {
         Ok(VisitOutcome {
             errors: errs,
             skipped_ignored,
-            aborted,
+            aborted: aborted || ctx.stats.abort_flag.load(Ordering::Relaxed),
         })
     }
 }
