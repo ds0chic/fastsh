@@ -490,14 +490,17 @@ fn escape_json_for_inline_script(raw_json: &str) -> String {
 
 fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let packs = load_custom_locales_from_dir(locales_dir);
-    let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
+    let raw_json = serde_json::to_string(&packs).expect("locale packs contain only string keys and values");
     let safe_json = escape_json_for_inline_script(&raw_json);
-    let savings_raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
-        .unwrap_or_else(|_| "null".to_string());
-    let safe_savings = escape_json_for_inline_script(&savings_raw);
+    static SAVINGS_JSON: OnceLock<String> = OnceLock::new();
+    let safe_savings = SAVINGS_JSON.get_or_init(|| {
+        let raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
+            .expect("static savings configuration is JSON");
+        escape_json_for_inline_script(&raw)
+    });
     UI_HTML_TEMPLATE
         .replace("__FASTSH_CSRF_TOKEN__", token)
-        .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
+        .replace("__FASTSH_SAVINGS_CONFIG__", safe_savings)
         .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
 }
 
@@ -876,9 +879,6 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let Ok(mut stream) = stream_res else {
             continue;
         };
-        if state.stop.load(Ordering::SeqCst) {
-            break;
-        }
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -1165,7 +1165,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                     write_response(stream, 200, "OK", "application/json", &json)
                 }
                 Err(e) => {
-                    let msg = format!("{{\"error\":\"{}\"}}", e);
+                    let msg = serde_json::json!({ "error": e.to_string() }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
                 }
             }
