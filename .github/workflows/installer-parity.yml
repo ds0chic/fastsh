@@ -1,0 +1,52 @@
+name: Verify archived fastsh packages and Oh My Pi client integration
+
+on:
+  push:
+    branches: [opt/fastsh-omp-checks-2bd1bc9937]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-smoke:
+    if: github.repository == 'ds0chic/fastsh' && github.ref == 'refs/heads/opt/fastsh-omp-checks-2bd1bc9937'
+    name: ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: fastsh-windows-amd64
+          - os: windows-11-arm
+            asset: fastsh-windows-arm64
+          - os: ubuntu-24.04
+            asset: fastsh-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: fastsh-linux-arm64
+          - os: macos-15-intel
+            asset: fastsh-macos-x86_64
+          - os: xcode-27
+            asset: fastsh-macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned artifacts and compare both binaries on a disposable corpus
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
+          "$py" -I -B -X utf8 -u scripts/installer-parity.py
+      - name: Retain native response hashes and exact artifact identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-${{ matrix.asset }}
+          if-no-files-found: error
+          path: native-parity.json
