@@ -17,7 +17,8 @@ use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
+    blocked_root_err, canonicalize_clean, canonicalize_with_missing_tail, check_path_within_clean_root,
+    check_path_within_root,
     is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -2233,7 +2234,7 @@ impl ShellCommand for GuardedCdCommand {
                     match oldpwd {
                         Some(old) if !old.is_empty() => {
                             print_dir = true;
-                            PathBuf::from(old)
+                            cwd.join(old)
                         }
                         _ => {
                             let _ = stderr.write_line("cd: OLDPWD not set");
@@ -2493,19 +2494,18 @@ const CP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("preserve", Some('p'), None),
 ];
 
-fn clear_readonly(path: &Path, mut perms: fs::Permissions) {
+fn clear_readonly(path: &Path, mut perms: fs::Permissions) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(perms.mode() | 0o200);
-        let _ = fs::set_permissions(path, perms);
     }
     #[cfg(not(unix))]
     {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
-        let _ = fs::set_permissions(path, perms);
     }
+    fs::set_permissions(path, perms)
 }
 
 pub(super) struct GuardedCpCommand {
@@ -2560,12 +2560,12 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         };
         let src_meta = fs::symlink_metadata(&src);
-        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
-        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
+        let dst_is_dir = dst.is_dir();
+        if wants_dir && !dst_is_dir && src_meta.is_ok() {
             let src_is_real_dir = src_meta
                 .as_ref()
                 .is_ok_and(|m| m.is_dir() && !is_reparse_or_symlink(m));
-            if dst_entry_exists || !src_is_real_dir {
+            if !src_is_real_dir || fs::symlink_metadata(&dst).is_ok() {
                 err.push_str(&format!(
                     "cp: cannot create regular file '{dst_raw}': Not a directory\n"
                 ));
@@ -2573,54 +2573,20 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         }
-        let target_cand = if dst.is_dir() {
-            match src.file_name() {
-                Some(n) => dst.join(n),
-                None => dst.clone(),
-            }
-        } else {
-            dst.clone()
-        };
-        let target = match ctx.root {
-            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
-                Ok(p) => p,
-                Err(msg) => {
-                    err.push_str(&format!("{msg}\n"));
-                    code = 1;
-                    continue;
-                }
-            },
-            None => target_cand,
-        };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
-            err.push_str(&format!("cp: {src_raw}: {e}\n"));
-            code = 1;
-            continue;
-        }
-        if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-            if paths_equal_ci(&sc, &tc) {
-                err.push_str(&format!(
-                    "cp: '{src_raw}' and '{}' are the same file\n",
-                    target.display()
-                ));
+        let target = match transfer_target(&src, &dst, dst_is_dir, ctx.root.as_deref()) {
+            Ok(path) => path,
+            Err(msg) => {
+                err.push_str(&format!("cp: {src_raw}: {msg}\n"));
                 code = 1;
                 continue;
             }
-        }
-        if src.is_dir() {
-            if let Ok(sc) = canonicalize_clean(&src) {
-                let tn =
-                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
-                    err.push_str(&format!("cp: cannot copy directory '{src_raw}' into itself\n"));
-                    code = 1;
-                    continue;
-                }
-            }
-        }
-        let res = if src.is_dir() {
+        };
+        let src_is_dir = src.is_dir();
+        let res = if src_is_dir {
             if recursive {
-                copy_dir_recursive(&src, &target, ctx.root.as_deref())
+                directory_transfer_source(&src, &target, || format!(
+                    "cannot copy directory '{src_raw}' into itself"
+                )).and_then(|_| copy_dir_recursive(&src, &target, ctx.root.as_deref(), false))
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2628,36 +2594,24 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            let copy_res = if let Ok(tmeta) = fs::symlink_metadata(&target) {
-                if is_reparse_or_symlink(&tmeta) {
-                    if let Some(r) = ctx.root.as_deref() {
-                        if check_path_within_clean_root(r, &target, PathAccess::Write).is_err() {
-                            Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()))
-                        } else {
-                            Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "refusing to write through destination symlink/junction",
-                            ))
-                        }
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "refusing to write through destination symlink/junction",
-                        ))
-                    }
-                } else {
-                    copy_file_with_force(&src, &target, force)
+            if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
+                if paths_equal_ci(&sc, &tc) {
+                    err.push_str(&format!(
+                        "cp: '{src_raw}' and '{}' are the same file\n",
+                        target.display()
+                    ));
+                    code = 1;
+                    continue;
                 }
-            } else {
-                copy_file_with_force(&src, &target, force)
-            };
+            }
+            let copy_res = copy_file_with_force(&src, &target, force, ctx.root.as_deref());
             if copy_res.is_ok() && preserve {
                 if let Ok(src_meta) = fs::metadata(&src) {
                     if let Ok(mtime) = src_meta.modified() {
                         if let Ok(tmeta) = fs::metadata(&target) {
                             let tperms = tmeta.permissions();
                             if tperms.readonly() {
-                                clear_readonly(&target, tperms);
+                                let _ = clear_readonly(&target, tperms);
                             }
                         }
                         if let Ok(f) = fs::File::options().write(true).open(&target) {
@@ -2669,34 +2623,106 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
             copy_res
         };
+        if res.is_ok() || recursive || !src_is_dir {
+            workspace_cache::global().invalidate_file_mutation(&target, true);
+        }
         if let Err(e) = res {
-            if recursive || !src.is_dir() {
-                workspace_cache::global().invalidate_file_mutation(&target, true);
-            }
             err.push_str(&format!("cp: {src_raw}: {e}\n"));
             code = 1;
-        } else {
-            workspace_cache::global().invalidate_file_mutation(&target, true);
         }
     }
     (code, String::new(), err)
 }
 
-fn copy_file_with_force(src: &Path, target: &Path, force: bool) -> io::Result<()> {
+// A write to a directory operand targets the source's basename. Check the
+// resulting path too, not just the directory originally supplied by the user.
+fn transfer_target(src: &Path, dst: &Path, dst_is_dir: bool, root: Option<&Path>) -> Result<PathBuf, String> {
+    let mut target = dst.to_path_buf();
+    if dst_is_dir {
+        if let Some(name) = src.file_name() {
+            target.push(name);
+        }
+    }
+    if let Some(root) = root {
+        target = check_path_within_clean_root(root, &target, PathAccess::Write)?;
+    }
+    validate_safe_write_path_components(&target, false).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn directory_transfer_source(src: &Path, target: &Path, conflict: impl FnOnce() -> String) -> io::Result<PathBuf> {
+    let canon_src = canonicalize_clean(src)?;
+    let canon_target = canonicalize_with_missing_tail(target)?;
+    if path_starts_with_ci(&canon_target, &canon_src) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, conflict()));
+    }
+    Ok(canon_src)
+}
+
+fn check_copy_target(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write through destination symlink/junction",
+        )),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+// Never unlink the old destination to make a retry possible. Only a regular
+// file may be replaced; restore its permissions if the operation fails.
+fn retry_replacement(target: &Path, initial: io::Error, retry: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) if m.is_file() && !is_reparse_or_symlink(&m) => m,
+        _ => return Err(initial),
+    };
+    let perms = meta.permissions();
+    if !perms.readonly() {
+        return retry();
+    }
+    clear_readonly(target, perms.clone())?;
+    if let Err(e) = retry() {
+        if let Err(restore) = fs::set_permissions(target, perms) {
+            return Err(io::Error::new(e.kind(), format!(
+                "{e}; could not restore permissions on '{}': {restore}", target.display()
+            )));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn copy_file_with_force(src: &Path, target: &Path, force: bool, root: Option<&Path>) -> io::Result<()> {
+    check_copy_target(target)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
         Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-            if let Ok(tmeta) = fs::symlink_metadata(target) {
-                if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
-                    let perms = tmeta.permissions();
-                    if perms.readonly() {
-                        clear_readonly(target, perms);
-                    }
-                    let _ = fs::remove_file(target);
-                    return fs::copy(src, target).map(|_| ());
-                }
+            let mut input = File::open(src)?;
+            let meta = input.metadata()?;
+            if !meta.is_file() {
+                return Err(e);
             }
-            Err(e)
+            retry_replacement(target, e, || {
+                let mut staged = crate::atomic_fs::SafeAtomicFile::create(target, root, false)?;
+                if io::copy(&mut input, &mut staged)? != meta.len() {
+                    return Err(io::Error::other("source size changed during copy"));
+                }
+                staged.flush()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode() & 0o777;
+                    staged.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
+                }
+                staged.commit()?;
+                Ok(())
+            })?;
+            #[cfg(windows)]
+            if meta.permissions().readonly() {
+                fs::set_permissions(target, meta.permissions())?;
+            }
+            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -2708,31 +2734,32 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
+fn check_copy_pair(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
         check_path_within_clean_root(r, src, PathAccess::Read)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
         check_path_within_clean_root(r, dst, PathAccess::Write)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
     }
-    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-        if is_reparse_or_symlink(&dst_meta) {
-            if let Some(r) = root {
-                if check_path_within_clean_root(r, dst, PathAccess::Write).is_err() {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
-                }
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing to write through destination symlink/junction",
-            ));
-        }
+    check_copy_target(dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>, moving: bool) -> io::Result<()> {
+    check_copy_pair(src, dst, root)?;
+    if moving {
+        // A cross-device move must not merge a partial tree into an existing one.
+        fs::create_dir(dst)?;
+    } else {
+        fs::create_dir_all(dst)?;
     }
-    fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path)?;
+        if moving && (is_reparse_or_symlink(&meta) || !(meta.is_dir() || meta.is_file())) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported,
+                "cannot move links or special files across devices"));
+        }
         if is_reparse_or_symlink(&meta) {
             if let Some(r) = root {
                 match canonicalize_clean(&entry_path) {
@@ -2745,31 +2772,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
             continue;
         }
         let out_path = dst.join(entry.file_name());
-        if let Some(r) = root {
-            check_path_within_clean_root(r, &entry_path, PathAccess::Read)
-                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-            check_path_within_clean_root(r, &out_path, PathAccess::Write)
-                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-        }
         if meta.is_dir() {
-            copy_dir_recursive(&entry_path, &out_path, root)?;
+            copy_dir_recursive(&entry_path, &out_path, root, moving)?;
         } else {
-            if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
-                if is_reparse_or_symlink(&out_meta) {
-                    if let Some(r) = root {
-                        if check_path_within_clean_root(r, &out_path, PathAccess::Write).is_err() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                blocked_root_err(),
-                            ));
-                        }
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "refusing to write through destination symlink/junction",
-                    ));
-                }
-            }
+            check_copy_pair(&entry_path, &out_path, root)?;
             fs::copy(&entry_path, &out_path)?;
         }
     }
@@ -2849,61 +2855,44 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         }
-        let src_meta = fs::symlink_metadata(&src);
-        let src_is_sym = src_meta
-            .as_ref()
-            .map(is_reparse_or_symlink)
-            .unwrap_or(false);
-        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
-        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
-            let src_is_real_dir =
-                src_meta.as_ref().is_ok_and(|m| m.is_dir()) && !src_is_sym;
-            if dst_entry_exists || !src_is_real_dir {
-                err.push_str(&format!(
-                    "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
-                ));
+        let src_meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            Err(e) => {
+                err.push_str(&format!("mv: {src_raw}: {e}\n"));
                 code = 1;
                 continue;
             }
-        }
-        let target_cand = if dst.is_dir() {
-            match src.file_name() {
-                Some(n) => dst.join(n),
-                None => dst.clone(),
-            }
-        } else {
-            dst.clone()
         };
-        let target = match ctx.root {
-            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
-                Ok(p) => p,
-                Err(msg) => {
-                    err.push_str(&format!("{msg}\n"));
-                    code = 1;
-                    continue;
-                }
-            },
-            None => target_cand,
-        };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
-            err.push_str(&format!("mv: {src_raw}: {e}\n"));
+        let src_is_sym = is_reparse_or_symlink(&src_meta);
+        let src_is_dir = src_meta.is_dir() && !src_is_sym;
+        let dst_is_dir = dst.is_dir();
+        if wants_dir && !dst_is_dir && (!src_is_dir || fs::symlink_metadata(&dst).is_ok()) {
+            err.push_str(&format!(
+                "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
+            ));
             code = 1;
             continue;
         }
-        if src.is_dir() && !src_is_sym {
-            if let Ok(sc) = canonicalize_clean(&src) {
-                let tn =
-                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
-                    err.push_str(&format!(
-                        "mv: cannot move '{src_raw}' into a subdirectory of itself\n"
-                    ));
+        let target = match transfer_target(&src, &dst, dst_is_dir, ctx.root.as_deref()) {
+            Ok(path) => path,
+            Err(msg) => {
+                err.push_str(&format!("mv: {src_raw}: {msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let canon_src = if src_is_dir {
+            match directory_transfer_source(&src, &target, || format!(
+                "cannot move '{src_raw}' into a subdirectory of itself"
+            )) {
+                Ok(path) => path,
+                Err(e) => {
+                    err.push_str(&format!("mv: {src_raw}: {e}\n"));
                     code = 1;
                     continue;
                 }
             }
-        }
-        let canon_src = if src_is_sym {
+        } else if src_is_sym {
             src.parent()
                 .and_then(|p| canonicalize_clean(p).ok())
                 .and_then(|cp| src.file_name().map(|n| cp.join(n)))
@@ -2916,46 +2905,38 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             .and_then(|p| canonicalize_clean(p).ok())
             .and_then(|cp| target.file_name().map(|n| cp.join(n)))
             .unwrap_or_else(|| normalize_lexical_components(&target));
-        if src.is_dir() && !src_is_sym {
+        if src_is_dir {
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        let rename_res = match fs::rename(&src, &target) {
-            Ok(()) => Ok(()),
+        let rename = || fs::rename(&src, &target);
+        let attempt = match rename() {
             Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-                if let Ok(tmeta) = fs::symlink_metadata(&target) {
-                    if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
-                        let perms = tmeta.permissions();
-                        if perms.readonly() {
-                            clear_readonly(&target, perms);
-                        }
-                        let _ = fs::remove_file(&target);
-                        fs::rename(&src, &target)
-                    } else {
-                        Err(e)
-                    }
+                retry_replacement(&target, e, rename)
+            }
+            result => result,
+        };
+        // Handle a cross-device result from either rename. Numeric error 17
+        // means something else on Unix. Never remove a source after a partial copy.
+        let result = match attempt {
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices && !src_is_sym => {
+                if src_is_dir {
+                    copy_dir_recursive(&src, &target, ctx.root.as_deref(), true)
+                        .and_then(|()| fs::remove_dir_all(&src))
+                } else if src_meta.is_file() {
+                    copy_file_with_force(&src, &target, force, ctx.root.as_deref())
+                        .and_then(|()| fs::remove_file(&src))
                 } else {
                     Err(e)
                 }
             }
-            Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
-                if src.is_dir() {
-                    copy_dir_recursive(&src, &target, ctx.root.as_deref())
-                        .and_then(|()| fs::remove_dir_all(&src))
-                } else {
-                    copy_file_with_force(&src, &target, force).and_then(|_| fs::remove_file(&src))
-                }
-            }
-            Err(e) => Err(e),
+            result => result,
         };
-        if let Err(e) = rename_res {
-            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
+        workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+        workspace_cache::global().invalidate_file_mutation(&canon_target, true);
+        if let Err(e) = result {
             err.push_str(&format!("mv: {src_raw}: {e}\n"));
             code = 1;
-        } else {
-            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
         }
     }
     (code, String::new(), err)
@@ -2964,5 +2945,72 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("fastsh_transfer_{name}_{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        canonicalize_clean(&path).unwrap()
+    }
+
+    #[test]
+    fn failed_replacement_preserves_destination_and_restores_permissions() {
+        let base = fixture("permissions");
+        let dst = base.join("destination.txt");
+        fs::write(&dst, b"original").unwrap();
+        let mut perms = fs::metadata(&dst).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dst, perms).unwrap();
+        let result = retry_replacement(&dst, io::ErrorKind::PermissionDenied.into(), || {
+            assert_eq!(fs::read(&dst)?, b"original");
+            Err(io::Error::other("interrupted write"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        let restored = fs::metadata(&dst).unwrap().permissions();
+        assert!(restored.readonly());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        clear_readonly(&dst, restored).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn planned_directories_use_their_existing_parent_without_creation() {
+        let base = fixture("destination");
+        let src = base.join("tree");
+        fs::create_dir(&src).unwrap();
+        let parent = base.join("other");
+        fs::create_dir(&parent).unwrap();
+        #[cfg(unix)]
+        let parent = {
+            let alias = base.join("alias");
+            std::os::unix::fs::symlink(&parent, &alias).unwrap();
+            alias
+        };
+        let planned = parent.join("future/nested");
+        assert_eq!(canonicalize_with_missing_tail(&planned).unwrap(), base.join("other/future/nested"));
+        assert_eq!(directory_transfer_source(&src, &planned, String::new).unwrap(), src);
+        assert!(!planned.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_copy_and_move_replace_regular_files_in_a_root() {
+        let base = fixture("regular");
+        let cwd = base.to_string_lossy();
+        fs::write(base.join("source.txt"), b"ready").unwrap();
+        fs::write(base.join("destination.txt"), b"before").unwrap();
+        for cmd in ["cp -f source.txt destination.txt", "mv -f source.txt destination.txt"] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(fs::read(base.join("destination.txt")).unwrap(), b"ready");
+        }
+        assert!(!base.join("source.txt").exists());
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
     }
 }

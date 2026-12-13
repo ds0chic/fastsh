@@ -446,60 +446,42 @@ pub(crate) fn check_path_within_clean_root(
         }
     }
 
-    // 2. Single-syscall canonicalization for existing targets.
-    match canonicalize_clean(&abs) {
-        Ok(canon) => {
-            if path_starts_with_ci(&canon, clean_root) {
-                return Ok(canon);
-            }
-            return Err(blocked_root_err());
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(blocked_root_err()),
-    }
-
-    // Reject dangling symlinks/junctions on Read/Write (fail closed).
-    if let Ok(meta) = fs::symlink_metadata(&abs) {
-        if is_reparse_or_symlink(&meta) {
-            return Err(blocked_root_err());
-        }
-    }
-
-    // 3. Target does not exist: walk up to the first existing ancestor, canonicalize it
-    // once, re-attach the missing suffix, and verify containment.
-    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    let clean_ancestor = loop {
-        let Some(name) = cur.file_name() else {
-            return Err(blocked_root_err());
-        };
-        missing_suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Err(blocked_root_err());
-        };
-        cur = parent;
-        match canonicalize_clean(cur) {
-            Ok(canon) => break canon,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Ok(meta) = fs::symlink_metadata(cur) {
-                    if is_reparse_or_symlink(&meta) {
-                        return Err(blocked_root_err());
-                    }
-                }
-            }
-            Err(_) => return Err(blocked_root_err()),
-        }
-    };
-
-    let mut rebuilt = clean_ancestor;
-    for seg in missing_suffix.into_iter().rev() {
-        rebuilt.push(seg);
-    }
-    let final_clean = normalize_lexical_components(&rebuilt);
-    if path_starts_with_ci(&final_clean, clean_root) {
-        Ok(final_clean)
+    let clean = canonicalize_with_missing_tail(&abs).map_err(|_| blocked_root_err())?;
+    if path_starts_with_ci(&clean, clean_root) {
+        Ok(clean)
     } else {
         Err(blocked_root_err())
+    }
+}
+
+/// Resolve the deepest existing ancestor before appending missing names. This
+/// is for new destinations, not for unlink (which must preserve the last link).
+pub(super) fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path;
+    loop {
+        match canonicalize_clean(current) {
+            Ok(mut resolved) => {
+                if current != path {
+                    let tail = path.strip_prefix(current).expect("current is a parent of path");
+                    resolved.push(tail);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A dangling link is an existing object, not a missing name.
+                // Do not fold a missing component followed by '..' into a real path.
+                if current.file_name().is_none() {
+                    return Err(e);
+                }
+                match fs::symlink_metadata(current) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                    Ok(_) => return Err(e),
+                }
+                current = current.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -623,8 +605,8 @@ fn resolve_cwd_target(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 /// exists with an unchanged mtime.
 type ResolvedCwdEntry = (PathBuf, std::time::SystemTime, std::time::SystemTime);
 
-static RESOLVED_CWD_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, ResolvedCwdEntry>>> =
-    std::sync::Mutex::new(None);
+static RESOLVED_CWD_CACHE: parking_lot::Mutex<Option<std::collections::HashMap<String, ResolvedCwdEntry>>> =
+    parking_lot::const_mutex(None);
 
 pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let abs = resolve_cwd_target(cwd)?;
@@ -632,20 +614,13 @@ pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let key_meta = fs::symlink_metadata(&abs).ok();
     let key_plain = key_meta.as_ref().is_some_and(|m| !is_reparse_or_symlink(m));
     if key_plain {
-        if let Ok(guard) = RESOLVED_CWD_CACHE.lock() {
-            if let Some(map) = guard.as_ref() {
-                if let Some((resolved, resolved_mtime, key_mtime)) = map.get(&key) {
-                    let key_fresh = key_meta
-                        .as_ref()
-                        .is_some_and(|m| m.modified().ok() == Some(*key_mtime));
-                    if key_fresh {
-                        if let Ok(meta) = fs::metadata(resolved) {
-                            if meta.is_dir() && meta.modified().ok() == Some(*resolved_mtime) {
-                                return Ok(resolved.clone());
-                            }
-                        }
-                    }
-                }
+        // Don't serialize filesystem I/O under the process-wide cache lock.
+        let cached = RESOLVED_CWD_CACHE.lock().as_ref().and_then(|map| map.get(&key).cloned());
+        if let Some((resolved, resolved_mtime, key_mtime)) = cached {
+            if key_meta.as_ref().is_some_and(|m| m.modified().ok() == Some(key_mtime))
+                && fs::metadata(&resolved).is_ok_and(|m| m.is_dir() && m.modified().ok() == Some(resolved_mtime))
+            {
+                return Ok(resolved);
             }
         }
     }
@@ -655,13 +630,12 @@ pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
                 let resolved_mtime = fs::metadata(&canon).and_then(|m| m.modified()).ok();
                 let key_mtime = key_meta.as_ref().and_then(|m| m.modified().ok());
                 if let (Some(resolved_mtime), Some(key_mtime)) = (resolved_mtime, key_mtime) {
-                    if let Ok(mut guard) = RESOLVED_CWD_CACHE.lock() {
-                        let map = guard.get_or_insert_with(std::collections::HashMap::new);
-                        if map.len() >= 32 {
-                            map.clear();
-                        }
-                        map.insert(key, (canon.clone(), resolved_mtime, key_mtime));
+                    let mut guard = RESOLVED_CWD_CACHE.lock();
+                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                    if map.len() >= 32 {
+                        map.clear();
                     }
+                    map.insert(key, (canon.clone(), resolved_mtime, key_mtime));
                 }
             }
             Ok(canon)
