@@ -1550,7 +1550,7 @@ impl WorkspaceCache {
             return fs::read(path).map(Arc::new);
         }
         let canon = canonical_key(path);
-        if is_symlink_or_reparse(&canon) {
+        if canon != path && is_symlink_or_reparse(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
         enum WalkLookup {
@@ -1607,10 +1607,7 @@ impl WorkspaceCache {
             return Ok(Arc::new(raw));
         }
         let bytes = Arc::new(raw);
-        if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
-            && bytes.len() as u64 == size
-            && !is_binary_sample(&bytes[..bytes.len().min(8192)])
-        {
+        if bytes.len() as u64 == size && !is_binary_sample(&bytes[..bytes.len().min(8192)]) {
             if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
                 if dw.is_unchanged(pre_reset, pre_mut) {
                     shard
