@@ -750,7 +750,7 @@ fn d_sleep(
     }
     let start = Instant::now();
     while start.elapsed() < total {
-        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
             return (124, String::new(), String::new());
         }
         let rem = total.saturating_sub(start.elapsed());
@@ -1175,7 +1175,6 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
                 ..Default::default()
             },
         ),
-        "jq" => (crate::builtins_code::JQ_SPECS, ParseOptions::default()),
         "iconv" => (crate::encoding::ICONV_SPECS, ParseOptions::default()),
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => {
             (crate::hash_ops::HASH_FLAGS, ParseOptions::default())
@@ -1264,41 +1263,43 @@ impl ShellCommand for OptOutBuiltinCommand {
             }
             .execute(context)
         } else {
-            let arg_strs = arg_strings(&context.args);
-            if let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) {
-                if resolve_safe_external_fallback(
-                    self.spec.name,
-                    context.state.cwd(),
-                    context.state.env_vars(),
-                    &self.ctx,
-                )
-                .is_some()
-                {
-                    let fallback_msg = format!(
-                        "[fastsh: {reason} — falling back to external '{}']",
-                        self.spec.name
-                    );
-                    let mut fallback_stderr = context.stderr.clone();
-                    let command_name = self.spec.name.to_string();
-                    let ctx = self.ctx.clone();
-                    let deadline = self.deadline;
-                    return async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = fallback_stderr.write_line(&fallback_msg);
-                        })
-                        .await;
-                        ExternalWinCommand {
-                            command_name,
-                            ctx,
-                            deadline,
-                        }
-                        .execute(context)
-                        .await
+            let name = self.spec.name;
+            if !is_unsupported_flag_fallback_allowed(name, &self.ctx) {
+                return self.builtin.execute(context);
+            }
+            let Some(reason) = check_unsupported_flag_for_fallback(name, &arg_strings(&context.args)) else {
+                return self.builtin.execute(context);
+            };
+            let builtin = self.builtin.clone();
+            let ctx = self.ctx.clone();
+            let deadline = self.deadline;
+            async move {
+                // Resolve on a blocking worker and reuse that exact executable.
+                // If unavailable, leave stdin untouched for the builtin.
+                let cwd = context.state.cwd().clone();
+                let env = context.state.env_vars().clone();
+                let lookup_ctx = ctx.clone();
+                let mut stderr = context.stderr.clone();
+                let lookup = tokio::task::spawn_blocking(move || {
+                    let exe = resolve_safe_external_fallback(name, &cwd, &env, &lookup_ctx)?;
+                    let _ = stderr.write_line(&format!(
+                        "[fastsh: {reason} — falling back to external '{name}']"
+                    ));
+                    Some(exe)
+                });
+                match lookup.await {
+                    Ok(Some(exe)) => ExternalWinCommand {
+                        command_name: name.to_string(),
+                        ctx,
+                        deadline,
                     }
-                    .boxed_local();
+                    .execute_resolved(context, Some(exe))
+                    .await,
+                    Ok(None) => builtin.execute(context).await,
+                    Err(_) => ExecuteResult::from_exit_code(1),
                 }
             }
-            self.builtin.execute(context)
+            .boxed_local()
         }
     }
 }
@@ -4240,6 +4241,16 @@ impl std::io::Write for PipeWriteAdapter {
 
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.execute_resolved(context, None)
+    }
+}
+
+impl ExternalWinCommand {
+    fn execute_resolved(
+        &self,
+        context: ShellCommandContext,
+        resolved: Option<PathBuf>,
+    ) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
         self.ctx.record_fallback_from_env(context.state.env_vars());
         let command_name = self.command_name.clone();
@@ -4262,10 +4273,11 @@ impl ShellCommand for ExternalWinCommand {
             let stdout = context.stdout;
             let mut stderr = context.stderr;
 
-            let stats_for_ext = ctx.stats.clone();
-            let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let exe = match resolved.map_or_else(
+                    || runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
+                    Ok,
+                ) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
@@ -4273,7 +4285,7 @@ impl ShellCommand for ExternalWinCommand {
                     }
                 };
                 let forward = |out: ShellPipeWriter| {
-                    let stats = stats_for_ext.clone();
+                    let stats = ctx.stats.clone();
                     ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
                         stats.abort_flag.load(Ordering::Acquire)
                             || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -4288,8 +4300,8 @@ impl ShellCommand for ExternalWinCommand {
                     &env,
                     stdin_opt,
                     deadline,
-                    &stats_for_ext.abort_flag,
-                    abort_ev.as_deref(),
+                    &ctx.stats.abort_flag,
+                    ctx.abort_event.as_deref(),
                     &mut out_sink,
                     &mut err_sink,
                 );
@@ -4299,14 +4311,7 @@ impl ShellCommand for ExternalWinCommand {
                 }
                 match res {
                     Ok(ext) => {
-                        if ext.reaped_helpers > 0 {
-                            stats_for_ext
-                                .reaped_helpers
-                                .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                        }
-                        if ext.timed_out {
-                            stats_for_ext.timed_out.store(true, Ordering::Relaxed);
-                        }
+                        ctx.record_child(ext.reaped_helpers, ext.timed_out);
                         let written = out_sink.finish().and(err_sink.finish());
                         match written {
                             Ok(()) => ext.exit_code,
@@ -4435,7 +4440,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
 
 #[cfg(test)]
 thread_local! {
-    /// Counts commands claimed by `try_direct_builtin`. Thread-local because
+    /// Counts commands claimed by direct dispatch. Thread-local because
     /// `#[tokio::test]` defaults to a current-thread runtime, so the test body
     /// and the dispatch run on the same thread while parallel tests stay isolated.
     static DIRECT_BUILTIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4498,7 +4503,7 @@ fn direct_run_output(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: stats.timed_out.load(Ordering::Relaxed),
+        timed_out: stats.timed_out.load(Ordering::Acquire),
         web_tag,
         hint,
         source_ref,
@@ -4545,185 +4550,161 @@ fn is_reserved_shell_command(lower: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_direct_external(
-    simple: &(String, Vec<String>),
-    cwd: &Path,
-    root: Option<&Path>,
-    ephemeral: bool,
-    start: Instant,
-    timeout_ms: Option<u64>,
-    cancel: Option<&CancelHandle>,
-) -> anyhow::Result<Option<RunOutput>> {
-    let (name, args) = simple;
-    if name.is_empty() {
-        return Ok(None);
-    }
-    let lower = name.to_ascii_lowercase();
-    if is_reserved_shell_command(&lower) || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
-        return Ok(None);
-    }
-    if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
-            return Ok(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbortReason {
+    Cancelled,
+    Timeout,
+}
+
+const CANCEL_GRACE: Duration = Duration::from_millis(120);
+const TIMEOUT_GRACE: Duration = Duration::from_millis(200);
+
+impl ExecCtx {
+    fn request_abort(&self, reason: AbortReason) {
+        // Publish the cause before waking the blocking runner and its pipe sinks.
+        if reason == AbortReason::Timeout {
+            self.stats.timed_out.store(true, Ordering::Release);
+        }
+        self.stats.abort_flag.store(true, Ordering::Release);
+        if let Some(event) = &self.abort_event {
+            runner_win::signal_event(event);
         }
     }
-    // Preserve live FASTSH_NO_BUILTIN propagation to nested child processes.
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        return Ok(None);
-    }
 
-    let stats = Arc::new(ExecStats::default());
-    stats.used_external.store(true, Ordering::Relaxed);
-    #[cfg(test)]
-    DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
-
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
+    fn record_child(&self, reaped_helpers: usize, timed_out: bool) {
+        if reaped_helpers != 0 {
+            self.stats.reaped_helpers.fetch_add(reaped_helpers, Ordering::Relaxed);
+        }
+        if timed_out {
+            self.stats.timed_out.store(true, Ordering::Release);
+        }
     }
-    if timeout_ms == Some(0) {
-        stats.timed_out.store(true, Ordering::Release);
-        stats.abort_flag.store(true, Ordering::Release);
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
+}
 
-    let watch = cancel.is_some() || timeout_ms.is_some();
-    let abort_event = if watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
+/// A ready result wins; otherwise prefer client cancellation to a simultaneous
+/// deadline. The caller retains the pinned task so it can drain or detach it.
+async fn race_task<F: std::future::Future>(
+    task: F,
+    cancel: Option<&CancelHandle>,
+    deadline: Option<Instant>,
+) -> Result<F::Output, AbortReason> {
+    if cancel.is_none() && deadline.is_none() {
+        return Ok(task.await);
+    }
+    tokio::select! {
+        biased;
+        result = task => Ok(result),
+        _ = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err(AbortReason::Cancelled),
+        _ = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                None => std::future::pending().await,
+            }
+        } => Err(AbortReason::Timeout),
+    }
+}
+
+/// Foreground completion starts a short grace period for asynchronous helpers.
+/// Keep polling the shell after reaping them; a real user abort can still win.
+async fn wait_for_shell(
+    command: impl std::future::Future<Output = i32>,
+    foreground: Option<&FgAsyncTracker>,
+    ctx: &ExecCtx,
+    kill: &KillSignal,
+) -> (i32, bool) {
+    let Some(tracker) = foreground else {
+        return (command.await, false);
     };
-    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-    let name_owned = name.clone();
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let cwd_owned = cwd.to_path_buf();
-    let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
-    let stats_for_ext = stats.clone();
-    let abort_ev_for_ext = abort_event.clone();
-    let proc_env = runner_win::cached_process_env_ref();
+    let grace = async {
+        let ms = tokio::select! {
+            _ = tracker.done_notify.notified() => BG_ASYNC_GRACE_MS,
+            _ = kill.wait_aborted() => BG_ABORT_GRACE_MS,
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    };
+    tokio::pin!(command);
+    tokio::select! {
+        biased;
+        code = &mut command => (code, false),
+        _ = grace => {
+            ctx.request_abort(AbortReason::Cancelled);
+            kill.send(SignalKind::SIGKILL);
+            (command.await, true)
+        }
+    }
+}
 
-    let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
-            Ok(p) => p,
+/// Direct commands and allowed builtin fallbacks share one blocking launch and
+/// one absolute deadline. A missing fallback retains the original parse error.
+fn run_direct_external(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    deadline: Option<Instant>,
+    fallback: Option<String>,
+) -> (i32, String, String) {
+    let env = runner_win::cached_process_env_ref();
+    let exe = if let Some(reason) = &fallback {
+        let Some(exe) = resolve_safe_external_fallback(name, cwd, env, ctx) else {
+            return (2, String::new(), format!("{reason}\n"));
+        };
+        ctx.stats.used_builtin.store(false, Ordering::Relaxed);
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+        exe
+    } else {
+        match runner_win::resolve_executable(OsStr::new(name), cwd, env) {
+            Ok(exe) => exe,
             Err(msg) => {
                 let code = if msg.contains("command not found") { 127 } else { 1 };
                 return (code, String::new(), format!("{msg}\n"));
             }
-        };
-        let res = runner_win::run_external::<std::io::Empty>(
-            &exe,
-            &os_args,
-            &cwd_owned,
-            proc_env,
-            None,
-            deadline,
-            &stats_for_ext.abort_flag,
-            abort_ev_for_ext.as_deref(),
-        );
-        if !is_readonly_external(&name_owned, &os_args) {
-            workspace_cache::global().invalidate_tree_external(&inv_root);
-        }
-        match res {
-            Ok(ext) => {
-                stats_for_ext.record_truncation(ext.truncated);
-                if ext.reaped_helpers > 0 {
-                    stats_for_ext
-                        .reaped_helpers
-                        .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                }
-                if ext.timed_out {
-                    stats_for_ext.timed_out.store(true, Ordering::Relaxed);
-                }
-                let pref = crate::encoding::fallback_preference_from_env_map(None);
-                let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
-                    ext.stdout,
-                    pref,
-                    true,
-                    ephemeral,
-                );
-                stats_for_ext.meta.lock().raw_stdout_bytes = raw_bin;
-                let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
-                let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
-                if lost > 0 {
-                    stats_for_ext
-                        .lossy_replacements
-                        .fetch_add(lost, Ordering::Relaxed);
-                }
-                (ext.exit_code, dec_out.text, dec_err.text)
-            }
-            Err(msg) => (1, String::new(), format!("{msg}\n")),
-        }
-    });
-
-    let (exit_code, stdout, stderr) = if !watch {
-        handle
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?
-    } else {
-        enum RaceOutcome {
-            Done(Result<(i32, String, String), tokio::task::JoinError>),
-            Cancelled,
-            TimedOut,
-        }
-        let cancel_fut = async {
-            match cancel {
-                Some(c) => c.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let timeout_fut = async {
-            match timeout_ms {
-                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let outcome = tokio::select! {
-            res = &mut handle => RaceOutcome::Done(res),
-            _ = cancel_fut => RaceOutcome::Cancelled,
-            _ = timeout_fut => RaceOutcome::TimedOut,
-        };
-        match outcome {
-            RaceOutcome::Done(res) => res
-                .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?,
-            aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                if matches!(aborted, RaceOutcome::TimedOut) {
-                    stats.timed_out.store(true, Ordering::Release);
-                }
-                stats.abort_flag.store(true, Ordering::Release);
-                if let Some(ref ev) = abort_event {
-                    runner_win::signal_event(ev);
-                }
-                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                    Ok(Ok((_, out, err))) => (124, out, err),
-                    Ok(Err(join_err)) => return Err(join_err.into()),
-                    Err(_elapsed) => (124, String::new(), String::new()),
-                }
-            }
         }
     };
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let result = runner_win::run_external::<std::io::Empty>(
+        &exe,
+        &os_args,
+        cwd,
+        env,
+        None,
+        deadline,
+        &ctx.stats.abort_flag,
+        ctx.abort_event.as_deref(),
+    );
+    if !is_readonly_external(name, &os_args) {
+        workspace_cache::global().invalidate_tree_external(ctx.root.as_deref().unwrap_or(cwd));
+    }
+    match result {
+        Ok(ext) => {
+            ctx.record_child(ext.reaped_helpers, ext.timed_out);
+            ctx.stats.record_truncation(ext.truncated);
+            if let Some(reason) = fallback {
+                let (code, out, err) = decode_external_text(ctx, ext, ctx.fallback_preference());
+                let stderr = format!("[fastsh: {reason} — falling back to external '{name}']\n{err}");
+                (code, out, stderr)
+            } else {
+                decode_captured(ctx, ext.exit_code, ext.stdout, ext.stderr)
+            }
+        }
+        Err(msg) => (1, String::new(), format!("{msg}\n")),
+    }
+}
 
-    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
-        || stats.abort_flag.load(Ordering::Relaxed)
-    {
-        124
-    } else {
-        exit_code
-    };
-    Ok(Some(direct_run_output(
-        start, exit_code, stdout, stderr, &stats,
-    )))
+fn decode_external_text(
+    ctx: &ExecCtx,
+    ext: runner_win::ExternalResult,
+    pref: crate::encoding::FallbackPreference,
+) -> (i32, String, String) {
+    let out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+    let err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
+    ctx.record_lossy_replacements(out.invalid_sequences + err.invalid_sequences);
+    (ext.exit_code, out.text, err.text)
 }
 
 /// True when `preprocess_command` would rewrite something in this text:
@@ -4789,372 +4770,156 @@ fn trivial_micro_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((name.to_string(), args))
 }
 
-/// Mirrors the eligibility checks in `try_direct_builtin` for the
-/// pre-parse gate, additionally requiring the Instant tier.
-fn trivial_micro_candidate(name: &str, args: &[String]) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) else {
-        return false;
-    };
-    spec.direct_tier == DirectTier::Instant
-        && !(spec.case_sensitive_deno && name != lower)
-        && !(lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
+fn eligible_direct_builtin(
+    spec: &BuiltinSpec,
+    name: &str,
+    args: &[String],
+    instant_only: bool,
+) -> bool {
+    spec.direct_tier != DirectTier::None
+        && (!instant_only || spec.direct_tier == DirectTier::Instant)
+        && !(spec.case_sensitive_deno && name != spec.name)
+        && !(spec.name == "pwd" && args.iter().any(|a| a.starts_with('-')))
         && !is_builtin_opted_out_env(spec, None)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_direct_builtin(
-    list: &SequentialList,
-    cwd: &Path,
-    root: Option<&Path>,
-    allowed_read_files: &Arc<Vec<PathBuf>>,
+struct DirectRun<'a> {
+    cwd: &'a Path,
+    root: Option<&'a Path>,
+    allowed_read_files: &'a Arc<Vec<PathBuf>>,
     ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
-    cancel: Option<&CancelHandle>,
-) -> anyhow::Result<Option<RunOutput>> {
-    let Some((name, args)) = literal_simple_command(list) else {
-        return Ok(None);
-    };
-    try_direct_builtin_named(
-        name,
-        args,
-        cwd,
-        root,
-        allowed_read_files,
-        ephemeral,
-        start,
-        timeout_ms,
-        cancel,
-    )
-    .await
+    cancel: Option<&'a CancelHandle>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_direct_builtin_named(
-    name: String,
-    args: Vec<String>,
-    cwd: &Path,
-    root: Option<&Path>,
-    allowed_read_files: &Arc<Vec<PathBuf>>,
-    ephemeral: bool,
-    start: Instant,
-    timeout_ms: Option<u64>,
-    cancel: Option<&CancelHandle>,
-) -> anyhow::Result<Option<RunOutput>> {
-    let lower = name.to_ascii_lowercase();
-    let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) else {
-        return Ok(None);
-    };
-    if spec.direct_tier == DirectTier::None
-        || (spec.case_sensitive_deno && name != lower)
-        || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-        || is_builtin_opted_out_env(spec, None)
-    {
-        return Ok(None);
-    }
-    let mut stats_init = ExecStats::default();
-    stats_init.used_builtin.store(true, Ordering::Relaxed);
-    stats_init.ephemeral = ephemeral;
-    let stats = Arc::new(stats_init);
-    #[cfg(test)]
-    DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
-
-    // A cancel that arrived before dispatch must short-circuit, exactly like
-    // the deno path's cancel branch (124, not a timeout).
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
+impl DirectRun<'_> {
+    // Pre-cancellation wins even over a zero timeout. Neither starts a worker.
+    fn early_output(&self, stats: &ExecStats) -> Option<RunOutput> {
+        let cancelled = self.cancel.is_some_and(CancelHandle::is_cancelled);
+        if !cancelled && self.timeout_ms != Some(0) {
+            return None;
+        }
+        stats.timed_out.store(!cancelled, Ordering::Release);
+        Some(direct_run_output(self.start, 124, String::new(), String::new(), stats))
     }
 
-    // A zero deadline is deterministic: no thread is spawned and the result is
-    // a timeout for both tiers (pre-cancel above still wins with timed_out=false).
-    if timeout_ms == Some(0) {
-        stats.timed_out.store(true, Ordering::Release);
-        stats.abort_flag.store(true, Ordering::Release);
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
-
-    let watch = cancel.is_some() || timeout_ms.is_some();
-    // Only the Fast tier can be interrupted mid-flight; Instant builtins are
-    // O(1) and stay inline. Zero-cancel CLI runs create no event at all.
-    let abort_event = if spec.direct_tier == DirectTier::Fast && watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
-    };
-    let ctx = ExecCtx {
-        stats: stats.clone(),
-        root: root.map(|p| p.to_path_buf()),
-        abort_event: abort_event.clone(),
-        allowed_read_files: Arc::clone(allowed_read_files),
-    };
-    let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
-    ctx.set_fallback_pref(live_fallback_pref);
-    // Pre-dispatch whitelist check: known-unsupported features (e.g. jq
-    // `reduce`) must reach the shared external-fallback block below before
-    // the builtin runs. The direct env may lack PATH, so resolution there
-    // (cached_process_env) is what makes external jq findable.
-    let pre_fallback_reason = if is_unsupported_flag_fallback_allowed(&lower, &ctx) {
-        check_unsupported_flag_for_fallback(&lower, &args)
-    } else {
-        None
-    };
-    let mut direct_env = if spec.needs_process_env {
-        runner_win::cached_process_env()
-    } else {
-        HashMap::new()
-    };
-    sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
-    let (mut exit_code, mut stdout, mut stderr, mut used_external) =
-        if let Some(reason) = &pre_fallback_reason {
-            (2, String::new(), format!("{reason}\n"), false)
-        } else if spec.direct_tier == DirectTier::Instant {
-            dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
+    /// Before parsing only the Instant tier is eligible. Once the AST is
+    /// checked we can also dispatch Fast builtins and literal external commands.
+    async fn try_run(
+        &self,
+        (name, args): (String, Vec<String>),
+        instant_only: bool,
+    ) -> anyhow::Result<Option<RunOutput>> {
+        let lower = name.to_ascii_lowercase();
+        let builtin = if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
+            if !eligible_direct_builtin(spec, &name, &args, instant_only) {
+                return Ok(None);
+            }
+            let Some(dispatch) = spec.direct_dispatch else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
+            Some((spec, dispatch))
         } else {
-            let cwd_owned = cwd.to_path_buf();
-            let lower_owned = lower.clone();
-            let args_owned = args.clone();
-            let ctx_owned = ctx.clone();
-            let mut handle = tokio::task::spawn_blocking(move || {
-                dispatch_subcommand(
-                    &lower_owned,
-                    &args_owned,
-                    &cwd_owned,
-                    &direct_env,
-                    &ctx_owned,
-                    None,
-                )
-            });
-            if !watch {
-                handle
-                    .await
-                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
-            } else {
-                enum RaceOutcome {
-                    Done(Result<(i32, String, String, bool), tokio::task::JoinError>),
-                    Cancelled,
-                    TimedOut,
+            if instant_only
+                || name.is_empty()
+                || is_reserved_shell_command(&lower)
+                || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL)
+                // Preserve live opt-outs for nested child processes.
+                || std::env::var_os("FASTSH_NO_BUILTIN").is_some()
+            {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
+            None
+        };
+
+        let stats = Arc::new(ExecStats {
+            used_builtin: AtomicBool::new(builtin.is_some()),
+            used_external: AtomicBool::new(builtin.is_none()),
+            ephemeral: self.ephemeral,
+            ..Default::default()
+        });
+        if let Some(out) = self.early_output(&stats) {
+            return Ok(Some(out));
+        }
+
+        let mut ctx = ExecCtx {
+            stats: stats.clone(),
+            root: self.root.map(Path::to_path_buf),
+            abort_event: None,
+            allowed_read_files: Arc::clone(self.allowed_read_files),
+        };
+        ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
+        // Decide fallback from arguments, never from arbitrary output after a
+        // builtin has run. Nested commands do their own check in dispatch_subcommand.
+        let fallback = if builtin.is_some() && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+            check_unsupported_flag_for_fallback(&lower, &args)
+        } else {
+            None
+        };
+        let inline = fallback.is_none()
+            && builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
+        let deadline = self.timeout_ms.map(|ms| self.start + Duration::from_millis(ms));
+        let execute = move |cwd: &Path, ctx: &ExecCtx| {
+            if let Some((spec, dispatch)) = builtin {
+                if fallback.is_some() {
+                    return run_direct_external(&lower, &args, cwd, ctx, deadline, fallback);
                 }
-                let cancel_fut = async {
-                    match cancel {
-                        Some(c) => c.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
+                let mut env = if spec.needs_process_env {
+                    runner_win::cached_process_env()
+                } else {
+                    HashMap::new()
                 };
-                let timeout_fut = async {
-                    match timeout_ms {
-                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let outcome = tokio::select! {
-                    res = &mut handle => RaceOutcome::Done(res),
-                    _ = cancel_fut => RaceOutcome::Cancelled,
-                    _ = timeout_fut => RaceOutcome::TimedOut,
-                };
-                match outcome {
-                    RaceOutcome::Done(res) => res
-                        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
-                    aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                        // Client cancel leaves `timed_out` false; deadline expiry
-                        // sets both, matching the deno path's two branches.
-                        let is_timeout = matches!(aborted, RaceOutcome::TimedOut);
-                        if is_timeout {
-                            stats.timed_out.store(true, Ordering::Release);
-                        }
-                        stats.abort_flag.store(true, Ordering::Release);
-                        if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
-                        }
-                        match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                            Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
-                            Ok(Err(join_err)) => return Err(join_err.into()),
-                            Err(_elapsed) => (124, String::new(), String::new(), false),
+                sync_live_env_var(&mut env, "FASTSH_FALLBACK_ENCODING");
+                dispatch(&lower, &args, cwd, &env, ctx, None)
+            } else {
+                run_direct_external(&name, &args, cwd, ctx, deadline, None)
+            }
+        };
+
+        let (code, stdout, stderr) = if inline {
+            execute(self.cwd, &ctx)
+        } else {
+            if self.cancel.is_some() || deadline.is_some() {
+                ctx.abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
+            }
+            let worker = ctx.clone();
+            let cwd = self.cwd.to_path_buf();
+            let mut task = tokio::task::spawn_blocking(move || execute(&cwd, &worker));
+            match race_task(&mut task, self.cancel, deadline).await {
+                Ok(result) => result.map_err(|e| anyhow::anyhow!("direct command task failed: {e}"))?,
+                Err(reason) => {
+                    ctx.request_abort(reason);
+                    match tokio::time::timeout(CANCEL_GRACE, &mut task).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            // Prevent a queued worker from starting after its caller has left.
+                            task.abort();
+                            (124, String::new(), String::new())
                         }
                     }
                 }
             }
         };
-    if !used_external
-        && (exit_code == 1 || exit_code == 2)
-        && (pre_fallback_reason.is_some() || stderr.contains("unsupported flag"))
-        && is_unsupported_flag_fallback_allowed(&lower, &ctx)
-    {
-        let proc_env = runner_win::cached_process_env();
-        if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
-            let reason = pre_fallback_reason.clone().unwrap_or_else(|| {
-                stderr
-                    .lines()
-                    .next()
-                    .unwrap_or("unsupported flag")
-                    .trim()
-                    .to_string()
-            });
-            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-            let readonly_ext = is_readonly_external(&lower, &os_args);
-            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
-            let cwd_owned = cwd.to_path_buf();
-            let ctx_ext = ctx.clone();
-            let lower_owned = lower.clone();
-            let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let mut ext_handle = tokio::task::spawn_blocking(move || {
-                runner_win::run_external::<std::io::Empty>(
-                    &exe,
-                    &os_args,
-                    &cwd_owned,
-                    &proc_env,
-                    None,
-                    ext_deadline,
-                    &ctx_ext.stats.abort_flag,
-                    ctx_ext.abort_event.as_deref(),
-                )
-            });
-            let ext_res = if cancel.is_none() && timeout_ms.is_none() {
-                ext_handle
-                    .await
-                    .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
-            } else {
-                enum ExtRaceOutcome {
-                    Done(
-                        Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>,
-                    ),
-                    Cancelled,
-                    TimedOut,
-                }
-                let cancel_fut = async {
-                    match cancel {
-                        Some(c) => c.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let timeout_fut = async {
-                    match ext_deadline {
-                        Some(dl) => {
-                            let rem = dl.saturating_duration_since(Instant::now());
-                            tokio::time::sleep(rem).await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let outcome = tokio::select! {
-                    res = &mut ext_handle => ExtRaceOutcome::Done(res),
-                    _ = cancel_fut => ExtRaceOutcome::Cancelled,
-                    _ = timeout_fut => ExtRaceOutcome::TimedOut,
-                };
-                match outcome {
-                    ExtRaceOutcome::Done(res) => {
-                        res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
-                    }
-                    aborted @ (ExtRaceOutcome::Cancelled | ExtRaceOutcome::TimedOut) => {
-                        let is_timeout = matches!(aborted, ExtRaceOutcome::TimedOut);
-                        if is_timeout {
-                            stats.timed_out.store(true, Ordering::Release);
-                        }
-                        stats.abort_flag.store(true, Ordering::Release);
-                        if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
-                        }
-                        match tokio::time::timeout(Duration::from_millis(120), &mut ext_handle)
-                            .await
-                        {
-                            Ok(Ok(Ok(mut r))) => {
-                                r.exit_code = 124;
-                                r.timed_out = is_timeout;
-                                Ok(r)
-                            }
-                            Ok(Ok(Err(e))) => Err(e),
-                            Ok(Err(join_err)) => return Err(join_err.into()),
-                            Err(_elapsed) => Ok(runner_win::ExternalResult {
-                                truncated: TruncatedStreams::default(),
-                                exit_code: 124,
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                timed_out: is_timeout,
-                                reaped_helpers: 0,
-                            }),
-                        }
-                    }
-                }
-            };
-            if !readonly_ext {
-                workspace_cache::global().invalidate_tree_external(&invalidate_root);
-            }
-            stats.used_builtin.store(false, Ordering::Relaxed);
-            used_external = true;
-            match ext_res {
-                Ok(ext) => {
-                    stats.record_truncation(ext.truncated);
-                    if ext.reaped_helpers > 0 {
-                        stats
-                            .reaped_helpers
-                            .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                    }
-                    if ext.timed_out {
-                        stats.timed_out.store(true, Ordering::Relaxed);
-                    }
-                    exit_code = ext.exit_code;
-                    let dec_out = crate::encoding::decode_vec_smart(
-                        ext.stdout,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    let dec_err = crate::encoding::decode_vec_smart(
-                        ext.stderr,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    ctx.record_lossy_replacements(
-                        dec_out.invalid_sequences + dec_err.invalid_sequences,
-                    );
-                    stdout = dec_out.text;
-                    let ext_err = dec_err.text;
-                    stderr = format!(
-                        "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
-                    );
-                }
-                Err(msg) => {
-                    exit_code = 1;
-                    stdout = String::new();
-                    stderr = format!("{msg}\n");
-                }
-            }
-        }
+        let code = if stats.abort_flag.load(Ordering::Acquire)
+            || stats.timed_out.load(Ordering::Acquire)
+        {
+            124
+        } else if code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
+            1
+        } else {
+            code
+        };
+        Ok(Some(direct_run_output(self.start, code, stdout, stderr, &stats)))
     }
-    if used_external {
-        stats.used_external.store(true, Ordering::Relaxed);
-    }
-    let exit_code = if exit_code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
-        1
-    } else {
-        exit_code
-    };
-    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
-        || stats.abort_flag.load(Ordering::Relaxed)
-    {
-        124
-    } else {
-        exit_code
-    };
-    Ok(Some(direct_run_output(
-        start, exit_code, stdout, stderr, &stats,
-    )))
 }
 
 /// Upper bound for caller-supplied timeouts: one year, safely below Windows
-/// `Instant` overflow, Tokio's ~2.17-year timer-wheel cap, and the deno path's
-/// `ms + 200` arithmetic.
+/// `Instant` overflow and Tokio's ~2.17-year timer-wheel cap, including grace.
 const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
 pub(super) async fn run_command_with_root_env_and_files_cancel(
@@ -5226,24 +4991,20 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     let allowed_read_files = Arc::new(allowed_read_files);
-    if extra_env.is_none_or(|env| env.is_empty()) {
-        if let Some((name, args)) = trivial_micro_command(cmd) {
-            if trivial_micro_candidate(&name, &args) {
-                if let Some(out) = try_direct_builtin_named(
-                    name,
-                    args,
-                    &resolved_cwd,
-                    root_owned.as_deref(),
-                    &allowed_read_files,
-                    ephemeral_direct,
-                    start,
-                    timeout_ms,
-                    cancel.as_ref(),
-                )
-                .await?
-                {
-                    return Ok(out);
-                }
+    let direct = DirectRun {
+        cwd: &resolved_cwd,
+        root: root_owned.as_deref(),
+        allowed_read_files: &allowed_read_files,
+        ephemeral: ephemeral_direct,
+        start,
+        timeout_ms,
+        cancel: cancel.as_ref(),
+    };
+    let allow_direct = extra_env.is_none_or(HashMap::is_empty);
+    if allow_direct {
+        if let Some(simple) = trivial_micro_command(cmd) {
+            if let Some(out) = direct.try_run(simple, true).await? {
+                return Ok(out);
             }
         }
     }
@@ -5278,33 +5039,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     ) {
         return Ok(quick_error_output(start, &msg, 1));
     }
-    if extra_env.is_none_or(|env| env.is_empty()) {
-        if let Some(out) = try_direct_builtin(
-            &list,
-            &resolved_cwd,
-            root_owned.as_deref(),
-            &allowed_read_files,
-            ephemeral_direct,
-            start,
-            timeout_ms,
-            cancel.as_ref(),
-        )
-        .await?
-        {
-            return Ok(out);
-        }
+    if allow_direct {
         if let Some(simple) = literal_simple_command(&list) {
-            if let Some(out) = try_direct_external(
-                &simple,
-                &resolved_cwd,
-                root_owned.as_deref(),
-                ephemeral_direct,
-                start,
-                timeout_ms,
-                cancel.as_ref(),
-            )
-            .await?
-            {
+            if let Some(out) = direct.try_run(simple, false).await? {
                 return Ok(out);
             }
         }
@@ -5328,6 +5065,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         stats.used_external.store(true, Ordering::Relaxed);
     }
 
+    if let Some(out) = direct.early_output(&stats) {
+        return Ok(out);
+    }
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
@@ -5353,7 +5093,6 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         }
     }
     let handle = tokio::runtime::Handle::current();
-    let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let output_redirects = ast_info.output_redirects.clone();
     let has_dynamic_output_redirect = ast_info.has_dynamic_output_redirect;
@@ -5374,16 +5113,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     let ctx = ExecCtx {
-        stats: stats_for_thread.clone(),
+        stats: stats.clone(),
         root: root_owned,
-        abort_event: abort_event.clone(),
+        abort_event,
         allowed_read_files,
     };
     ctx.record_fallback_from_env(&env_vars);
     let ctx_for_decode = ctx.clone();
 
-    let abort_event_outer = abort_event.clone();
-    let stats_outer = stats.clone();
     let cancel_outer = cancel.clone();
     let mut exec_handle = tokio::task::spawn_blocking(
         move || -> anyhow::Result<(i32, CapturedPipe, CapturedPipe)> {
@@ -5431,125 +5168,38 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let stdout_handle = pipe_to_capped_vec_handle(stdout_r, MAX_PIPE_CAPTURE_BYTES);
                 let stderr_handle = pipe_to_capped_vec_handle(stderr_r, MAX_PIPE_CAPTURE_BYTES);
 
-                let user_timed_out = Arc::new(AtomicBool::new(false));
-                let user_cancelled = Arc::new(AtomicBool::new(false));
-                let bg_reaped = Arc::new(AtomicBool::new(false));
-                let bg_grace_task = fg_tracker.as_ref().map(|tracker| {
-                    let tracker = tracker.clone();
-                    let stats_bg = stats_for_thread.clone();
-                    let kill_bg = kill_signal.clone();
-                    let ev_bg = abort_event.clone();
-                    let uto = user_timed_out.clone();
-                    let uc = user_cancelled.clone();
-                    let reaped = bg_reaped.clone();
-                    tokio::task::spawn_local(async move {
-                        let grace_ms = tokio::select! {
-                            _ = tracker.done_notify.notified() => BG_ASYNC_GRACE_MS,
-                            _ = kill_bg.wait_aborted() => BG_ABORT_GRACE_MS,
-                        };
-                        tokio::time::sleep(Duration::from_millis(grace_ms)).await;
-                        if uto.load(Ordering::SeqCst) || uc.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        reaped.store(true, Ordering::SeqCst);
-                        stats_bg.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_bg {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_bg.send(SignalKind::SIGKILL);
-                    })
-                });
-
-                let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
-                let cancel_task = cancel.as_ref().map(|c| {
-                    let c = c.clone();
-                    let stats_c = stats_for_thread.clone();
-                    let kill_c = kill_signal.clone();
-                    let ev_c = abort_event.clone();
-                    let uc = user_cancelled.clone();
-                    tokio::task::spawn_local(async move {
-                        c.cancelled().await;
-                        uc.store(true, Ordering::SeqCst);
-                        stats_c.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_c {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_c.send(SignalKind::SIGKILL);
-                    })
-                });
-
-                let raw_exit_code = if let Some(ms) = timeout_ms {
-                    let stats_timer = stats_for_thread.clone();
-                    let kill_timer = kill_signal.clone();
-                    let ev_timer = abort_event.clone();
-                    let uto = user_timed_out.clone();
-                    let timer_handle = tokio::task::spawn_local(async move {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                        uto.store(true, Ordering::SeqCst);
-                        stats_timer.timed_out.store(true, Ordering::Relaxed);
-                        stats_timer.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_timer {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_timer.send(SignalKind::SIGKILL);
-                    });
-                    let code = match tokio::time::timeout(
-                        Duration::from_millis(ms.saturating_add(200)),
-                        exec_fut,
-                    )
-                    .await
-                    {
-                        Ok(code) => code,
-                        Err(_) => {
-                            user_timed_out.store(true, Ordering::SeqCst);
-                            stats_for_thread.timed_out.store(true, Ordering::Relaxed);
-                            stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
-                            if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
-                            }
+                // One local race owns both causes. Drop the command (and any
+                // writers it still holds) before awaiting the pipe readers.
+                let (raw_exit_code, reaped) = {
+                    let command = wait_for_shell(
+                        execute_with_pipes(list, state, stdin, stdout_w, stderr_w),
+                        fg_tracker.as_deref(),
+                        &ctx,
+                        &kill_signal,
+                    );
+                    tokio::pin!(command);
+                    match race_task(&mut command, cancel.as_ref(), deadline).await {
+                        Ok(result) => result,
+                        Err(reason) => {
+                            ctx.request_abort(reason);
                             kill_signal.send(SignalKind::SIGKILL);
-                            124
-                        }
-                    };
-                    timer_handle.abort();
-                    code
-                } else if let Some(ref c) = cancel {
-                    tokio::pin!(exec_fut);
-                    tokio::select! {
-                        code = &mut exec_fut => code,
-                        _ = c.cancelled() => {
-                            user_cancelled.store(true, Ordering::SeqCst);
-                            stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
-                            if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
-                            }
-                            kill_signal.send(SignalKind::SIGKILL);
-                            match tokio::time::timeout(Duration::from_millis(120), exec_fut).await {
-                                Ok(_) | Err(_) => 124,
-                            }
+                            let grace = match reason {
+                                AbortReason::Cancelled => CANCEL_GRACE,
+                                AbortReason::Timeout => TIMEOUT_GRACE,
+                            };
+                            // Give cooperative workers time to flush partial output.
+                            let _ = tokio::time::timeout(grace, command).await;
+                            (124, false)
                         }
                     }
-                } else {
-                    exec_fut.await
                 };
-                if let Some(bt) = bg_grace_task {
-                    bt.abort();
-                }
-                if let Some(ct) = cancel_task {
-                    ct.abort();
-                }
-
-                let is_user_timeout = user_timed_out.load(Ordering::SeqCst);
-                let is_user_cancel = user_cancelled.load(Ordering::SeqCst);
-                let reaped_async =
-                    bg_reaped.load(Ordering::SeqCst) && !is_user_timeout && !is_user_cancel;
+                let timed_out = ctx.stats.timed_out.load(Ordering::Acquire);
+                let reaped_async = reaped && !timed_out;
+                let aborted = !reaped_async
+                    && (timed_out || ctx.stats.abort_flag.load(Ordering::Acquire));
                 let exit_code = if reaped_async {
-                    stats_for_thread.timed_out.store(false, Ordering::Relaxed);
-                    stats_for_thread.abort_flag.store(false, Ordering::Relaxed);
-                    if stats_for_thread.reaped_helpers.load(Ordering::Relaxed) == 0 {
-                        stats_for_thread.reaped_helpers.store(1, Ordering::Relaxed);
-                    }
-                    let mut meta = stats_for_thread.meta.lock();
+                    ctx.stats.reaped_helpers.fetch_max(1, Ordering::Relaxed);
+                    let mut meta = ctx.stats.meta.lock();
                     if meta.hint.is_none() {
                         meta.hint = Some(BG_SESSION_HINT.to_string());
                     }
@@ -5559,83 +5209,43 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         }
                         _ => raw_exit_code,
                     }
-                } else if is_user_timeout
-                    || is_user_cancel
-                    || stats_for_thread.timed_out.load(Ordering::Relaxed)
-                    || stats_for_thread.abort_flag.load(Ordering::Relaxed)
-                {
+                } else if aborted {
                     124
                 } else {
                     raw_exit_code
                 };
-
-                let aborted = !reaped_async
-                    && (is_user_timeout
-                        || is_user_cancel
-                        || stats_for_thread.timed_out.load(Ordering::Relaxed)
-                        || stats_for_thread.abort_flag.load(Ordering::Relaxed));
                 let (stdout, stderr) = if aborted {
                     (
                         drain_aborted_pipe(stdout_handle).await,
                         drain_aborted_pipe(stderr_handle).await,
                     )
                 } else {
-                    (
-                        stdout_handle.await.unwrap_or_default(),
-                        stderr_handle.await.unwrap_or_default(),
-                    )
+                    (stdout_handle.await?, stderr_handle.await?)
                 };
                 Ok((exit_code, stdout, stderr))
             }))
         },
     );
 
+    // This watchdog is deliberately outside the LocalSet: a stalled worker
+    // cannot poll its own deadline. Let normal cancellation and draining finish.
+    let grace = Duration::from_millis(WATCHDOG_GRACE_MS);
+    let watchdog = deadline.map(|dl| dl + grace);
+    let outcome = match race_task(&mut exec_handle, cancel_outer.as_ref(), watchdog).await {
+        Err(AbortReason::Cancelled) => tokio::time::timeout(grace, &mut exec_handle)
+            .await
+            .map_err(|_| AbortReason::Cancelled),
+        other => other,
+    };
     let (exit_code, stdout_capture_result, stderr_capture_result, watchdog_timed_out) =
-        if timeout_ms.is_none() && cancel_outer.is_none() {
-            let (code, out, err) = exec_handle.await??;
-            (code, out, err, None)
-        } else {
-            type ExecJoinResult =
-                Result<anyhow::Result<(i32, CapturedPipe, CapturedPipe)>, tokio::task::JoinError>;
-            enum RaceOutcome {
-                Done(ExecJoinResult),
-                Cancelled,
-                TimedOut,
+        match outcome {
+            Ok(res) => {
+                let (code, out, err) = res??;
+                (code, out, err, None)
             }
-            let cancel_fut = async {
-                match cancel_outer.as_ref() {
-                    Some(c) => c.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let timeout_fut = async {
-                match timeout_ms {
-                    // Grace exceeds inner timeout + pipe drain + BG_ASYNC_GRACE_MS so
-                    // normal timeouts complete inside LocalSet with partial output intact.
-                    Some(ms) => {
-                        tokio::time::sleep(Duration::from_millis(
-                            ms.saturating_add(WATCHDOG_GRACE_MS),
-                        ))
-                        .await
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let outcome = tokio::select! {
-                biased;
-                res = &mut exec_handle => RaceOutcome::Done(res),
-                _ = cancel_fut => RaceOutcome::Cancelled,
-                _ = timeout_fut => RaceOutcome::TimedOut,
-            };
-            let fire_watchdog = |exec_handle, timed_out: bool| {
-                if timed_out {
-                    stats_outer.timed_out.store(true, Ordering::Release);
-                }
-                stats_outer.abort_flag.store(true, Ordering::Release);
-                if let Some(ref ev) = abort_event_outer {
-                    runner_win::signal_event(ev);
-                }
-                stats_outer.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
+            Err(reason) => {
+                ctx_for_decode.request_abort(reason);
+                stats.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
                 drop(exec_handle);
                 (
                     124,
@@ -5644,29 +5254,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         bytes: WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
                         truncated: false,
                     },
-                    Some(timed_out),
+                    Some(reason == AbortReason::Timeout),
                 )
-            };
-            match outcome {
-                RaceOutcome::Done(res) => {
-                    let (code, out, err) = res??;
-                    (code, out, err, None)
-                }
-                RaceOutcome::Cancelled => {
-                    match tokio::time::timeout(
-                        Duration::from_millis(WATCHDOG_GRACE_MS),
-                        &mut exec_handle,
-                    )
-                    .await
-                    {
-                        Ok(res) => {
-                            let (code, out, err) = res??;
-                            (code, out, err, None)
-                        }
-                        Err(_) => fire_watchdog(exec_handle, false),
-                    }
-                }
-                RaceOutcome::TimedOut => fire_watchdog(exec_handle, true),
             }
         };
 
@@ -5729,7 +5318,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Relaxed)),
+        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Acquire)),
         web_tag,
         hint,
         source_ref,
@@ -5868,11 +5457,15 @@ pub(crate) fn dispatch_subcommand(
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
+    let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env)) {
-            let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
-                .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
-            if fallback_ext.is_none() {
+            if is_unsupported_flag_fallback_allowed(&lower, ctx)
+                && check_unsupported_flag_for_fallback(&lower, args).is_some()
+            {
+                resolved = resolve_safe_external_fallback(&lower, cwd, env, ctx);
+            }
+            if resolved.is_none() {
                 if let Some(dispatch) = spec.direct_dispatch {
                     let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
                     return (c, o, e, false);
@@ -5881,7 +5474,10 @@ pub(crate) fn dispatch_subcommand(
         }
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match resolved.map_or_else(
+        || runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env),
+        Ok,
+    ) {
         Ok(p) => p,
         Err(msg) => {
             return (
@@ -5910,12 +5506,11 @@ pub(crate) fn dispatch_subcommand(
     }
     match res {
         Ok(ext) => {
+            ctx.record_child(ext.reaped_helpers, ext.timed_out);
             ctx.stats.record_truncation(ext.truncated);
             let pref = crate::encoding::fallback_preference_from_env_map(Some(env));
-            let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
-            let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
-            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
-            (ext.exit_code, dec_out.text, dec_err.text, true)
+            let (code, out, err) = decode_external_text(ctx, ext, pref);
+            (code, out, err, true)
         }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
     }
@@ -5925,6 +5520,59 @@ pub(crate) fn dispatch_subcommand(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[tokio::test]
+    async fn active_external_cancel_is_not_a_timeout() {
+        let sleeper = if cfg!(windows) {
+            "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 6"
+        } else {
+            "/bin/sleep 6"
+        };
+        for (cmd, timeout) in [
+            (sleeper.to_string(), Some(10_000)),
+            (format!("echo before; {sleeper}"), None),
+            (format!("echo before; {sleeper}"), Some(10_000)),
+        ] {
+            let cancel = CancelHandle::new();
+            let request = run_command_with_root_cancel(&cmd, None, timeout, None, Some(cancel.clone()));
+            let start = Instant::now();
+            let (result, ()) = tokio::join!(request, async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cancel.cancel();
+            });
+            let out = result.unwrap();
+            assert!(out.used_external, "{cmd}");
+            assert_eq!(out.exit_code, 124, "{cmd}: {}", out.stderr);
+            assert!(!out.timed_out, "{cmd}");
+            assert!(!out.stderr.contains("watchdog fired"), "{cmd}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_compound_command_skips_execution_even_at_zero_deadline() {
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        let out = run_command_with_root_cancel(
+            "echo one; echo two", None, Some(0), None, Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 124);
+        assert!(!out.timed_out);
+        assert!(out.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_builtin_diagnostic_text_does_not_request_fallback() {
+        let out = run_command("cat 'fastsh missing file named unsupported flag.txt'", None, None)
+            .await
+            .unwrap();
+        assert_ne!(out.exit_code, 0);
+        assert!(out.stderr.contains("unsupported flag"), "{}", out.stderr);
+        assert!(out.used_builtin);
+        assert!(!out.used_external);
+    }
 
     fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
         let mut writer = CappedWriter::new(cap);
@@ -5982,7 +5630,8 @@ mod tests {
     fn trivial_gate_accepts_plain_instant_tokens() {
         for cmd in ["true", "basename in.txt", "echo hi", "pwd", ":", "basename\tin.txt"] {
             let (name, args) = trivial_micro_command(cmd).unwrap_or_else(|| panic!("{cmd}"));
-            assert!(trivial_micro_candidate(&name, &args), "{cmd}");
+            let spec = lookup_builtin(&name).unwrap();
+            assert!(eligible_direct_builtin(spec, &name, &args, true), "{cmd}");
         }
     }
 
@@ -6002,7 +5651,9 @@ mod tests {
             "TRUE",
         ] {
             if let Some((name, args)) = trivial_micro_command(cmd) {
-                assert!(!trivial_micro_candidate(&name, &args), "{cmd}");
+                let eligible = lookup_builtin(&name)
+                    .is_some_and(|spec| eligible_direct_builtin(spec, &name, &args, true));
+                assert!(!eligible, "{cmd}");
             }
         }
     }

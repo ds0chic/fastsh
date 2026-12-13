@@ -879,10 +879,10 @@ fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
             .get_or_init(|| Arc::new(build_env_block(env)))
             .clone();
     }
-    static ENV_BLOCK_CACHE: OnceLock<parking_lot::Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
-    let cache = ENV_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    static ENV_BLOCK_CACHE: parking_lot::Mutex<Option<CachedEnvBlock>> =
+        parking_lot::const_mutex(None);
     {
-        let guard = cache.lock();
+        let guard = ENV_BLOCK_CACHE.lock();
         if let Some(entry) = guard.as_ref() {
             if entry.snapshot.len() == env.len()
                 && entry
@@ -899,7 +899,7 @@ fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    *cache.lock() = Some(CachedEnvBlock {
+    *ENV_BLOCK_CACHE.lock() = Some(CachedEnvBlock {
         snapshot,
         block: built.clone(),
     });
@@ -1643,7 +1643,8 @@ impl ManagedChild {
         let mut stdout_slot = self.stdout_slot.take().expect("stdout_slot");
         let mut stderr_slot = self.stderr_slot.take().expect("stderr_slot");
 
-        if abort_flag.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let cancelled = abort_flag.load(Ordering::Acquire);
+        if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
@@ -1653,7 +1654,7 @@ impl ManagedChild {
             return ChildOutcome {
                 exit_code: 124,
                 reaped_helpers: 0,
-                timed_out: true,
+                timed_out: !cancelled,
             };
         }
 
@@ -1666,24 +1667,26 @@ impl ManagedChild {
             hooks.notify_pipe_eof(false);
         }
 
-        let mut primary_exited = false;
-        let mut primary_exited_at: Option<Instant> = None;
-        let mut primary_exit_code: Option<i32> = None;
+        let mut primary_exit: Option<(i32, Instant)> = None;
         let mut job_zero = false;
         let mut helper_pids: HashSet<u32> = HashSet::new();
         let mut reaped_helpers = 0usize;
         let mut reaped_done = false;
+        let mut aborted = false;
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
         const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
         const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
+        let orphan_deadline = |exited_at: Instant| {
+            let grace = (Instant::now() + ORPHAN_PIPE_GRACE).min(exited_at + ORPHAN_MAX_GRACE);
+            deadline.map_or(grace, |dl| grace.min(dl))
+        };
 
         loop {
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
-            let proc_done = job_zero || (primary_exited && pipes_done);
-            if pipes_done && proc_done {
-                if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+            if pipes_done && (job_zero || primary_exit.is_some()) {
+                if mode == ChildMode::OneShot && !job_zero && !reaped_done {
                     // Primary exit plus EOF on both pipes already proves no job
                     // process still writes to the pipes. Terminate any remaining
                     // job members (for example a lingering conhost or a background
@@ -1700,18 +1703,18 @@ impl ManagedChild {
                 break;
             }
 
-            if abort_flag.load(Ordering::Acquire)
-                || deadline.is_some_and(|dl| Instant::now() >= dl)
-            {
-                timed_out = true;
+            let cancelled = abort_flag.load(Ordering::Acquire);
+            if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                aborted = true;
+                timed_out = !cancelled;
                 break;
             }
 
-            if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+            if let Some((_, exited_at)) =
+                primary_exit.filter(|_| mode == ChildMode::OneShot && !job_zero && !reaped_done)
+            {
                 if !helper_pids.is_empty() {
-                    let should_reap = pipes_done
-                        || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
-                    if should_reap {
+                    if reap_deadline.is_some_and(|rdl| Instant::now() >= rdl) {
                         reaped_helpers = count_non_console_helpers(&helper_pids);
                         reaped_done = true;
                         reap_deadline = None;
@@ -1719,9 +1722,7 @@ impl ManagedChild {
                             TerminateJobObject(self.job.raw(), 1);
                         }
                     } else if reap_deadline.is_none() {
-                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
-                        let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
-                        reap_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
+                        reap_deadline = Some(orphan_deadline(exited_at));
                     }
                 } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
                     reaped_done = true;
@@ -1730,9 +1731,7 @@ impl ManagedChild {
                         TerminateJobObject(self.job.raw(), 1);
                     }
                 } else if zero_fallback_deadline.is_none() {
-                    let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
-                    let dl = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
-                    zero_fallback_deadline = Some(deadline.map_or(dl, |d| dl.min(d)));
+                    zero_fallback_deadline = Some(orphan_deadline(exited_at));
                 }
             }
 
@@ -1769,12 +1768,18 @@ impl ManagedChild {
 
             match completion_key {
                 IOCP_KEY_ABORT => {
-                    timed_out = true;
+                    aborted = true;
                     break;
                 }
                 IOCP_KEY_JOB => {
                     let msg = bytes_transferred;
                     let msg_pid = (lp_overlapped as usize) as u32;
+                    let record_exit = || {
+                        let at = Instant::now();
+                        let code = read_primary_exit_code(&self.process);
+                        hooks.notify_primary_exit(code);
+                        (code, at)
+                    };
                     match msg {
                         JOB_OBJECT_MSG_NEW_PROCESS => {
                             if msg_pid != 0 && msg_pid != self.pid {
@@ -1783,13 +1788,7 @@ impl ManagedChild {
                         }
                         JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
                             if msg_pid == self.pid {
-                                if !primary_exited {
-                                    primary_exited = true;
-                                    primary_exited_at = Some(Instant::now());
-                                    let code = read_primary_exit_code(&self.process);
-                                    primary_exit_code = Some(code);
-                                    hooks.notify_primary_exit(code);
-                                }
+                                primary_exit.get_or_insert_with(record_exit);
                             } else {
                                 helper_pids.remove(&msg_pid);
                             }
@@ -1799,13 +1798,7 @@ impl ManagedChild {
                             helper_pids.clear();
                             reap_deadline = None;
                             zero_fallback_deadline = None;
-                            if !primary_exited {
-                                primary_exited = true;
-                                primary_exited_at = Some(Instant::now());
-                                let code = read_primary_exit_code(&self.process);
-                                primary_exit_code = Some(code);
-                                hooks.notify_primary_exit(code);
-                            }
+                            primary_exit.get_or_insert_with(record_exit);
                         }
                         _ => {}
                     }
@@ -1817,10 +1810,10 @@ impl ManagedChild {
                     } else {
                         (&mut stderr_slot, &mut *stderr_sink)
                     };
-                    if ok != 0 && bytes_transferred > 0 && primary_exited && !reaped_done {
-                        let cap = primary_exited_at.unwrap_or_else(Instant::now) + ORPHAN_MAX_GRACE;
-                        let ext = (Instant::now() + ORPHAN_PIPE_GRACE).min(cap);
-                        let ext = deadline.map_or(ext, |d| ext.min(d));
+                    if let Some((_, exited_at)) =
+                        primary_exit.filter(|_| ok != 0 && bytes_transferred > 0 && !reaped_done)
+                    {
+                        let ext = orphan_deadline(exited_at);
                         if reap_deadline.is_some() {
                             reap_deadline = Some(ext);
                         }
@@ -1834,7 +1827,7 @@ impl ManagedChild {
             }
         }
 
-        if timed_out {
+        if aborted {
             if !reaped_done {
                 reaped_helpers = count_non_console_helpers(&helper_pids);
             }
@@ -1883,10 +1876,10 @@ impl ManagedChild {
         drop(stdout_slot);
         drop(stderr_slot);
 
-        let exit_code = if timed_out {
+        let exit_code = if aborted {
             124
         } else {
-            primary_exit_code.unwrap_or_else(|| read_primary_exit_code(&self.process))
+            primary_exit.map_or_else(|| read_primary_exit_code(&self.process), |(code, _)| code)
         };
 
         ChildOutcome {
@@ -2096,11 +2089,12 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     stdout_sink: &mut PipeSink,
     stderr_sink: &mut PipeSink,
 ) -> Result<ChildOutcome, String> {
-    if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+    let cancelled = abort_flag.load(Ordering::Acquire);
+    if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return Ok(ChildOutcome {
             exit_code: 124,
             reaped_helpers: 0,
-            timed_out: true,
+            timed_out: !cancelled,
         });
     }
 
@@ -2564,7 +2558,7 @@ mod tests {
         )
         .unwrap();
         trigger.join().unwrap();
-        assert!(res2.timed_out);
+        assert!(!res2.timed_out);
         assert_eq!(res2.exit_code, 124);
         assert!(t1.elapsed() < Duration::from_secs(2), "abort took {:?}", t1.elapsed());
     }
