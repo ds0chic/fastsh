@@ -1629,10 +1629,14 @@ mod tests {
             err.contains("already has an active listener"),
             "unexpected error: {err}"
         );
+        // Reserve a different port without listening. Reusing the port just released by
+        // the first assertion lets a concurrent test claim it before the second probe.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = reserved.local_addr().unwrap().port();
         drop(listener);
 
-        // Exited process must NOT false-positive match even if a listener appears right after exit,
-        // and must return exited promptly without 120ms/iter loopback SYN stalls.
+        // An exited process must return promptly, not report readiness or wait for timeout.
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
