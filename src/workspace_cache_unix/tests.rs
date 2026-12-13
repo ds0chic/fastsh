@@ -153,7 +153,7 @@ fn recursive_walks_and_unverified_batches_bypass_cache() {
         cache.get_or_lead_tree(root, false, false, None, None),
         TreeLookup::Bypass
     ));
-    cache.put_tree(root, false, false, None, vec![], 0, None);
+    cache.put_tree(root, false, false, None, vec![], 0, false, None);
     assert!(cache.get_tree(root, false, false, None).is_none());
     let p = root.join("file");
     fs::write(&p, "real").unwrap();

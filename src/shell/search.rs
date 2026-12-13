@@ -81,6 +81,7 @@ impl<'a> WatchedWalk<'a> {
         cache: &workspace_cache::WorkspaceCache,
         cfg: &WalkConfig<'_>,
         skipped: usize,
+        applied_default_noise: bool,
     ) {
         cache.put_tree(
             self.root,
@@ -89,6 +90,7 @@ impl<'a> WatchedWalk<'a> {
             cfg.max_depth,
             std::mem::take(&mut self.entries),
             skipped,
+            applied_default_noise,
             Some((self.watcher.clone(), self.tree_epoch)),
         );
     }
@@ -355,6 +357,12 @@ pub(crate) struct WalkConfig<'a> {
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
     pub types: &'a [String],
+}
+
+impl WalkConfig<'_> {
+    fn apply_default_noise(&self, roots: &[PathBuf]) -> bool {
+        self.standard_filters && !self.no_ignore && !root_has_gitignore(roots)
+    }
 }
 
 pub(crate) struct WalkedFile {
@@ -686,7 +694,13 @@ impl WorkspaceWalk {
                 .iter()
                 .map(|r| cache.get_tree(r, cfg.hidden, cfg.no_ignore, cfg.max_depth))
                 .collect();
-            if let Some(trees) = trees {
+            // A mixed call walks every root without the default exclusions. A
+            // separately cached, filtered sibling cannot supply those entries.
+            if let Some(trees) = trees.filter(|trees| {
+                trees.windows(2).all(|pair| {
+                    pair[0].applied_default_noise == pair[1].applied_default_noise
+                })
+            }) {
                 let display_prefixes: Vec<DisplayPrefix> = trees
                     .iter()
                     .map(|t| DisplayPrefix::resolve(cfg.cwd, &t.root))
@@ -725,7 +739,7 @@ impl WorkspaceWalk {
         }
 
         let permit = WalkPermit::acquire();
-        let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
+        let apply_default_noise = cfg.apply_default_noise(cfg.roots);
         let walk_ticket = if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             WatchedWalk::begin(cache, &cfg.roots[0])
         } else {
@@ -1076,7 +1090,7 @@ impl WorkspaceWalk {
         );
         if let Some(mut ticket) = walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted) {
             ticket.entries = std::mem::take(collected_tree.get_mut());
-            ticket.store_tree(cache, cfg, skipped_ignored);
+            ticket.store_tree(cache, cfg, skipped_ignored, apply_default_noise);
             if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 let (batch_bytes, batch_bins) = take_preloads();
                 let (reset, mutation) = ticket.content_epochs;
@@ -1124,14 +1138,19 @@ impl WorkspaceWalk {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    let root = ticket.root;
+                    let root = std::slice::from_ref(ticket.root);
+                    // A sibling with ignore rules can disable the default exclusions
+                    // for this walk, but must not change this root's standalone tree.
+                    if !apply_default_noise && cfg.apply_default_noise(root) {
+                        continue;
+                    }
                     let skipped = Self::count_skipped_root(
-                        std::slice::from_ref(root),
+                        root,
                         cfg.hidden,
                         cfg.no_ignore,
                         apply_default_noise,
                     );
-                    ticket.store_tree(cache, cfg, skipped);
+                    ticket.store_tree(cache, cfg, skipped, apply_default_noise);
                 }
                 if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                     let (batch_bytes, batch_bins) = take_preloads();

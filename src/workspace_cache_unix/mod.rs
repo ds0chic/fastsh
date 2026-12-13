@@ -48,6 +48,7 @@ pub struct TreeRecord {
     pub root: PathBuf,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
+    pub applied_default_noise: bool,
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();

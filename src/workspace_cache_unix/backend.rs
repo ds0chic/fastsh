@@ -265,6 +265,7 @@ impl WorkspaceCache {
         _: Option<usize>,
         _: Vec<CachedFileEntry>,
         _: usize,
+        _: bool,
         _: Option<(Arc<DirWatcher>, u64)>,
     ) {
     }

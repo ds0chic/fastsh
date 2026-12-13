@@ -3450,6 +3450,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_root_noise_policy_is_independent_of_warmup_order() {
+        let raw = std::env::temp_dir().join(format!("fastsh_mixed_noise_{}", std::process::id()));
+        fs::create_dir_all(raw.join("A")).unwrap();
+        fs::create_dir_all(raw.join("B/node_modules")).unwrap();
+        fs::create_dir_all(raw.join("B/target")).unwrap();
+        fs::write(raw.join("A/.ignore"), "ignored.rs\n").unwrap();
+        fs::write(raw.join("A/ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        fs::write(raw.join("A/main.rs"), "pub fn app() {}\n").unwrap();
+        fs::write(raw.join("B/lib.rs"), "pub fn clean_symbol() {}\n").unwrap();
+        fs::write(raw.join("B/node_modules/a.rs"), "pub fn noisy_dep() {}\n").unwrap();
+        fs::write(raw.join("B/target/b.rs"), "pub fn noisy_build() {}\n").unwrap();
+        let base = canonicalize_clean(&raw).unwrap();
+        let cwd = base.to_string_lossy();
+
+        // The combined command keeps its original all-roots policy. Standalone
+        // B must still filter noise, even if A's rules disabled it in that walk.
+        let mixed = "A/main.rs\nB/lib.rs\nB/node_modules/a.rs\nB/target/b.rs\n";
+        for (cmd, expected) in [
+            ("rg --files A B", mixed),
+            ("rg --files B", "B/lib.rs\n"),
+            ("rg --files A", "A/main.rs\n"),
+            // Both standalone trees are warm. Merging them would omit B's noise.
+            ("rg -l 'fn' B A", mixed),
+            ("fd -t f B", "B/lib.rs\n"),
+            ("rg --files --no-ignore B", "B/lib.rs\nB/node_modules/a.rs\nB/target/b.rs\n"),
+            ("rg --files B", "B/lib.rs\n"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+        let outline = run_command("outline B", Some(&cwd), None).await.unwrap();
+        assert_eq!(outline.exit_code, 0, "{}", outline.stderr);
+        assert!(outline.stdout.contains("clean_symbol"), "{}", outline.stdout);
+        assert!(!outline.stdout.contains("noisy_"), "{}", outline.stdout);
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(&raw).unwrap();
+    }
+
+    #[tokio::test]
     async fn multi_root_preloads_respect_sibling_prefixes_and_invalidation() {
         let base = std::env::temp_dir().join(format!("fastsh_multi_preload_{}", std::process::id()));
         fs::create_dir_all(base.join("src")).unwrap();

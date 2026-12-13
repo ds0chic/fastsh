@@ -131,6 +131,7 @@ pub struct TreeRecord {
     pub root: PathBuf,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
+    pub applied_default_noise: bool,
     pub dirty: Arc<AtomicBool>,
     pub watcher_epoch: u64,
 }
@@ -1175,6 +1176,7 @@ impl WorkspaceCache {
         max_depth: Option<usize>,
         mut entries: Vec<CachedFileEntry>,
         skipped_ignored: usize,
+        applied_default_noise: bool,
         walk_ticket: Option<(Arc<DirWatcher>, u64)>,
     ) {
         if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
@@ -1223,6 +1225,7 @@ impl WorkspaceCache {
             root: canon_root,
             entries: Arc::new(entries),
             skipped_ignored,
+            applied_default_noise,
             dirty: Arc::new(AtomicBool::new(false)),
             watcher_epoch: walk_epoch,
         });
@@ -2582,6 +2585,7 @@ mod tests {
                 is_symlink: false,
             }],
             0,
+            false,
             Some(ticket),
         );
         assert!(cache.get_tree(&base, false, false, None).is_none());
@@ -2937,6 +2941,7 @@ mod tests {
                 })
                 .collect(),
             0,
+            false,
             Some(ticket),
         );
 
@@ -3120,6 +3125,7 @@ mod tests {
                 is_symlink: false,
             }],
             0,
+            false,
             Some(ticket),
         );
         drop(guard);
