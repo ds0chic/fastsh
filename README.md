@@ -1,5 +1,7 @@
 # fastsh
 
+**[macOS and Linux native preview](docs/UNIX.md)** · Apple Silicon, Intel Mac, Linux x86_64 and Linux ARM64 builds are available as GitHub Actions artifacts on this branch. See the Unix guide for requirements, checksums and opt-in MCP configuration. The installation, release and performance notes below describe Windows.
+
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 
 ---
