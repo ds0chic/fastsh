@@ -1215,7 +1215,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
     }
 
-    let apply_lines = |lines: Vec<String>, eol: &str, trailing_nl: bool| -> String {
+    let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> String {
         let total = lines.len();
         let mut out = String::new();
         let mut range_active = vec![false; rules.len()];
@@ -1229,6 +1229,18 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         for (idx, raw_line) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
+            // Only -i keeps terminators in the input. Strip them before matching
+            // and carry each line's own ending through substitutions and deletes.
+            let (eol, terminated) = match in_place_print_eol {
+                None => ("\n", true),
+                Some(_) if line.ends_with("\r\n") => ("\r\n", true),
+                Some(_) if line.ends_with('\n') => ("\n", true),
+                // Explicit p still prints a separator; default output does not.
+                Some(fallback) => (fallback, false),
+            };
+            if in_place_print_eol.is_some() && terminated {
+                line.truncate(line.len() - eol.len());
+            }
             let mut deleted = false;
             let mut quit = false;
             for (rule_idx, rule) in rules.iter().enumerate() {
@@ -1272,7 +1284,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
             if !deleted && !suppress_default {
                 out.push_str(&line);
-                if lnum < total || trailing_nl {
+                if terminated {
                     out.push_str(eol);
                 }
             }
@@ -1325,10 +1337,9 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         continue;
                     }
                     let raw = decoded.text;
-                    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-                    let trailing_nl = raw.is_empty() || raw.ends_with('\n');
-                    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-                    let updated = apply_lines(lines, eol, trailing_nl);
+                    let print_eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+                    let lines = raw.split_inclusive('\n').map(str::to_owned).collect();
+                    let updated = apply_lines(lines, Some(print_eol));
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -1383,7 +1394,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         Err(c) => return c,
     };
 
-    let out = apply_lines(lines, "\n", true);
+    let out = apply_lines(lines, None);
     if !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
@@ -1723,4 +1734,70 @@ pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
     ));
     let _ = stdout.write_all(out.as_bytes());
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::shell::run_command;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn sed_in_place_preserves_each_line_ending_and_backup_bytes() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_eol_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let cwd = dir.to_string_lossy();
+        let file = dir.join("mixed.txt");
+
+        let before = b"\xef\xbb\xbfalpha\nold\r\n\nlast\r";
+        fs::write(&file, before).unwrap();
+        let noop = run_command("sed -i 's/absent/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(noop.exit_code, 0, "{}", noop.stderr);
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        let edit = run_command("sed -i.bak 's/^old$/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(edit.exit_code, 0, "{}", edit.stderr);
+        assert_eq!(fs::read(&file).unwrap(), b"\xef\xbb\xbfalpha\nnew\r\n\nlast\r");
+        assert_eq!(fs::read(dir.join("mixed.txt.bak")).unwrap(), before);
+
+        for (script, input, expected) in [
+            ("2d", "a\nb\r\nc\n\n", "a\nc\n\n"),
+            ("2p", "a\nb\r\nc", "a\nb\r\nb\r\nc"),
+            ("3p", "a\nb\r\nc", "a\nb\r\nc\r\nc"),
+            ("s/b/B/p", "a\r\nb\nc", "a\r\nB\nB\nc"),
+            ("s/old/new/", "a\rold\rc", "a\rnew\rc"),
+            ("s/missing/new/", "", ""),
+        ] {
+            fs::write(&file, input).unwrap();
+            let cmd = format!("sed -i '{script}' mixed.txt");
+            let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(fs::read(&file).unwrap(), expected.as_bytes(), "{cmd}");
+        }
+
+        let utf16 = |s: &str| {
+            std::iter::once(0xfeff)
+                .chain(s.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        fs::write(&file, utf16("first\nold\r\nlast")).unwrap();
+        let edit = run_command("sed -i 's/old/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(edit.exit_code, 0, "{}", edit.stderr);
+        assert_eq!(fs::read(&file).unwrap(), utf16("first\nnew\r\nlast"));
+        let plain = run_command("sed 's/new/text/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(plain.exit_code, 0, "{}", plain.stderr);
+        assert_eq!(plain.stdout, "first\ntext\nlast\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

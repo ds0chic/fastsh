@@ -19,6 +19,7 @@ use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
+const SESSION_CANCELLED: &str = "session request cancelled";
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
@@ -405,9 +406,7 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
-        }
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
@@ -443,6 +442,7 @@ impl SessionManager {
         }
 
         self.ensure_capacity_before_spawn()?;
+        check_session_cancel(cancel)?;
 
         let env = runner_win::cached_process_env();
         // Preserve POSIX quoting, expansions and built-ins by passing the original text to /bin/sh.
@@ -592,17 +592,20 @@ impl SessionManager {
             ));
         }
 
-        let (initial_output, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
+        let waited = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
             wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
         } else {
             let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
             wait_until_output_or_exit(&shared, cap_ms, cancel)
         };
-        if is_cancelled(cancel) {
+        // A cancelled start must not leave a process whose id the caller never received.
+        let Some((initial_output, exited, exit_code, matched)) =
+            waited.filter(|_| !is_cancelled(cancel))
+        else {
             let _ = self.kill(&id);
-            return Err("session request cancelled".to_string());
-        }
+            return Err(SESSION_CANCELLED.into());
+        };
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -662,6 +665,7 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
@@ -681,10 +685,8 @@ impl SessionManager {
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
             wait_until_output_or_exit(&shared, wait_cap, cancel)
-        };
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
         }
+        .ok_or(SESSION_CANCELLED)?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -748,6 +750,7 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
@@ -760,14 +763,17 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
-        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
-        {
+        let start_cursor = {
             let stdin_guard = lock_unpoisoned(&stdin_arc);
             let stdin_h = stdin_guard
                 .as_ref()
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+            // An earlier writer may have held the pipe while this request was cancelled.
+            let cursor = lock_unpoisoned(&shared.0).end_offset();
+            check_session_cancel(cancel)?;
             runner_win::write_all_handle(stdin_h, input.as_bytes())?;
-        }
+            cursor
+        };
 
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
             let ms = t0.elapsed().as_millis();
@@ -784,10 +790,8 @@ impl SessionManager {
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(200).min(10_000);
             wait_until_output_or_exit(&shared, wait_cap, cancel)
-        };
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
         }
+        .ok_or(SESSION_CANCELLED)?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -920,6 +924,26 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+fn check_session_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        return Err(SESSION_CANCELLED.into());
+    }
+    Ok(())
+}
+
+/// None means cancelled. Decide under the output lock before consuming anything;
+/// rechecking after the drain could discard output that the caller never receives.
+fn finish_wait(
+    mut guard: MutexGuard<'_, SessionOutputState>,
+    cancel: Option<&AtomicBool>,
+    matched: bool,
+) -> Option<(String, bool, Option<i32>, bool)> {
+    if is_cancelled(cancel) {
+        return None;
+    }
+    Some((guard.drain_string(), guard.exited, guard.exit_code, matched))
+}
+
 fn drain_eof_grace<'a>(
     mut guard: std::sync::MutexGuard<'a, SessionOutputState>,
     cvar: &Condvar,
@@ -946,7 +970,7 @@ fn wait_until_output_or_exit(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     wait_cap_ms: u64,
     cancel: Option<&AtomicBool>,
-) -> (String, bool, Option<i32>, bool) {
+) -> Option<(String, bool, Option<i32>, bool)> {
     let (lock, cvar) = &**shared;
     let mut guard = lock_unpoisoned(lock);
     if wait_cap_ms > 0 {
@@ -965,8 +989,7 @@ fn wait_until_output_or_exit(
             guard = ng;
         }
     }
-    let mut guard = drain_eof_grace(guard, cvar, cancel);
-    (guard.drain_string(), guard.exited, guard.exit_code, true)
+    finish_wait(drain_eof_grace(guard, cvar, cancel), cancel, true)
 }
 
 fn wait_for_session_condition(
@@ -975,7 +998,7 @@ fn wait_for_session_condition(
     cap_ms: u64,
     start_cursor: Option<u64>,
     cancel: Option<&AtomicBool>,
-) -> (String, bool, Option<i32>, bool) {
+) -> Option<(String, bool, Option<i32>, bool)> {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
     let (lock, cvar) = &**shared;
 
@@ -1043,8 +1066,8 @@ fn wait_for_session_condition(
                     break;
                 }
             }
-            let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
-            (guard.drain_string(), guard.exited, guard.exit_code, connected)
+            let guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
+            finish_wait(guard, cancel, connected)
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
@@ -1086,19 +1109,21 @@ fn wait_for_session_condition(
                         }
                         scan_cursor = end_offset;
                         guard = lock_unpoisoned(lock);
-                        if guard.generation != snap_gen {
-                            continue;
-                        }
                     } else {
                         scan_cursor = end_offset;
                     }
                 }
-                if guard.is_fully_finished() {
+                // Check the deadline before rescanning: a busy session can change
+                // generation every time the lock is released for regex matching.
+                let now = Instant::now();
+                if now >= deadline {
                     matched = false;
                     break;
                 }
-                let now = Instant::now();
-                if now >= deadline {
+                if last_gen != Some(guard.generation) {
+                    continue;
+                }
+                if guard.is_fully_finished() {
                     matched = false;
                     break;
                 }
@@ -1111,7 +1136,7 @@ fn wait_for_session_condition(
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
             }
-            (guard.drain_string(), guard.exited, guard.exit_code, matched)
+            finish_wait(guard, cancel, matched)
         }
     }
 }
@@ -1629,10 +1654,14 @@ mod tests {
             err.contains("already has an active listener"),
             "unexpected error: {err}"
         );
+        // Reserve a different port without listening. Reusing the port just released by
+        // the first assertion lets a concurrent test claim it before the second probe.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = reserved.local_addr().unwrap().port();
         drop(listener);
 
-        // Exited process must NOT false-positive match even if a listener appears right after exit,
-        // and must return exited promptly without 120ms/iter loopback SYN stalls.
+        // An exited process must return promptly, not report readiness or wait for timeout.
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
@@ -1753,6 +1782,19 @@ mod tests {
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
 
+        let cancelled = AtomicBool::new(true);
+        let err = mgr
+            .write_opts_cancel(
+                &id,
+                platform_cmd("echo CANCELLED_WRITE\r\n", "echo CANCELLED_WRITE\n"),
+                None,
+                None,
+                None,
+                Some(&cancelled),
+            )
+            .unwrap_err();
+        assert_eq!(err, SESSION_CANCELLED);
+
         let echoed = mgr
             .write_opts(
                 &id,
@@ -1763,6 +1805,7 @@ mod tests {
             )
             .unwrap();
         assert!(echoed.contains("PING_ROUNDTRIP"), "got: {echoed:?}");
+        assert!(!echoed.contains("CANCELLED_WRITE"), "got: {echoed:?}");
         assert!(!echoed.contains("wait_for timed out"), "got: {echoed:?}");
 
         let killed = mgr.kill(&id).unwrap();
@@ -2093,7 +2136,8 @@ mod tests {
         });
 
         let spec = parse_wait_for("^ANCHORED$").unwrap();
-        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 2000, None, None);
+        let (out, _, _, matched) =
+            wait_for_session_condition(&shared, &spec, 2000, None, None).unwrap();
         writer.join().unwrap();
         assert!(matched, "expected ^ANCHORED$ to match on its own line");
         assert!(out.contains("x".repeat(100).as_str()));
@@ -2183,14 +2227,22 @@ mod tests {
         });
         let spec = parse_wait_for("READY").unwrap();
         let t0 = Instant::now();
-        let (_, _, _, matched) =
+        let result =
             wait_for_session_condition(&shared, &spec, 5000, Some(cursor_after_old), Some(&cancel));
         bg.join().unwrap();
-        assert!(!matched, "stale pre-cursor READY must not match");
+        assert!(result.is_none(), "stale pre-cursor READY must not match");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "cancellation should exit wait_for well before 5s cap"
         );
+
+        // All three cancellation paths must leave the unread bytes for the next read.
+        assert!(wait_until_output_or_exit(&shared, 0, Some(&cancel)).is_none());
+        let port = WaitForSpec::Port(1);
+        assert!(wait_for_session_condition(&shared, &port, 100, None, Some(&cancel)).is_none());
+        let next = wait_until_output_or_exit(&shared, 0, None).unwrap();
+        assert_eq!(next.0, "READY\n");
+        assert!(wait_until_output_or_exit(&shared, 0, None).unwrap().0.is_empty());
     }
 
     #[cfg(windows)]
