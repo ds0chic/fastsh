@@ -11,7 +11,8 @@ use std::ptr::{from_mut, from_ref, null_mut};
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ,
@@ -51,17 +52,40 @@ fn supports_posix_unlink(file: &File) -> io::Result<bool> {
     Ok(flags & FILE_SUPPORTS_POSIX_UNLINK_RENAME != 0)
 }
 
-// No delete-on-close: dropping this after a failed publication leaves the source intact.
-pub(super) struct PendingRemoval {
-    file: File,
-    readonly: bool,
+/// Prove source capabilities before creating a directory on the destination
+/// volume. A writable file may use the original handle-based disposition on
+/// older volumes, but never weaken the identity requirement for a move.
+pub(super) struct RemovalPlan {
+    expected: (u64, [u8; 16]),
+    posix: bool,
 }
 
-impl PendingRemoval {
-    pub(super) fn prepare(src: &Path, input: File) -> io::Result<Self> {
-        let expected = identity(&input)?;
+fn unsupported_readonly() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "source volume cannot remove a read-only file by handle",
+    )
+}
+
+impl RemovalPlan {
+    pub(super) fn probe(input: &File, readonly: bool) -> io::Result<Self> {
+        let expected = identity(input).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot verify source file identity: {e}"))
+        })?;
+        let posix = match supports_posix_unlink(input) {
+            Ok(supported) => supported,
+            Err(e) if readonly => return Err(e),
+            Err(_) => false,
+        };
+        if readonly && !posix {
+            return Err(unsupported_readonly());
+        }
+        Ok(Self { expected, posix })
+    }
+
+    pub(super) fn prepare(self, src: &Path, input: File) -> io::Result<PendingRemoval> {
         let verify = |file: &File| {
-            if identity(file)? != expected {
+            if identity(file)? != self.expected {
                 return Err(io::Error::other("source changed during move"));
             }
             Ok(())
@@ -83,25 +107,46 @@ impl PendingRemoval {
             .share_mode(FILE_SHARE_READ)
             .open(src)?;
         verify(&file)?;
-        let readonly = file.metadata()?.permissions().readonly();
-        if readonly && !supports_posix_unlink(&bridge)? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "source volume cannot remove a read-only file by handle",
-            ));
+        // Attributes can change even when data writes are denied by sharing.
+        if !self.posix && file.metadata()?.permissions().readonly() {
+            return Err(unsupported_readonly());
         }
-        Ok(Self { file, readonly })
+        Ok(PendingRemoval { file, posix: self.posix })
     }
+}
 
-    pub(super) fn remove(self) -> io::Result<()> {
+// No delete-on-close: dropping this after a failed publication leaves the source intact.
+pub(super) struct PendingRemoval {
+    file: File,
+    posix: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct CommittedBeforeCancellation;
+
+impl std::fmt::Display for CommittedBeforeCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("destination committed before cancellation; source was left intact")
+    }
+}
+
+impl std::error::Error for CommittedBeforeCancellation {}
+
+impl PendingRemoval {
+    pub(super) fn remove(self, cancelled: bool) -> io::Result<()> {
+        if cancelled {
+            return Err(io::Error::other(CommittedBeforeCancellation));
+        }
         let handle = self.file.as_raw_handle();
         // SAFETY: both forms use their matching class, typed buffer and size.
         // The DELETE handle is live through the call and closes on return.
-        let ok = if self.readonly {
-            // As in Rust's Windows unlink, don't change source attributes.
+        let ok = if self.posix {
+            // Use the same DELETE-authorized handle even if the read-only
+            // attribute changed. Keep the legacy protection for mapped images.
             let info = FILE_DISPOSITION_INFO_EX {
                 Flags: FILE_DISPOSITION_FLAG_DELETE
                     | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                    | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK
                     | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
             };
             unsafe {

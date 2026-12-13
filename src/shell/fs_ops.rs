@@ -2730,6 +2730,12 @@ fn transfer_failure(
         return 124;
     }
     stderr.push_str(&format!("{command}: {src}: {error}\n"));
+    // A cancelled move that already published its destination is not an
+    // ordinary interruption. Preserve both the diagnostic and cancellation.
+    #[cfg(windows)]
+    if error.get_ref().is_some_and(|e| e.is::<windows_move::CommittedBeforeCancellation>()) {
+        return 124;
+    }
     1
 }
 
@@ -2811,6 +2817,13 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
             "a staged transfer requires a regular file"));
     }
     let size = meta.len();
+    let (force, plan) = match op {
+        WindowsStage::ForcedCopy => (true, None),
+        WindowsStage::Move { force } => {
+            let plan = windows_move::RemovalPlan::probe(&input, meta.permissions().readonly())?;
+            (force, Some(plan))
+        }
+    };
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let sequence = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
     let suffix = format!("{}-{nonce:x}-{sequence:x}", std::process::id());
@@ -2830,11 +2843,11 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
             fs::set_permissions(&staged, perms)?;
         }
         check_transfer(ctx)?;
-        let (force, removal) = match op {
-            WindowsStage::ForcedCopy => (true, None),
-            WindowsStage::Move { force } => {
-                (force, Some(windows_move::PendingRemoval::prepare(src, input)?))
-            }
+        // Retain the input lease through publication for a forced copy.
+        let removal = if let Some(plan) = plan {
+            Some(plan.prepare(src, input)?)
+        } else {
+            None
         };
         rename_with_force(&staged, dst, force, ctx)?;
         Ok(removal)
@@ -2850,8 +2863,7 @@ fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -
     }
     let _ = fs::remove_dir(&dir);
     if let Some(source) = result? {
-        check_transfer(ctx)?;
-        source.remove()?;
+        source.remove(ctx.stats.abort_flag.load(Ordering::Acquire))?;
     }
     Ok(())
 }
@@ -3237,7 +3249,8 @@ mod transfer_tests {
         fs::write(&dst, b"old").unwrap();
         // Same length, different file identity.
         let other = File::open(&dst).unwrap();
-        assert!(windows_move::PendingRemoval::prepare(&src, other).is_err());
+        let plan = windows_move::RemovalPlan::probe(&other, false).unwrap();
+        assert!(plan.prepare(&src, other).is_err());
         // This independent reader permits the copy but not source deletion.
         let reader = File::options().read(true).share_mode(FILE_SHARE_READ).open(&src).unwrap();
         assert!(stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
@@ -3255,6 +3268,56 @@ mod transfer_tests {
         let perms = fs::metadata(&dst).unwrap().permissions();
         assert!(perms.readonly());
         clear_readonly(&dst, perms).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_after_publication_warns_and_retains_both_files() {
+        let base = fixture("committed_cancel");
+        let ctx = transfer_context(&base);
+        let src = base.join("source");
+        let dst = base.join("target");
+        let tmp = base.join("staged");
+        fs::write(&src, b"published").unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        fs::copy(&src, &tmp).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        rename_with_force(&tmp, &dst, false, &ctx).unwrap();
+
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        let err = removal.remove(ctx.stats.abort_flag.load(Ordering::Acquire)).unwrap_err();
+        let mut stderr = String::from("earlier diagnostic\n");
+        assert_eq!(transfer_failure(&ctx, "mv", "source", &err, &mut stderr), 124);
+        assert_eq!(stderr,
+            "earlier diagnostic\nmv: source: destination committed before cancellation; source was left intact\n");
+        assert_eq!(fs::read(src).unwrap(), b"published");
+        assert_eq!(fs::read(dst).unwrap(), b"published");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn source_removal_preserves_other_readers_and_accepts_a_late_readonly_attribute() {
+        use std::io::Read;
+
+        let base = fixture("late_readonly");
+        let src = base.join("source");
+        fs::write(&src, b"visible").unwrap();
+        let mut reader = File::open(&src).unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        removal.remove(false).unwrap();
+        assert!(!src.exists());
+        let mut contents = Vec::new();
+        reader.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"visible");
+        drop(reader);
         fs::remove_dir_all(base).unwrap();
     }
 
