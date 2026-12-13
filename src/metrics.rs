@@ -3745,6 +3745,48 @@ mod tests {
     }
 
     #[test]
+    fn conditions_and_case_patterns_are_not_shell_groups() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        for cmd in [
+            "[[ ( -f a || -f b ) ]]",
+            "[[ ( -f a || -f b ) && -d src ]]",
+            "([[ ( -f a || -f b ) ]]) 2>&1",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["test"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+        }
+        for cmd in [
+            "case $x in (cargo) rg x;; esac",
+            "case $x in\n (cargo|git) rg x;;\n (python) rg y;; esac",
+            "(case $x in cargo|git) rg x;; esac) 2>&1",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn closing_keywords_and_redirects_keep_the_last_command_codec() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let build = OutputCodec::BuildLog { preserve_warnings: false };
+        for cmd in [
+            "(cargo test) 2>&1",
+            "{ cargo test; }",
+            "if (rg x; grep y); then cargo test; fi 2>&1",
+            "for f in src; do cargo test; done",
+            "[[ ( -f a || -f b ) ]] || cargo test",
+            "( (rg x; cargo test) 2>&1 ) 3> 'my log'",
+        ] {
+            assert_eq!(classify_command_codec(cmd), build, "{cmd}");
+        }
+        assert_eq!(classify_command_codec("2>&1"), OutputCodec::Auto);
+        assert_eq!(classify_command_codec("(cargo test) 2>&1 | rg x"), OutputCodec::Search);
+        assert_eq!(classify_command_codec("(cargo test) 2>&1 && echo ok"), OutputCodec::Auto);
+    }
+
+    #[test]
     fn codecs_and_metrics_agree_on_wrappers_arguments_and_comments() {
         use crate::output::{OutputCodec, classify_command_codec};
         let build = r#"2>"my log" sudo --user builder stdbuf -o L env RUSTFLAGS="-D warnings" cargo.ps1 check # skip | cat"#;
