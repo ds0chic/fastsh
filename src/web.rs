@@ -23,8 +23,6 @@ use crate::digest::{self, DocKind, JumpHint};
 use crate::output;
 use crate::shell::SourceRef;
 
-#[allow(dead_code)]
-pub const DEFAULT_FETCH_MAX_CHARS: usize = 24_000;
 const MAX_TEXT_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BINARY_SAVE_BYTES: usize = 50 * 1024 * 1024;
 const CACHE_TTL_SECS: u64 = 3600;
@@ -1683,8 +1681,8 @@ pub async fn fetch_url(opts: FetchOptions) -> FetchResult {
     fetch_url_internal(opts, true, true, None, None).await
 }
 
-#[allow(dead_code)]
-pub async fn fetch_url_with_root(opts: FetchOptions, root: Option<&Path>) -> FetchResult {
+#[cfg(test)]
+async fn fetch_url_with_root(opts: FetchOptions, root: Option<&Path>) -> FetchResult {
     fetch_url_internal(opts, true, true, root, None).await
 }
 
@@ -3656,11 +3654,6 @@ pub struct SearchOutcome {
     pub original_bytes: usize,
     pub fetched_pages: usize,
     pub cached_hits: usize,
-}
-
-#[allow(dead_code)]
-pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
-    run_websearch_with_env(opts, &HashMap::new()).await
 }
 
 pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Option<usize>) -> usize {
