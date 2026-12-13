@@ -3714,6 +3714,33 @@ mod tests {
     }
 
     #[test]
+    fn shell_groups_expose_the_final_verb_but_substitutions_do_not() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        let search = "(cargo test; rg needle .)";
+        assert_eq!(extract_primary_ops(search), vec!["cargo", "rg"]);
+        assert!(!is_command_failure(search, &exit_one));
+        assert_eq!(classify_command_codec(search), OutputCodec::Search);
+
+        let build = "(rg needle . && (cargo test))";
+        assert_eq!(extract_primary_ops(build), vec!["rg", "cargo"]);
+        assert!(is_command_failure(build, &exit_one));
+        assert_eq!(
+            classify_command_codec(build),
+            OutputCodec::BuildLog { preserve_warnings: false }
+        );
+        let trailing = "(rg x; (cargo test)) && grep x f";
+        assert_eq!(extract_primary_ops(trailing), vec!["rg", "cargo", "grep"]);
+        assert!(!is_command_failure(trailing, &exit_one));
+        assert_eq!(classify_command_codec(trailing), OutputCodec::Search);
+
+        let arg = r#"echo $(cargo test; rg needle .) '(rg x; git status)' "(grep y | cat)""#;
+        assert_eq!(extract_primary_ops(arg), vec!["echo"]);
+        assert!(is_command_failure(arg, &exit_one));
+        assert_eq!(classify_command_codec(arg), OutputCodec::Auto);
+    }
+
+    #[test]
     fn codecs_and_metrics_agree_on_wrappers_arguments_and_comments() {
         use crate::output::{OutputCodec, classify_command_codec};
         let build = r#"2>"my log" sudo --user builder stdbuf -o L env RUSTFLAGS="-D warnings" cargo.ps1 check # skip | cat"#;

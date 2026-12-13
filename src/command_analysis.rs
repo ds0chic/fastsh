@@ -6,6 +6,9 @@ use std::borrow::Cow;
 /// Unquoted top-level commands and pipeline stages, borrowed from the input.
 /// No argument lists are built for stages the caller skips.
 pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
+    // Bare shell groups span stages. Parentheses attached to a word, such
+    // as $(...) substitutions, remain opaque within a single argument.
+    let mut groups = 0usize;
     std::iter::from_fn(move || {
         while !input.is_empty() {
             let mut quote = None;
@@ -28,6 +31,18 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                 }
                 match c {
                     '\'' | '"' | '`' => quote = Some(c),
+                    '(' if boundary && depth == 0 => {
+                        groups += 1;
+                        end = i;
+                        next = i + 1;
+                        break;
+                    }
+                    ')' if groups != 0 && depth == 0 => {
+                        groups -= 1;
+                        end = i;
+                        next = i + 1;
+                        break;
+                    }
                     '(' => depth += 1,
                     ')' => depth = depth.saturating_sub(1),
                     '#' if boundary && depth == 0 => {
