@@ -2746,32 +2746,78 @@ fn rename_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::
     }
 }
 
+#[cfg(windows)]
+mod windows_move;
+
+#[cfg(windows)]
+enum WindowsStage {
+    ForcedCopy,
+    Move { force: bool },
+}
+
+#[cfg(windows)]
+fn create_transfer_dir(dst: &Path, ctx: &ExecCtx, suffix: &str) -> io::Result<PathBuf> {
+    for attempt in 0..8 {
+        check_transfer(ctx)?;
+        let dir = dst.with_file_name(format!(".fastsh-transfer-{suffix}-{attempt}"));
+        if let Some(root) = &ctx.root {
+            check_path_within_clean_root(root, &dir, PathAccess::Write)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free transfer directory"))
+}
+
 // Windows fs::copy uses the native copy API, unlike a byte stream which
 // would silently drop alternate data streams. Stage on the target volume.
 #[cfg(windows)]
-fn stage_windows_copy(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -> io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+    use std::sync::atomic::AtomicU64;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
 
     check_transfer(ctx)?;
     check_copy_target(dst)?;
-    let meta = fs::symlink_metadata(src)?;
+    // Only explicit file symlinks in cp may resolve to a regular source.
+    // Never turn a move into a copy-and-delete of a link's target.
+    let resolved;
+    let src = if matches!(op, WindowsStage::ForcedCopy)
+        && fs::symlink_metadata(src)?.file_type().is_symlink_file()
+    {
+        resolved = canonicalize_clean(src)?;
+        if let Some(root) = &ctx.root {
+            check_path_within_clean_root(root, &resolved, PathAccess::Read)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        resolved.as_path()
+    } else {
+        src
+    };
+    let input = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(src)?;
+    let meta = input.metadata()?;
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "a staged transfer requires a regular file"));
     }
-    // Hold a read-only sharing lease through the copy and destination commit.
-    let input = File::options().read(true).share_mode(FILE_SHARE_READ).open(src)?;
-    let size = input.metadata()?.len();
+    let size = meta.len();
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let dir = dst.with_file_name(format!(".fastsh-transfer-{}-{nonce}", std::process::id()));
-    if let Some(root) = &ctx.root {
-        check_path_within_clean_root(root, &dir, PathAccess::Write)
-            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-    }
-    fs::create_dir(&dir)?;
+    let sequence = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!("{}-{nonce:x}-{sequence:x}", std::process::id());
+    let dir = create_transfer_dir(dst, ctx, &suffix)?;
     let staged = dir.join("data");
     let result = (|| {
+        check_transfer(ctx)?;
         if fs::copy(src, &staged)? != size {
             return Err(io::Error::other("incomplete staged copy"));
         }
@@ -2783,7 +2829,15 @@ fn stage_windows_copy(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io:
         if perms.readonly() {
             fs::set_permissions(&staged, perms)?;
         }
-        rename_with_force(&staged, dst, force, ctx)
+        check_transfer(ctx)?;
+        let (force, removal) = match op {
+            WindowsStage::ForcedCopy => (true, None),
+            WindowsStage::Move { force } => {
+                (force, Some(windows_move::PendingRemoval::prepare(src, input)?))
+            }
+        };
+        rename_with_force(&staged, dst, force, ctx)?;
+        Ok(removal)
     })();
     // Clean only our staging file and the empty directory, never a tree.
     if result.is_err() {
@@ -2795,7 +2849,11 @@ fn stage_windows_copy(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io:
         let _ = fs::remove_file(&staged);
     }
     let _ = fs::remove_dir(&dir);
-    result
+    if let Some(source) = result? {
+        check_transfer(ctx)?;
+        source.remove()?;
+    }
+    Ok(())
 }
 
 fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
@@ -2804,9 +2862,7 @@ fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Re
     // from the retry. Unix keeps its original native cross-device error.
     #[cfg(windows)]
     if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::CrossesDevices) {
-        stage_windows_copy(src, dst, force, ctx)?;
-        check_transfer(ctx)?;
-        return fs::remove_file(src);
+        return stage_windows_copy(src, dst, WindowsStage::Move { force }, ctx);
     }
     result
 }
@@ -2819,7 +2875,7 @@ fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -
         Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
             #[cfg(windows)]
             {
-                stage_windows_copy(src, target, true, ctx)
+                stage_windows_copy(src, target, WindowsStage::ForcedCopy, ctx)
             }
             #[cfg(unix)]
             {
@@ -3140,17 +3196,89 @@ mod transfer_tests {
         fs::create_dir(&dir).unwrap();
         fs::write(&src, b"new").unwrap();
         fs::write(&dst, b"previous").unwrap();
-        assert!(stage_windows_copy(&dir, &dst, true, &ctx).is_err());
+        assert!(stage_windows_copy(&dir, &dst, WindowsStage::ForcedCopy, &ctx).is_err());
         assert_eq!(fs::read(&src).unwrap(), b"new");
         assert_eq!(fs::read(&dst).unwrap(), b"previous");
         let locked = File::options().read(true).write(true).open(&src).unwrap();
-        assert!(stage_windows_copy(&src, &dst, true, &ctx).is_err());
+        assert!(stage_windows_copy(&src, &dst, WindowsStage::ForcedCopy, &ctx).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"previous");
         drop(locked);
-        stage_windows_copy(&src, &dst, true, &ctx).unwrap();
+        stage_windows_copy(&src, &dst, WindowsStage::ForcedCopy, &ctx).unwrap();
         assert_eq!(fs::read(&src).unwrap(), b"new");
         assert_eq!(fs::read(&dst).unwrap(), b"new");
         assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transfer_directory_retries_without_touching_an_existing_sibling() {
+        let base = fixture("collision");
+        let ctx = transfer_context(&base);
+        let prior = base.join(".fastsh-transfer-test-0");
+        fs::create_dir(&prior).unwrap();
+        let dir = create_transfer_dir(&base.join("dst"), &ctx, "test").unwrap();
+        assert_eq!(dir, base.join(".fastsh-transfer-test-1"));
+        assert!(prior.is_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_move_requires_same_identity_and_delete_access_before_publish() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let base = fixture("move_guard");
+        let ctx = transfer_context(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        // Same length, different file identity.
+        let other = File::open(&dst).unwrap();
+        assert!(windows_move::PendingRemoval::prepare(&src, other).is_err());
+        // This independent reader permits the copy but not source deletion.
+        let reader = File::options().read(true).share_mode(FILE_SHARE_READ).open(&src).unwrap();
+        assert!(stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        drop(reader);
+
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        let perms = fs::metadata(&dst).unwrap().permissions();
+        assert!(perms.readonly());
+        clear_readonly(&dst, perms).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_copy_reads_an_explicit_file_symlink_but_move_never_removes_its_target() {
+        let base = fixture("link_copy");
+        let ctx = transfer_context(&base);
+        let src = base.join("src");
+        let link = base.join("link");
+        let dst = base.join("dst");
+        fs::write(&src, b"linked").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&src, &link) {
+            fs::remove_dir_all(base).unwrap();
+            if e.raw_os_error() == Some(1314) { // No symlink privilege.
+                return;
+            }
+            panic!("create file symlink: {e}");
+        }
+        stage_windows_copy(&link, &dst, WindowsStage::ForcedCopy, &ctx).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"linked");
+        assert!(stage_windows_copy(&link, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&src).unwrap(), b"linked");
         fs::remove_dir_all(base).unwrap();
     }
 
