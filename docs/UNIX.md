@@ -1,6 +1,6 @@
 # Native macOS and Linux builds
 
-The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Download **one** matching archive and `SHA256SUMS.txt` from [fastsh v1.5.0](https://github.com/ds0chic/fastsh/releases/tag/v1.5.0). The included `BUILD.json` identifies the version, source commit, build run, native target and executable checksum.
+The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Download **one** matching archive and `SHA256SUMS.txt` from [fastsh v1.5.2](https://github.com/ds0chic/fastsh/releases/tag/v1.5.2). The included `BUILD.json` identifies the version, source commit, build run, native target and executable checksum.
 
 | Release archive | Native CI environment | Runtime |
 | --- | --- | --- |

@@ -5,8 +5,10 @@ on:
     branches: [release/fastsh-1.5.0]
     tags:
       - "v*"
-      # v1.5.0 is staged as a single release with all six native artifacts.
+      # These versions are staged as single releases with all six native artifacts.
       - "!v1.5.0"
+      - "!v1.5.1"
+      - "!v1.5.2"
   workflow_dispatch:
 
 permissions:
@@ -113,7 +115,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-windows
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v1.5.0'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v1.5.0' && github.ref != 'refs/tags/v1.5.1' && github.ref != 'refs/tags/v1.5.2'
     runs-on: ubuntu-latest
     permissions:
       contents: write

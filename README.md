@@ -1,6 +1,6 @@
 # fastsh
 
-**[Download fastsh v1.5.0](https://github.com/ds0chic/fastsh/releases/tag/v1.5.0)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
+**[Download fastsh v1.5.2](https://github.com/ds0chic/fastsh/releases/tag/v1.5.2)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
 
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 
