@@ -30,7 +30,7 @@ impl Temp {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "fastsh-cache-macos-{}-{}",
+            "fastsh-cache-unix-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -283,4 +283,29 @@ fn concurrent_reads_observe_external_edits_between_rounds() {
             }
         });
     }
+}
+
+#[test]
+fn external_invalidation_and_recency_survive_repeated_evictions() {
+    let dir = Temp::new();
+    let cache = WorkspaceCache::with_capacity(true, 8);
+    let sub = dir.0.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let kept = dir.0.join("kept");
+    let changed = sub.join("changed");
+    let other = sub.join("other");
+    for p in [&kept, &changed, &other] {
+        fs::write(p, b"data").unwrap();
+    }
+    cache.read_file_verified(&kept).unwrap();
+    for _ in 0..8 {
+        cache.read_file_verified(&changed).unwrap();
+        assert!(cache.get_cached_bytes(&kept).is_some());
+        cache.read_file_verified(&other).unwrap();
+        assert!(cache.get_cached_bytes(&changed).is_none());
+        cache.invalidate_tree_external(&sub);
+        assert!(cache.get_cached_bytes(&other).is_none());
+        assert_eq!(cache.stats_summary().2, 4);
+    }
+    assert!(cache.get_cached_bytes(&kept).is_some());
 }

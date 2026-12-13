@@ -6,7 +6,7 @@ use super::{
     MAX_SINGLE_CACHED_FILE_BYTES,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -110,6 +110,11 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<PathBuf, (Arc<Entry>, u64)>,
+    // Keep eviction off the O(MAX_ENTRIES) path inside the shared mutex.
+    // A parallel miss may complete long after other lookups, so number
+    // actual publications and touches rather than using the hit counters.
+    recency: BTreeMap<u64, PathBuf>,
+    tick: u64,
     bytes: usize,
     generation: u64,
     hits: u64,
@@ -118,9 +123,18 @@ struct State {
 
 impl State {
     fn remove(&mut self, key: &Path) {
-        if let Some((old, _)) = self.entries.remove(key) {
+        if let Some((old, tick)) = self.entries.remove(key) {
+            self.recency.remove(&tick);
             self.bytes -= old.content.cost();
         }
+    }
+
+    fn touch(&mut self, key: &Path) {
+        let (_, previous) = self.entries.get_mut(key).expect("verified cache hit");
+        let path = self.recency.remove(previous).expect("missing cache index");
+        self.tick += 1;
+        *previous = self.tick;
+        self.recency.insert(self.tick, path);
     }
 
     fn insert(&mut self, key: PathBuf, entry: Entry, budget: usize) {
@@ -130,18 +144,14 @@ impl State {
             return;
         }
         while self.entries.len() >= MAX_ENTRIES || self.bytes + cost > budget {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, tick))| tick)
-                .expect("nonempty cache exceeds budget")
-                .0
-                .clone();
-            self.remove(&oldest);
+            let (_, oldest) = self.recency.pop_first().expect("cache exceeds budget");
+            let (old, _) = self.entries.remove(&oldest).expect("missing cache entry");
+            self.bytes -= old.content.cost();
         }
         self.bytes += cost;
-        self.entries
-            .insert(key, (Arc::new(entry), self.hits + self.misses));
+        self.tick += 1;
+        self.recency.insert(self.tick, key.clone());
+        self.entries.insert(key, (Arc::new(entry), self.tick));
     }
 }
 
@@ -189,6 +199,7 @@ impl WorkspaceCache {
         let mut state = self.state.lock();
         state.generation = state.generation.wrapping_add(1);
         state.entries.clear();
+        state.recency.clear();
         state.bytes = 0;
     }
 
@@ -211,10 +222,11 @@ impl WorkspaceCache {
         let mut state = self.state.lock();
         state.generation = state.generation.wrapping_add(1);
         // Path::starts_with compares components, including their original bytes.
-        let State { entries, bytes, .. } = &mut *state;
-        entries.retain(|p, (entry, _)| {
+        let State { entries, recency, bytes, .. } = &mut *state;
+        entries.retain(|p, (entry, tick)| {
             let keep = key.as_ref().is_some_and(|k| !p.starts_with(k));
             if !keep {
+                recency.remove(tick);
                 *bytes -= entry.content.cost();
             }
             keep
@@ -321,11 +333,10 @@ impl WorkspaceCache {
         // Disk I/O outside the lock. Only touch or evict the version we inspected.
         let result = candidate.content.validate(file, stamp.size, skip_binary);
         let mut s = self.state.lock();
-        let tick = s.hits + s.misses + 1;
-        if let Some((current, last_used)) = s.entries.get_mut(key) {
+        if let Some((current, _)) = s.entries.get(key) {
             if Arc::ptr_eq(current, &candidate) {
                 if result.is_some() {
-                    *last_used = tick;
+                    s.touch(key);
                     s.hits += 1;
                     return (result, generation);
                 }

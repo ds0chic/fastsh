@@ -2259,6 +2259,14 @@ mod tests {
 
     #[tokio::test]
     async fn micro_gate_falls_through_for_preprocess_triggers() {
+        #[cfg(unix)]
+        let cases = [
+            ("dirname /f/a/b", "/f/a"),
+            ("dirname c:/a/b", "c:/a"),
+            ("basename /dev/null", "null"),
+            ("echo c:/a/b", "c:/a/b"),
+        ];
+        #[cfg(windows)]
         let cases = [
             ("dirname /f/a/b", "F:/a"),
             ("dirname c:/a/b", "C:/a"),

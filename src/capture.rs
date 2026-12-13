@@ -81,6 +81,7 @@ impl CappedWriter {
         }
     }
 
+    #[cfg(any(windows, test))]
     /// Raw pipe readers preserve the prefix byte-for-byte, even mid-codepoint.
     pub(crate) fn into_raw_bytes(self) -> Vec<u8> {
         self.buf

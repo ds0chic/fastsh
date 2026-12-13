@@ -1,4 +1,4 @@
-//! Native Windows CNG and macOS CommonCrypto hashing built-ins
+//! Native Windows CNG, macOS CommonCrypto and Linux OpenSSL hashing built-ins
 //! (`md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum`) and shared
 //! SHA-256 verification helper for `fastsh update`.
 
