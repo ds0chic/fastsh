@@ -106,6 +106,9 @@ def verify_files(mcp, root):
     require("確定申告" in mcp.run("rg -E cp932 確定申告 legacy"), "cp932")
     (root / "utf16").write_bytes("您好\n".encode("utf-16"))
     require("您好" in mcp.run("rg 您好 utf16"), "UTF-16 BOM")
+    (root / "nobom").write_bytes("wideword\n".encode("utf-16-le"))
+    require("wideword" in mcp.run("FASTSH_FALLBACK_ENCODING=utf-16le rg wideword nobom"),
+            "UTF-16 fallback without BOM")
     print("OK: root fence, POSIX paths, UTF-8/16 and cp932, modes, native child and hashes")
 
 
@@ -132,6 +135,8 @@ def verify_search(mcp, root):
     count(2)
     first.write_bytes(b"\0ATCH\n")
     count(1)
+    require("binary file matches" in mcp.run("rg ATCH a/first"), "explicit binary skipped")
+    require("ATCH" in mcp.run("rg -a ATCH a/first"), "text override ignored")
     first.write_bytes(b"MATCH\n")
     count(2)
     added = a / "third"
@@ -139,6 +144,8 @@ def verify_search(mcp, root):
     count(3)
     added.unlink()
     count(2)
+    (a / "large").write_bytes(b"x" * (512 * 1024) + b"\nMATCH\n")
+    count(3)
     print("OK: disjoint roots, duplicate roots, warm reads, edits, binary transition, create/delete")
 
 
@@ -170,7 +177,9 @@ def verify_processes(mcp, root):
     mcp.call("session", action="kill", id=id_)
     wait_gone(int(pid))
     require(id_ not in mcp.call("session", action="list"), "session retained")
-    mcp.run("/bin/sleep 15", timeout_ms=100, error=True)
+    started = time.monotonic()
+    timeout = mcp.run("/bin/sleep 15", timeout_ms=100, error=True)
+    require("timed out" in timeout and time.monotonic() - started < 5, timeout)
     # Wait for a real foreground child before cancellation. A client may not
     # receive a response to the cancelled request, so probe the next request.
     command = "/bin/sh -c 'echo $$ > live.pid; exec /bin/sleep 30'"
@@ -207,7 +216,9 @@ def verify(binary, base):
     require(cli("run", "-q", "--cwd", str(root), cmd) == "LOWER UPPER", "CLI pipeline")
     batch = cli("batch", "--stdin", stdin=json.dumps(["printf left", {"cmd": "printf right"}]))
     require("left" in batch and "right" in batch, batch)
-    require("fastsh doctor" in cli("doctor"), "doctor")
+    doctor = cli("doctor")
+    os_name = "macOS" if sys.platform == "darwin" else "Linux"
+    require(f"OS / CPU: {os_name}" in doctor and re.search(r"self-test:\s+PASS", doctor), doctor)
     require("unavailable" in cli("update", "--check", expected=1), "unexpected update channel")
     print("OK: CLI run/batch, case-sensitive environment, doctor, Unix updater disabled")
 
@@ -221,6 +232,12 @@ def verify(binary, base):
     target = home / ".local/bin/fastsh"
     cli("install", "--dry-run")
     require(not target.exists(), "dry-run copied an executable")
+    require("--only" in cli("install", "--with-rules", expected=1), "ambiguous rule install")
+    target.parent.mkdir(parents=True)
+    target.symlink_to(profile)
+    require("symlink" in cli("install", expected=1), "symlink target overwritten")
+    require(target.is_symlink() and profile.read_text() == "{}", "symlink destination changed")
+    target.unlink()
     cli("install")
     require(target.read_bytes() == binary.read_bytes() and os.access(target, os.X_OK), "install")
     require(profile.read_text() == "{}" and not list(cursor.iterdir()), "implicit registration")
@@ -243,6 +260,16 @@ def verify(binary, base):
         mcp.close()
     cli("uninstall")
     require("fastsh" not in profile.read_text() and settings.read_text() == "{}", "cleanup")
+    # Validate actual per-platform state locations without touching the runner's home.
+    env.pop("FASTSH_NO_METRICS")
+    env["XDG_STATE_HOME"] = str(home / "state")
+    directory = home / ("Library/Application Support" if sys.platform == "darwin" else "state")
+    ledger = directory / "fastsh" / "metrics.jsonl"
+    require(not ledger.exists(), "metrics opt-out ignored")
+    cli("run", "-q", "echo metrics-fixture")
+    require(ledger.stat().st_mode & 0o777 == 0o600, "unexpected metrics file mode")
+    require(ledger.read_text().strip(), "empty usage ledger")
+    json.loads(cli("stats", "--json"))
     print("Native Unix smoke tests passed")
 
 
