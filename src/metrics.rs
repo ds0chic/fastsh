@@ -3768,6 +3768,60 @@ mod tests {
     }
 
     #[test]
+    fn case_headers_stop_before_real_commands_and_do_not_emit_labels() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        assert!(extract_primary_ops("case $x in esac").is_empty());
+        for cmd in [
+            "case $x in esac; cargo test | rg x",
+            "case $x in(a|b) cargo test | rg x;; esac",
+            "case $x in(a|b)cargo test | rg x;; esac",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["cargo", "rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+        for cmd in [
+            "case $x\nin\n (cargo|git) rg x;; esac",
+            "case $x in\n (cargo|\\\n git) rg x;; esac",
+            "case $x in (esac) rg x;; esac",
+            "case esac in (cargo) rg x;; esac",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["rg"], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn conditional_terminators_and_timed_groups_preserve_the_tail() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        let pattern = "[[ $x == ]]foo || -f b ]]";
+        assert_eq!(extract_primary_ops(pattern), ["test"]);
+        assert!(!is_command_failure(pattern, &exit_one));
+
+        for (cmd, first) in [
+            ("[[ ( -f a || -f b )]] && cargo test", "test"),
+            ("time -p(rg x; cargo test)", "rg"),
+        ] {
+            assert_eq!(extract_primary_ops(cmd), [first, "cargo"], "{cmd}");
+            assert!(is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(
+                classify_command_codec(cmd),
+                OutputCodec::BuildLog { preserve_warnings: false },
+                "{cmd}"
+            );
+        }
+        for (cmd, first) in [
+            ("[[ ( -f a || -f b )]]|| rg x", "test"),
+            ("time -p (cargo test; rg x)", "cargo"),
+        ] {
+            assert_eq!(extract_primary_ops(cmd), [first, "rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+    }
+
+    #[test]
     fn closing_keywords_and_redirects_keep_the_last_command_codec() {
         use crate::output::{OutputCodec, classify_command_codec};
         let build = OutputCodec::BuildLog { preserve_warnings: false };

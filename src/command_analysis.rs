@@ -6,15 +6,19 @@ use std::borrow::Cow;
 /// A word boundary also starts arguments and comments. Only a new command
 /// (possibly after shell keywords) can introduce a standalone shell group.
 fn command_position(prefix: &str) -> bool {
-    prefix.split_whitespace().all(|word| matches!(
-        word, "!" | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time"
-    ))
+    let mut after_time = false;
+    prefix.split_whitespace().all(|word| {
+        let valid = matches!(
+            word, "!" | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time"
+        ) || (after_time && word == "-p");
+        after_time = word == "time";
+        valid
+    })
 }
 
-fn command_keyword(input: &str, i: usize, keyword: &str) -> bool {
-    let Some(rest) = input[i..].strip_prefix(keyword) else { return false };
-    (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&<>()".contains(c)))
-        && command_position(&input[..i])
+fn keyword_at(input: &str, keyword: &str) -> bool {
+    let Some(rest) = input.strip_prefix(keyword) else { return false };
+    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&<>()".contains(c))
 }
 
 /// Unquoted top-level commands and pipeline stages, borrowed from the input.
@@ -30,6 +34,9 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
             let mut depth = 0usize;
             let mut boundary = true;
             let mut in_test = false;
+            // A case header may span lines. Never emit its subject, 'in' or patterns
+            // as a command. A body ending in ';;' is still a real stage.
+            let mut skip_header = case_pattern;
             let mut end = input.len();
             let mut next = end;
             let mut chars = input.char_indices().peekable();
@@ -47,19 +54,26 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                 }
                 match c {
                     '\'' | '"' | '`' => quote = Some(c),
-                    '[' if boundary && depth == 0 && command_keyword(input, i, "[[") => in_test = true,
-                    ']' if in_test && boundary && depth == 0 && input[i..].starts_with("]]") => {
-                        in_test = false;
-                    }
-                    'c' if boundary && depth == 0 && command_keyword(input, i, "case") => {
+                    '[' if boundary && depth == 0 && keyword_at(&input[i..], "[[")
+                        && command_position(&input[..i]) => in_test = true,
+                    // The ')' of a grouped condition can touch ']]', but a pattern
+                    // like ']]foo' isn't the closing token.
+                    ']' if in_test && depth == 0 && (boundary || input[..i].ends_with(')'))
+                        && keyword_at(&input[i..], "]]") => in_test = false,
+                    'c' if boundary && depth == 0 && keyword_at(&input[i..], "case")
+                        && command_position(&input[..i]) => {
                         case_pattern = true;
+                        skip_header = true;
                     }
-                    'e' if case_pattern && boundary && depth == 0 && command_keyword(input, i, "esac") => {
+                    // 'esac' may follow 'in' directly for an empty case. Don't
+                    // mistake the subject or a parenthesized label for that keyword.
+                    'e' if case_pattern && boundary && depth == 0 && keyword_at(&input[i..], "esac")
+                        && matches!(input[..i].split_whitespace().next_back(), None | Some("in")) => {
                         case_pattern = false;
                     }
-                    // A case arm starts with an optional '(' and ends its pattern
-                    // with ')'. Neither the label nor its alternatives are verbs.
-                    '(' if case_pattern && boundary && depth == 0 => {}
+                    // The optional opening parenthesis can be adjacent to 'in'.
+                    '(' if case_pattern && depth == 0
+                        && (boundary || input[..i].split_whitespace().next_back() == Some("in")) => {}
                     ')' if case_pattern && depth == 0 => {
                         case_pattern = false;
                         end = 0;
@@ -67,9 +81,11 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                         break;
                     }
                     '|' if case_pattern => {}
-                    '(' if boundary && depth == 0 && command_position(&input[..i]) => {
+                    '(' if depth == 0 && (boundary || input[..i].ends_with("-p"))
+                        && command_position(&input[..i]) => {
                         groups += 1;
-                        end = i;
+                        // The prefix (including 'time -p') is not a separate verb.
+                        end = 0;
                         next = i + 1;
                         break;
                     }
@@ -112,7 +128,7 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
             }
             let stage = input[..end].trim();
             input = &input[next..];
-            if !stage.is_empty() {
+            if !skip_header && !stage.is_empty() {
                 return Some(stage);
             }
         }
@@ -277,7 +293,6 @@ pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
     let mut accepts_flags = false;
     let mut skip_value = false;
     let mut skip_duration = false;
-    let mut case_header = 0;
     let mut env_has_warnings = false;
 
     for word in args.by_ref() {
@@ -285,12 +300,6 @@ pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
         if skip_value {
             skip_value = false;
             continue;
-        }
-        if case_header > 0 {
-            case_header -= 1;
-            if case_header != 0 || tok == "in" {
-                continue;
-            }
         }
         if let Some(w) = wrapper.as_deref() {
             if accepts_flags && tok.starts_with('-') {
@@ -308,10 +317,6 @@ pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
         } else {
             if tok == "for" {
                 return None;
-            }
-            if tok == "case" {
-                case_header = 2;
-                continue;
             }
             if tok.ends_with(')') && !tok.starts_with(['(', '$']) {
                 continue;
