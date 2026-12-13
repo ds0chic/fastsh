@@ -9,7 +9,7 @@ use grep_matcher::{Captures, Matcher};
 use grep_regex::RegexMatcherBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
-use crate::atomic_fs::write_atomic_safe;
+use crate::atomic_fs::{write_atomic_safe, SafeAtomicFile};
 use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
@@ -1163,6 +1163,62 @@ fn apply_sed_sub(
     (String::from_utf8_lossy(&out).into_owned(), true)
 }
 
+enum SedEditError {
+    Cancelled,
+    Target(std::io::Error),
+    Backup(std::io::Error),
+}
+
+fn commit_sed_edit(
+    target: &Path,
+    edited: &[u8],
+    backup: Option<(&Path, &[u8])>,
+    root: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), SedEditError> {
+    let stage = |path: &Path, bytes: &[u8]| -> std::io::Result<SafeAtomicFile> {
+        let mut file = SafeAtomicFile::create(path, root, true)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(file)
+    };
+    if cancelled() {
+        return Err(SedEditError::Cancelled);
+    }
+    #[cfg(windows)]
+    {
+        // Windows otherwise discovers a read-only target only at rename.
+        let meta = std::fs::symlink_metadata(target).map_err(SedEditError::Target)?;
+        if !meta.is_file() || meta.permissions().readonly() || super::fence::is_reparse_or_symlink(&meta) {
+            return Err(SedEditError::Target(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied, "target is read-only or not a regular file",
+            )));
+        }
+    }
+    let replacement = stage(target, edited).map_err(SedEditError::Target)?;
+    let staged_backup = if let Some((path, original)) = backup {
+        if cancelled() {
+            return Err(SedEditError::Cancelled);
+        }
+        Some(stage(path, original).map_err(SedEditError::Backup)?)
+    } else {
+        None
+    };
+    if cancelled() {
+        return Err(SedEditError::Cancelled);
+    }
+
+    // Commit point: both files are flushed. Each rename is atomic, not the
+    // pair. Once the backup is published, finish the edit even if cancelled.
+    let saved = staged_backup.map(SafeAtomicFile::commit).transpose().map_err(SedEditError::Backup)?;
+    replacement.commit().map(|_| ()).map_err(|e| {
+        SedEditError::Target(match saved {
+            Some(path) => std::io::Error::new(e.kind(), format!("{e}; original saved in '{}'", path.display())),
+            None => e,
+        })
+    })
+}
+
 pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
@@ -1301,21 +1357,6 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
             return 2;
         }
         let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
-        // None means cancellation. Drop the staged sibling instead of publishing
-        // it if the request was cancelled while writing either file.
-        let write_staged = |path: &Path, bytes: &[u8]| -> std::io::Result<Option<PathBuf>> {
-            if aborted() {
-                return Ok(None);
-            }
-            let mut staged =
-                crate::atomic_fs::SafeAtomicFile::create(path, ctx.root.as_deref(), true)?;
-            staged.write_all(bytes)?;
-            staged.flush()?;
-            if aborted() {
-                return Ok(None);
-            }
-            staged.commit().map(Some)
-        };
         let mut code = 0;
         for f in &files {
             if aborted() {
@@ -1367,7 +1408,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                             continue;
                         }
                     };
-                    if !backup_ext.is_empty() {
+                    let backup_path = if !backup_ext.is_empty() {
                         let mut bak_os = clean.as_os_str().to_os_string();
                         bak_os.push(&backup_ext);
                         let bak_cand = PathBuf::from(bak_os);
@@ -1384,20 +1425,19 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                             }
                             None => bak_cand,
                         };
-                        match write_staged(&bak_path, &raw_bytes) {
-                            Ok(Some(_)) => {}
-                            Ok(None) => return 124,
-                            Err(e) => {
-                                let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
-                                code = 2;
-                                continue;
-                            }
+                        Some(bak_path)
+                    } else {
+                        None
+                    };
+                    let backup = backup_path.as_deref().map(|path| (path, raw_bytes.as_slice()));
+                    match commit_sed_edit(&clean, &encoded, backup, ctx.root.as_deref(), aborted) {
+                        Ok(()) => {}
+                        Err(SedEditError::Cancelled) => return 124,
+                        Err(SedEditError::Backup(e)) => {
+                            let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
+                            code = 2;
                         }
-                    }
-                    match write_staged(&clean, &encoded) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => return 124,
-                        Err(e) => {
+                        Err(SedEditError::Target(e)) => {
                             let _ = stderr.write_line(&format!("sed: {f}: {e}"));
                             code = if e.kind() == std::io::ErrorKind::PermissionDenied {
                                 1
@@ -1797,6 +1837,45 @@ mod tests {
         assert!(!dir.join("input.txt.bak").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sed_staging_failure_and_late_cancellation_preserve_existing_backup() {
+        use super::{commit_sed_edit, SedEditError};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_staging_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("input.txt");
+        let backup = dir.join("input.txt.bak");
+        let original = b"old\r\n";
+        fs::write(&target, original).unwrap();
+        fs::write(&backup, b"existing").unwrap();
+        let unchanged = || {
+            assert_eq!(fs::read(&target).unwrap(), original);
+            assert_eq!(fs::read(&backup).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        };
+        let args = Some((backup.as_path(), original.as_slice()));
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        let failed = commit_sed_edit(&target, b"new", args, None, || false);
+        fs::set_permissions(&target, permissions).unwrap();
+        assert!(matches!(failed, Err(SedEditError::Target(_))));
+        unchanged();
+
+        // Signal cancellation once both temporary siblings exist, not before staging.
+        let cancelled = commit_sed_edit(&target, b"new", args, None, || {
+            fs::read_dir(&dir).unwrap().count() == 4
+        });
+        assert!(matches!(cancelled, Err(SedEditError::Cancelled)));
+        unchanged();
+        let blocked = commit_sed_edit(&target, b"new", Some((&dir, original)), None, || false);
+        assert!(matches!(blocked, Err(SedEditError::Backup(_))));
+        unchanged();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
