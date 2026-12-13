@@ -2354,6 +2354,7 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     let _ = fs::remove_file(&tmp_exe);
     fs::copy(source_exe, &tmp_exe)
         .map_err(|e| format!("failed to copy to {}: {e}", tmp_exe.display()))?;
+    crate::update::prepare_install_swap(target_exe);
     if let Err(e) = crate::update::replace_exe_atomic(&tmp_exe, target_exe) {
         let _ = fs::remove_file(&tmp_exe);
         return Err(e);
@@ -4886,6 +4887,37 @@ fn remove_codex_toml_config(path: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn install_reclaims_only_an_unlocked_pid_backup_after_staging() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (dir, _) = temp_homes("stale_swap");
+        let source = dir.join("source.exe");
+        let target = dir.join("fastsh.exe");
+        let backup = target.with_extension(format!("exe.old.{}", std::process::id()));
+        let tmp = target.with_extension(format!("exe.tmp.{}", std::process::id()));
+        fs::write(&target, b"installed").unwrap();
+        fs::write(&backup, b"older").unwrap();
+
+        // A failed staging operation must not touch either existing version.
+        assert!(install_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"older");
+        fs::write(&source, b"upgrade").unwrap();
+        let locked = fs::File::options().read(true).share_mode(0).open(&backup).unwrap();
+        assert!(install_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert!(!tmp.exists());
+        drop(locked);
+        assert_eq!(fs::read(&backup).unwrap(), b"older");
+
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"upgrade");
+        assert!(!backup.exists());
+        assert!(!tmp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_homes(tag: &str) -> (PathBuf, HomePaths) {
         let base = std::env::temp_dir().join(format!(
