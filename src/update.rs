@@ -145,6 +145,10 @@ fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
 /// Best-effort sweep of leftover `fastsh.exe.old.<pid>` and `fastsh.exe.tmp.<pid>` artifacts
 /// next to `exe_path` (locked files still held by an older running MCP server are skipped safely).
 pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
+    // A failed rollback can leave the backup as the only recoverable binary.
+    if !exe_path.is_file() {
+        return;
+    }
     let Some(dir) = exe_path.parent() else {
         return;
     };
@@ -279,35 +283,43 @@ async fn stream_download_to_file(
     Ok(total)
 }
 
-fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
-    let pid = std::process::id();
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
-    let _ = fs::remove_file(&old_exe);
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            return Err(format!(
-                "failed to rotate existing binary '{}': {e}",
-                target_exe.display()
-            ));
+/// The running Windows executable may be renamed but not overwritten in place.
+/// Both install and update stage a complete sibling before calling this helper.
+pub(crate) fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    let backup = target_exe.with_extension(format!("exe.old.{}", std::process::id()));
+    let moved_old = match fs::symlink_metadata(target_exe) {
+        Ok(meta) if meta.is_file() => {
+            if backup.try_exists().map_err(|e| format!("cannot check '{}': {e}", backup.display()))? {
+                return Err(format!("refusing to overwrite an existing backup '{}'", backup.display()));
+            }
+            fs::rename(target_exe, &backup).map_err(|e| {
+                format!("failed to rotate existing binary '{}': {e}", target_exe.display())
+            })?;
+            Some(backup.as_path())
         }
-        true
-    } else {
-        false
+        Ok(_) => return Err(format!("not a regular binary: '{}'", target_exe.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect binary '{}': {e}", target_exe.display())),
     };
+    finish_exe_swap(tmp_exe, target_exe, moved_old)
+}
 
+fn finish_exe_swap(tmp_exe: &Path, target_exe: &Path, backup: Option<&Path>) -> Result<(), String> {
     if let Err(e) = fs::rename(tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
+        let failure = format!("failed to install new binary '{}': {e}", target_exe.display());
+        if let Some(old) = backup {
+            if let Err(restore) = fs::rename(old, target_exe) {
+                return Err(format!(
+                    "{failure}; rollback failed: {restore}. Restore the previous binary from '{}'.",
+                    old.display()
+                ));
+            }
         }
-        return Err(format!(
-            "failed to install new binary '{}': {e}",
-            target_exe.display()
-        ));
+        return Err(failure);
     }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+    if let Some(old) = backup {
+        // An older process may still hold its image open. A later sweep retries cleanup.
+        let _ = fs::remove_file(old);
     }
     Ok(())
 }
@@ -487,6 +499,32 @@ mod tests {
         assert!(keep_other.exists(), "unrelated files must remain untouched");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_swap_restores_the_binary_or_reports_the_recovery_path() {
+        let dir = std::env::temp_dir().join(format!("fastsh_rollback_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("fastsh.exe");
+        let backup = dir.join("fastsh.exe.old.test");
+        let missing = dir.join("missing.tmp");
+        fs::write(&target, b"previous").unwrap();
+
+        let error = replace_exe_atomic(&missing, &target).unwrap_err();
+        assert!(error.contains("failed to install new binary"));
+        assert!(!error.contains("rollback failed"));
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+
+        // A directory at the destination makes rollback fail deterministically.
+        fs::rename(&target, &backup).unwrap();
+        fs::create_dir(&target).unwrap();
+        let error = finish_exe_swap(&missing, &target, Some(&backup)).unwrap_err();
+        assert!(error.contains("failed to install new binary"));
+        assert!(error.contains("rollback failed"));
+        assert!(error.contains(backup.to_str().unwrap()));
+        cleanup_stale_exe_artifacts(&target);
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
