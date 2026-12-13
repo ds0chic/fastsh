@@ -154,8 +154,8 @@ impl RunOutput {
     }
 
     // Keep standalone rendering available without coupling execution to CLI framing.
-    #[allow(dead_code)]
-    pub fn format_output(&self) -> String {
+    #[cfg(test)]
+    pub(super) fn format_output(&self) -> String {
         let mut out = String::with_capacity(self.stdout.len() + self.stderr.len() + 64);
         StreamBody::raw(self).push_combined_into(&mut out);
         self.push_timing_footer(&mut out);
@@ -253,8 +253,8 @@ impl BatchOutput {
         )
     }
 
-    #[allow(dead_code)]
-    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
+    #[cfg(test)]
+    pub(super) fn format_output(&self, cmds: &[BatchJob]) -> String {
         let mut bytes = Vec::new();
         self.write_output(cmds, &mut bytes).1.expect("write to Vec");
         String::from_utf8(bytes).expect("CLI framing and output are UTF-8")
