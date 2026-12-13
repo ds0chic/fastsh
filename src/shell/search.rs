@@ -655,7 +655,7 @@ impl WorkspaceWalk {
                     .iter()
                     .map(|t| DisplayPrefix::resolve(cfg.cwd, &t.root))
                     .collect();
-                let mut seen: HashSet<PathBuf> = HashSet::new();
+                let mut seen: HashSet<&Path> = HashSet::new();
                 let mut merged: Vec<(&CachedFileEntry, usize)> = Vec::new();
                 let mut skipped_total = 0usize;
                 let mut counted_roots: HashSet<PathBuf> = HashSet::new();
@@ -666,7 +666,7 @@ impl WorkspaceWalk {
                         skipped_total += tree.skipped_ignored;
                     }
                     for e in tree.entries.iter() {
-                        if seen.insert(e.abs_path.clone()) {
+                        if seen.insert(e.abs_path.as_path()) {
                             merged.push((e, idx));
                         }
                     }

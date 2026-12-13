@@ -3323,6 +3323,17 @@ mod tests {
             .unwrap();
         assert!(sub_only.stdout.contains("NEEDLE\t1"), "stdout: {}", sub_only.stdout);
 
+        // With both trees primed, a duplicate root and its parent must
+        // still count the shared file only once, in either order.
+        for cmd in [
+            "rg --counts NEEDLE A1/sub A1 A1/sub",
+            "rg --counts NEEDLE A1 A1/sub A1",
+        ] {
+            let result = run_command(cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), "NEEDLE\t2", "{cmd}");
+        }
+
         // Same overlap with the descendant root first.
         let combined_rev = run_command("rg --counts NEEDLE A2/sub A2", Some(&cwd_s), None)
             .await
