@@ -50,6 +50,20 @@ fn flush_batch<T>(shared: &Mutex<Vec<T>>, local: &mut Vec<T>) {
     }
 }
 
+#[derive(Default)]
+struct WalkCacheState {
+    saw_reparse: AtomicBool,
+    fence_filtered: AtomicBool,
+}
+
+impl WalkCacheState {
+    fn can_publish(&self, aborted: bool, errors: &[String]) -> bool {
+        // TreeKey does not include the caller's fence. After the workers
+        // join, a single omission rules out every snapshot from this walk.
+        !aborted && errors.is_empty() && !self.fence_filtered.load(Ordering::Relaxed)
+    }
+}
+
 // Keep the content generations from *before* the walk with the watcher
 // that owns this root. A tree epoch alone does not cover in-place writes.
 struct WatchedWalk<'a> {
@@ -811,7 +825,7 @@ impl WorkspaceWalk {
                 canonicalize_clean(root).is_ok_and(|c| workspace_cache::paths_equal_raw(root, &c))
             });
         let check_multi = record_tree_multi && roots_are_canonical;
-        let saw_reparse = AtomicBool::new(false);
+        let cache_state = WalkCacheState::default();
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -878,7 +892,7 @@ impl WorkspaceWalk {
                 shared_errs: &errors,
             };
             let visit_ref = &visit;
-            let saw_reparse_ref = &saw_reparse;
+            let cache_state = &cache_state;
             let root_disp_ref = single_root_display.as_ref();
             let dedup_ref = dedup_paths.as_ref();
 
@@ -897,6 +911,7 @@ impl WorkspaceWalk {
                     return WalkState::Continue;
                 }
                 if !Self::permits_entry(ctx, cfg.cwd, e.path(), e.path_is_symlink()) {
+                    cache_state.fence_filtered.store(true, Ordering::Relaxed);
                     return WalkState::Continue;
                 }
                 let path = e.path();
@@ -927,7 +942,7 @@ impl WorkspaceWalk {
                             }
                         });
                     if is_reparse {
-                        saw_reparse_ref.store(true, Ordering::Relaxed);
+                        cache_state.saw_reparse.store(true, Ordering::Relaxed);
                     }
                 }
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1088,13 +1103,15 @@ impl WorkspaceWalk {
             std::mem::take(collected_bytes.get_mut()),
             std::mem::take(collected_binaries.get_mut()),
         );
-        if let Some(mut ticket) = walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted) {
+        let can_publish = cache_state.can_publish(aborted, &errs);
+        if let Some(mut ticket) = walk_ticket.filter(|_| record_tree && can_publish) {
             ticket.entries = std::mem::take(collected_tree.get_mut());
             ticket.store_tree(cache, cfg, skipped_ignored, apply_default_noise);
             if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 let (batch_bytes, batch_bins) = take_preloads();
                 let (reset, mutation) = ticket.content_epochs;
-                let can_fast_insert = roots_are_canonical && !saw_reparse.load(Ordering::Relaxed);
+                let can_fast_insert =
+                    roots_are_canonical && !cache_state.saw_reparse.load(Ordering::Relaxed);
                 if can_fast_insert && ticket.watcher.is_unchanged(reset, mutation) {
                     ticket.bytes = batch_bytes;
                     ticket.binaries = batch_bins;
@@ -1105,7 +1122,7 @@ impl WorkspaceWalk {
                 }
             }
         }
-        if record_tree_multi && errs.is_empty() && !aborted {
+        if record_tree_multi && can_publish {
             // Roots are disjoint. Use component prefixes, not string prefixes
             // (e.g. "src" cannot own a file under "src-extra").
             let owner = |path: &Path| deduped_roots.iter().position(|r| path.starts_with(r));
@@ -1154,7 +1171,7 @@ impl WorkspaceWalk {
                 }
                 if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                     let (batch_bytes, batch_bins) = take_preloads();
-                    if check_multi && !saw_reparse.load(Ordering::Relaxed) {
+                    if check_multi && !cache_state.saw_reparse.load(Ordering::Relaxed) {
                         for item in batch_bytes {
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                 break;
@@ -3281,6 +3298,30 @@ pub(super) fn run_find_sync(
         out.push('\n');
     }
     Ok((0, out, String::new()))
+}
+
+#[cfg(test)]
+mod walk_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_fence_omission_disqualifies_the_entire_walk_but_not_the_next_walk() {
+        let state = WalkCacheState::default();
+        assert!(state.can_publish(false, &[]));
+        assert!(!state.can_publish(true, &[]));
+        assert!(!state.can_publish(false, &["walk error".into()]));
+
+        // A denied entry is skipped before recording any reparse metadata.
+        std::thread::scope(|scope| {
+            scope.spawn(|| state.fence_filtered.store(true, Ordering::Relaxed));
+        });
+        assert!(!state.can_publish(false, &[]));
+
+        // A permitted link only rules out fast preloads, not tree reuse.
+        let next = WalkCacheState::default();
+        next.saw_reparse.store(true, Ordering::Relaxed);
+        assert!(next.can_publish(false, &[]));
+    }
 }
 
 #[cfg(test)]
