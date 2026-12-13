@@ -127,17 +127,12 @@ pub struct CachedFileEntry {
     pub is_symlink: bool,
 }
 
-#[allow(dead_code)]
 pub struct TreeRecord {
     pub root: PathBuf,
-    pub hidden: bool,
-    pub no_ignore: bool,
-    pub max_depth: Option<usize>,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
     pub dirty: Arc<AtomicBool>,
     pub watcher_epoch: u64,
-    pub built_at: Instant,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -178,7 +173,6 @@ struct ContentLru {
     max_bytes: usize,
 }
 
-#[allow(dead_code)]
 impl ContentLru {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -364,6 +358,7 @@ impl ContentLru {
     }
 
     /// Never serves unwatched entries (`watcher_id == 0`) or binary sentinels.
+    #[cfg(test)]
     fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
         if hit.watcher_id == 0 || hit.is_binary {
@@ -522,6 +517,7 @@ impl ContentLru {
         }
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -587,7 +583,7 @@ impl Drop for DirWatcher {
 }
 
 pub struct WorkspaceCache {
-    enabled: AtomicBool,
+    enabled: bool,
     trees: TreeCache,
     in_flight_trees: Arc<Mutex<InFlightTreeMap>>,
     watchers: RwLock<VecDeque<WatchedRoot>>,
@@ -780,7 +776,7 @@ impl WorkspaceCache {
             (max_content_bytes / CACHE_SHARD_COUNT).max(1)
         };
         Self {
-            enabled: AtomicBool::new(enabled),
+            enabled,
             trees: TreeCache {
                 map: RwLock::new(HashMap::new()),
                 hits: AtomicU64::new(0),
@@ -826,19 +822,11 @@ impl WorkspaceCache {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled
     }
 
-    #[allow(dead_code)]
-    pub fn set_enabled(&self, val: bool) {
-        self.enabled.store(val, Ordering::Relaxed);
-        if !val {
-            self.clear_all();
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn clear_all(&self) {
+    #[cfg(test)]
+    fn clear_all(&self) {
         self.trees.map.write().clear();
         let stopped: Vec<Arc<DirWatcher>> = {
             let mut w = self.watchers.write();
@@ -852,7 +840,6 @@ impl WorkspaceCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn unwatch_root(&self, root: &Path) {
         let key_root = canonical_key(root);
         self.trees
@@ -1234,14 +1221,10 @@ impl WorkspaceCache {
         };
         let rec = Arc::new(TreeRecord {
             root: canon_root,
-            hidden,
-            no_ignore,
-            max_depth,
             entries: Arc::new(entries),
             skipped_ignored,
             dirty: Arc::new(AtomicBool::new(false)),
             watcher_epoch: walk_epoch,
-            built_at: Instant::now(),
         });
         let mut trees = self.trees.map.write();
         // Defense in depth: never replace a complete tree with an empty one

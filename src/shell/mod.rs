@@ -772,59 +772,16 @@ mod tests {
             .open(&path)
             .unwrap();
 
-        #[cfg(windows)]
-        {
-            use crate::{encoding::EncodingMode, workspace_cache::CachedFileEntry};
-            use grep_regex::RegexMatcherBuilder;
-
-            let entries = [CachedFileEntry {
-                abs_path: path.clone(),
-                rel_path: "locked.txt".into(),
-                file_name: "locked.txt".into(),
-                ext_lower: "txt".into(),
-                is_dir: false,
-                is_file: true,
-                is_symlink: false,
-            }];
-            let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
-            let ctx = ExecCtx {
-                stats: Arc::new(ExecStats::default()),
-                root: None,
-                abort_event: None,
-                allowed_read_files: Arc::new(Vec::new()),
-            };
-            for quiet in [false, true] {
-                let (code, stdout, stderr) = search::search_cached_tree(
-                    true,
-                    &entries,
-                    &base,
-                    &matcher,
-                    &[],
-                    &[],
-                    false,
-                    false,
-                    quiet,
-                    false,
-                    false,
-                    true,
-                    true,
-                    false,
-                    EncodingMode::Auto,
-                    None,
-                    0,
-                    0,
-                    None,
-                    &ctx,
-                )
-                .unwrap();
-                assert_eq!(code, 2, "quiet={quiet}: {stderr}");
-                assert!(stdout.is_empty());
-                assert!(stderr.contains("locked.txt"), "quiet={quiet}: {stderr}");
-            }
-        }
-
         let cwd = base.to_string_lossy();
-        for cmd in ["rg needle locked.txt", "rg -q needle locked.txt"] {
+        // Exercise the actual directory walk, including repeat and quiet searches
+        // after a Windows tree has been populated. Explicit files take a different route.
+        for cmd in [
+            "rg needle .",
+            "rg needle .",
+            "rg -q needle .",
+            "rg needle locked.txt",
+            "rg -q needle locked.txt",
+        ] {
             let r = run_command(cmd, Some(&cwd), None).await.unwrap();
             assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
             assert!(r.stdout.is_empty());
@@ -839,6 +796,7 @@ mod tests {
 
         #[cfg(windows)]
         drop(locked);
+        workspace_cache::global().unwatch_root(&base);
         fs::remove_file(path).unwrap();
         fs::remove_dir(&base).unwrap();
     }

@@ -13,7 +13,7 @@ use aho_corasick::AhoCorasick;
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
-use grep_matcher::{Matcher, NoError};
+use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{
     BinaryDetection, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkFinish, SinkMatch,
@@ -2483,189 +2483,6 @@ pub(super) fn run_search_sync(
     Ok((code, out, err_out))
 }
 
-#[cfg(all(test, windows))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn search_cached_tree(
-    is_rg: bool,
-    entries: &[CachedFileEntry],
-    cwd: &Path,
-    matcher: &grep_regex::RegexMatcher,
-    types: &[String],
-    globs: &[String],
-    invert_match: bool,
-    only_matching: bool,
-    quiet: bool,
-    count_only: bool,
-    files_with_matches: bool,
-    show_prefix: bool,
-    line_nums: bool,
-    text_mode: bool,
-    encoding_mode: EncodingMode,
-    fallback_enc: Option<&'static encoding_rs::Encoding>,
-    before_ctx: usize,
-    after_ctx: usize,
-    max_count: Option<u64>,
-    ctx: &ExecCtx,
-) -> Result<(i32, String, String), (i32, String)> {
-    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-        return Ok((124, String::new(), String::new()));
-    }
-    if entries.is_empty() {
-        return Ok((1, String::new(), String::new()));
-    }
-    let ov = WorkspaceWalk::compile_overrides(cwd, globs).map_err(|e| (2, e))?;
-    const STEAL_CHUNK: usize = 16;
-    let _permit = WalkPermit::acquire();
-    let workers = _permit.threads().min(entries.len()).max(1);
-    let next_idx = AtomicUsize::new(0);
-    let found_any = AtomicBool::new(false);
-    let shard_results = Mutex::new(Vec::<(String, String)>::new());
-    let explicit_grep_enc = match encoding_mode {
-        EncodingMode::Explicit(enc) => to_grep_encoding(enc),
-        EncodingMode::Auto | EncodingMode::None => None,
-    };
-    let bom_sniffing = encoding_mode.bom_sniffing();
-    let errors = Mutex::new(Vec::<String>::new());
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let found_any_ref = &found_any;
-            let shard_results_ref = &shard_results;
-            let explicit_grep_enc_worker = explicit_grep_enc.clone();
-            let errors = &errors;
-            let ov_ref = ov.as_ref();
-            let next_ref = &next_idx;
-            s.spawn(move || {
-                let mut local = Vec::new();
-                let bin_det = if text_mode {
-                    BinaryDetection::none()
-                } else {
-                    BinaryDetection::quit(b'\x00')
-                };
-                let mut searcher = build_searcher(
-                    bin_det.clone(),
-                    invert_match,
-                    before_ctx,
-                    after_ctx,
-                    max_count,
-                    explicit_grep_enc_worker,
-                    bom_sniffing,
-                );
-                let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
-                    fallback_enc.and_then(to_grep_encoding).map(|ge| {
-                        build_searcher(
-                            bin_det,
-                            invert_match,
-                            before_ctx,
-                            after_ctx,
-                            max_count,
-                            Some(ge),
-                            false,
-                        )
-                    })
-                } else {
-                    None
-                };
-                loop {
-                    let start = next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                    if start >= entries.len() {
-                        break;
-                    }
-                    let end = (start + STEAL_CHUNK).min(entries.len());
-                    for e in &entries[start..end] {
-                        if ctx.stats.abort_flag.load(Ordering::Relaxed)
-                            || (quiet && found_any_ref.load(Ordering::Relaxed))
-                        {
-                            break;
-                        }
-                        if !e.is_file {
-                            continue;
-                        }
-                        if ctx.root.is_some()
-                            && e.is_symlink
-                            && ctx
-                                .resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read)
-                                .is_err()
-                        {
-                            continue;
-                        }
-                        if !matches_types(&e.ext_lower, types) {
-                            continue;
-                        }
-                        if let Some(ov_r) = ov_ref {
-                            if !WorkspaceWalk::override_allows(ov_r, &e.abs_path, e.is_dir) {
-                                continue;
-                            }
-                        }
-                        let display = format_path_display(cwd, &e.abs_path);
-                        match search_one_file(
-                            &e.abs_path,
-                            &display,
-                            None,
-                            false,
-                            true,
-                            matcher,
-                            &mut searcher,
-                            fallback_searcher.as_mut(),
-                            invert_match,
-                            MatchOutput::from_flags(only_matching, false),
-                            quiet,
-                            count_only,
-                            files_with_matches,
-                            show_prefix,
-                            false,
-                            None,
-                            line_nums,
-                            text_mode,
-                            encoding_mode,
-                            fallback_enc,
-                            found_any_ref,
-                            &ctx.stats.abort_flag,
-                        ) {
-                            Ok(Some(chunk_out)) => local.push((display, chunk_out)),
-                            Ok(None) => {}
-                            Err(err) => {
-                                if is_rg {
-                                    if let Ok(mut errors) = errors.lock() {
-                                        errors.push(format!("rg: {display}: {err}\n"));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed)
-                        || (quiet && found_any_ref.load(Ordering::Relaxed))
-                    {
-                        break;
-                    }
-                }
-                if !local.is_empty() {
-                    if let Ok(mut g) = shard_results_ref.lock() {
-                        g.extend(local);
-                    }
-                }
-            });
-        }
-    });
-
-    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-        return Ok((124, String::new(), String::new()));
-    }
-    let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
-    let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
-    if quiet {
-        return Ok((code, String::new(), err_out));
-    }
-    let mut matched_pairs = shard_results.into_inner().unwrap_or_default();
-    matched_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let total_len: usize = matched_pairs.iter().map(|(_, chunk)| chunk.len()).sum();
-    let mut out = String::with_capacity(total_len);
-    for (_, chunk) in matched_pairs {
-        out.push_str(&chunk);
-    }
-    Ok((code, out, err_out))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_rg_counts(
     cwd: &Path,
@@ -3648,9 +3465,6 @@ pub(super) fn run_find_sync(
     }
     Ok((0, out, String::new()))
 }
-
-// Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
-const _: Option<NoError> = None;
 
 #[cfg(test)]
 mod flat_listing_tests {

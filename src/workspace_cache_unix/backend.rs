@@ -187,15 +187,16 @@ impl WorkspaceCache {
         self.enabled.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
-    pub fn set_enabled(&self, enabled: bool) {
+    #[cfg(test)]
+    pub(super) fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
         if !enabled {
             self.clear_all();
         }
     }
 
-    pub fn clear_all(&self) {
+    #[cfg(test)]
+    fn clear_all(&self) {
         let mut state = self.state.lock();
         state.generation = state.generation.wrapping_add(1);
         state.entries.clear();

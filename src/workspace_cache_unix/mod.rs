@@ -2,9 +2,8 @@
 //! Adapted from GodModeAI2025/fastsh aa07386f (QwinkleTee/fastsh#115, MIT).
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 mod backend;
 pub(crate) use backend::*;
@@ -45,17 +44,10 @@ pub struct CachedFileEntry {
     pub is_symlink: bool,
 }
 
-#[allow(dead_code)]
 pub struct TreeRecord {
     pub root: PathBuf,
-    pub hidden: bool,
-    pub no_ignore: bool,
-    pub max_depth: Option<usize>,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
-    pub dirty: Arc<AtomicBool>,
-    pub watcher_epoch: u64,
-    pub built_at: Instant,
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
