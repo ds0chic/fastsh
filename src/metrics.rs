@@ -1516,6 +1516,7 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
     out
 }
 
+#[cfg(test)]
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
     if !path.exists() && !ledger_lock_path(path).exists() {
         return Vec::new();
