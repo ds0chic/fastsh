@@ -3314,6 +3314,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_preserves_depth_zero_duplicate_roots_and_case_filters() {
+        let base = std::env::temp_dir().join(format!("fastsh_find_roots_{}", std::process::id()));
+        fs::create_dir_all(base.join("sub/deep")).unwrap();
+        fs::write(base.join("sub/File.TXT"), b"one").unwrap();
+        fs::write(base.join("sub/deep/note.txt"), b"two").unwrap();
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+        for (cmd, expected) in [
+            ("find sub -maxdepth 0 -type d", "sub\n"),
+            ("find sub -mindepth 1 -maxdepth 1 -iname '*.txt'", "sub/File.TXT\n"),
+            ("find sub -name '*.txt'", "sub/deep/note.txt\n"),
+            ("find sub -type f -path '*/deep/*'", "sub/deep/note.txt\n"),
+            ("find sub sub -maxdepth 1 -type f", "sub/File.TXT\nsub/File.TXT\n"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
     async fn rg_files_keeps_globs_and_prefixes_on_repeat_and_overlapping_roots() {
         let base = std::env::temp_dir().join(format!("fastsh_listing_filters_{}", std::process::id()));
         fs::create_dir_all(base.join("A/sub")).unwrap();

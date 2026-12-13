@@ -47,7 +47,7 @@ type SharedBinaryProbeRecords = Arc<Mutex<Vec<BinaryProbeRecord>>>;
 
 // Keep the content generations from *before* the walk with the watcher
 // that owns this root. A tree epoch alone does not cover in-place writes.
-struct MultiRootWalk<'a> {
+struct WatchedWalk<'a> {
     root: &'a PathBuf,
     watcher: Arc<DirWatcher>,
     tree_epoch: u64,
@@ -57,7 +57,37 @@ struct MultiRootWalk<'a> {
     binaries: Vec<BinaryProbeRecord>,
 }
 
-impl MultiRootWalk<'_> {
+impl<'a> WatchedWalk<'a> {
+    fn begin(cache: &workspace_cache::WorkspaceCache, root: &'a PathBuf) -> Option<Self> {
+        let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
+        Some(Self {
+            root,
+            content_epochs: watcher.snapshot_epochs(),
+            watcher,
+            tree_epoch,
+            entries: Vec::new(),
+            bytes: Vec::new(),
+            binaries: Vec::new(),
+        })
+    }
+
+    fn store_tree(
+        &mut self,
+        cache: &workspace_cache::WorkspaceCache,
+        cfg: &WalkConfig<'_>,
+        skipped: usize,
+    ) {
+        cache.put_tree(
+            self.root,
+            cfg.hidden,
+            cfg.no_ignore,
+            cfg.max_depth,
+            std::mem::take(&mut self.entries),
+            skipped,
+            Some((self.watcher.clone(), self.tree_epoch)),
+        );
+    }
+
     fn store_preloads(&mut self, cache: &workspace_cache::WorkspaceCache) {
         let (reset, mutation) = self.content_epochs;
         // Both helpers recheck the original generations under each shard lock.
@@ -367,6 +397,12 @@ impl WorkspaceWalk {
         ob.build().map(Some).map_err(|e| format!("invalid glob: {e}"))
     }
 
+    fn permits_entry(ctx: &ExecCtx, cwd: &Path, path: &Path, symlink: bool) -> bool {
+        ctx.root.is_none()
+            || !symlink
+            || ctx.resolve_path(cwd, &path.to_string_lossy(), PathAccess::Read).is_ok()
+    }
+
     fn override_allows(ov: &Override, abs_path: &Path, is_dir: bool) -> bool {
         if ov.is_empty() {
             return true;
@@ -564,21 +600,14 @@ impl WorkspaceWalk {
         // walks with hidden+no_ignore always (see run_search_sync), which is
         // exactly the `(hidden=true, no_ignore=true)` tree record shape, so
         // grep reuses the same cached trees as `rg --hidden -u`.
-        let cache_filters_ok = cfg.standard_filters || cfg.no_ignore;
+        // Unix validates file descriptors, not directory snapshots. Do not
+        // recanonicalize roots or allocate watcher bookkeeping on that path.
+        let cache_trees = cfg!(windows) && cache_active && (cfg.standard_filters || cfg.no_ignore);
         let visible = |e: &CachedFileEntry| {
             if files_only && !e.is_file {
                 return false;
             }
-            if ctx.root.is_some()
-                && e.is_symlink
-                && ctx
-                    .resolve_path(
-                        cfg.cwd,
-                        &e.abs_path.to_string_lossy(),
-                        PathAccess::Read,
-                    )
-                    .is_err()
-            {
+            if !Self::permits_entry(ctx, cfg.cwd, &e.abs_path, e.is_symlink) {
                 return false;
             }
             matches_types(&e.ext_lower, cfg.types)
@@ -588,7 +617,7 @@ impl WorkspaceWalk {
         };
 
         let mut lead_guard: Option<TreeBuildGuard> = None;
-        if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+        if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             let hot_tree = match cache.get_or_lead_tree(
                 &cfg.roots[0],
                 cfg.hidden,
@@ -649,8 +678,7 @@ impl WorkspaceWalk {
         // Multi-root hot path: merge per-root cached trees when every root
         // has one. Entries are deduplicated by absolute path so overlapping
         // roots (e.g. `rg pat A A/sub`) count each file once.
-        if cache_active
-            && cache_filters_ok
+        if cache_trees
             && cfg.roots.len() > 1
             && cfg.roots.iter().all(|r| r.is_dir())
         {
@@ -699,20 +727,19 @@ impl WorkspaceWalk {
 
         let permit = WalkPermit::acquire();
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
-        let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-            if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
-                cache.begin_watched_walk(&cfg.roots[0])
-            } else {
-                None
-            };
+        let walk_ticket = if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+            WatchedWalk::begin(cache, &cfg.roots[0])
+        } else {
+            None
+        };
         // Canonical-dedupe roots for cache bookkeeping. Callers usually pass
         // canonicalized dir roots already, but duplicates (A A) and junction
         // spellings (L -> A) can still arrive. The first spelling wins and
         // keeps walk/output semantics; the deduped list only drives watcher
         // tickets and post-walk bucketing below.
-        let (deduped_roots, roots_prefix_related) = {
+        let (deduped_roots, roots_prefix_related) = if cache_trees && cfg.roots.len() > 1 && ov.is_none() {
             let mut seen_keys = HashSet::new();
-            let mut roots_out: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
+            let mut roots_out = Vec::with_capacity(cfg.roots.len());
             let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
             for r in cfg.roots.iter() {
                 let canon = canonicalize_clean(r).unwrap_or_else(|_| r.clone());
@@ -725,7 +752,7 @@ impl WorkspaceWalk {
                     .trim_end_matches('\\')
                     .to_string();
                 if seen_keys.insert(key) {
-                    roots_out.push(r.clone());
+                    roots_out.push(r);
                     canon_roots.push(canon);
                 }
             }
@@ -736,6 +763,8 @@ impl WorkspaceWalk {
                 })
             });
             (roots_out, prefix_related)
+        } else {
+            (Vec::new(), false)
         };
         // Multi-root cold walks record one tree per root (bucketed after the
         // walk) so later multi-root calls can take the merged hot path. This
@@ -746,37 +775,19 @@ impl WorkspaceWalk {
         // therefore skip recording entirely; their output is unaffected
         // (dedup_paths below), and complete trees recorded by single-root
         // calls still serve the hot merge path.
-        let mut multi_tickets: Vec<MultiRootWalk<'_>> = if cache_active
-            && cache_filters_ok
-            && deduped_roots.len() > 1
+        let mut multi_tickets: Vec<_> = if deduped_roots.len() > 1
             && !roots_prefix_related
             && deduped_roots.iter().all(|r| r.is_dir())
-            && ov.is_none()
         {
             deduped_roots
                 .iter()
-                .filter_map(|root| {
-                    let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
-                    Some(MultiRootWalk {
-                        root,
-                        content_epochs: watcher.snapshot_epochs(),
-                        watcher,
-                        tree_epoch,
-                        entries: Vec::new(),
-                        bytes: Vec::new(),
-                        binaries: Vec::new(),
-                    })
-                })
+                .filter_map(|root| WatchedWalk::begin(cache, root))
                 .collect()
         } else {
             Vec::new()
         };
         let record_tree_multi =
             !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
-        let (reset_epoch_before, mutation_seq_before) = walk_ticket
-            .as_ref()
-            .map(|(dw, _)| dw.snapshot_epochs())
-            .unwrap_or((0, 0));
         // Cache the unfiltered tree when this walk owns the cold-cache build, including globbed walks.
         let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
         let defer_override = lead_guard.is_some();
@@ -891,12 +902,7 @@ impl WorkspaceWalk {
                     if !include_root_dir && e.depth() == 0 && e.file_type().is_some_and(|t| t.is_dir()) {
                         return WalkState::Continue;
                     }
-                    if ctx.root.is_some()
-                        && e.path_is_symlink()
-                        && ctx
-                            .resolve_path(cfg.cwd, &e.path().to_string_lossy(), PathAccess::Read)
-                            .is_err()
-                    {
+                    if !Self::permits_entry(ctx, cfg.cwd, e.path(), e.path_is_symlink()) {
                         return WalkState::Continue;
                     }
                     let path = e.path();
@@ -930,18 +936,18 @@ impl WorkspaceWalk {
                             saw_reparse_ref.store(true, Ordering::Relaxed);
                         }
                     }
-                    let file_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let ext_lower = if is_f {
-                        path.extension()
-                            .and_then(|x| x.to_str())
-                            .map(|x| x.to_ascii_lowercase())
-                            .unwrap_or_default()
+                    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let ext = if is_f {
+                        path.extension().and_then(|x| x.to_str()).unwrap_or("")
                     } else {
-                        String::new()
+                        ""
+                    };
+                    let lowercase;
+                    let ext_lower: &str = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                        lowercase = ext.to_ascii_lowercase();
+                        &lowercase
+                    } else {
+                        ext
                     };
 
                     // Preserve files, symlinks, and non-root directories in the cached snapshot.
@@ -966,8 +972,8 @@ impl WorkspaceWalk {
                         wf.local_tree.push(CachedFileEntry {
                             abs_path: path.to_path_buf(),
                             rel_path: rel_from_base.clone().unwrap_or_default(),
-                            file_name: file_name.clone(),
-                            ext_lower: ext_lower.clone(),
+                            file_name: file_name.to_owned(),
+                            ext_lower: ext_lower.to_owned(),
                             is_dir: is_d,
                             is_file: is_f,
                             is_symlink: is_l,
@@ -976,7 +982,7 @@ impl WorkspaceWalk {
                     if files_only && !is_f {
                         return WalkState::Continue;
                     }
-                    if !matches_types(&ext_lower, cfg.types) {
+                    if !matches_types(ext_lower, cfg.types) {
                         return WalkState::Continue;
                     }
                     if let Some(ov_ref) = ov {
@@ -1059,8 +1065,8 @@ impl WorkspaceWalk {
                     let walked = WalkedEntryRef {
                         abs_path: path,
                         rel_path: rel,
-                        file_name: &file_name,
-                        ext_lower: &ext_lower,
+                        file_name,
+                        ext_lower,
                         is_dir: is_d,
                         is_file: is_f,
                         is_symlink: is_l,
@@ -1088,41 +1094,24 @@ impl WorkspaceWalk {
         let skipped_ignored =
             Self::count_skipped_root(cfg.roots, cfg.hidden, cfg.no_ignore, apply_default_noise);
 
-        if let Some((dw, tree_epoch)) =
-            walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted)
-        {
-            let tree_vec =
+        let take_preloads = || {
+            let bytes = std::mem::take(&mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()));
+            let binaries =
+                std::mem::take(&mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()));
+            (bytes, binaries)
+        };
+        if let Some(mut ticket) = walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted) {
+            ticket.entries =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
-            cache.put_tree(
-                &cfg.roots[0],
-                cfg.hidden,
-                cfg.no_ignore,
-                cfg.max_depth,
-                tree_vec,
-                skipped_ignored,
-                Some((dw.clone(), tree_epoch)),
-            );
-            if cache_small_bytes {
-                let batch_bytes =
-                    std::mem::take(&mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()));
-                let batch_bins = std::mem::take(
-                    &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
-                );
-                let epoch_clean = dw.is_unchanged(reset_epoch_before, mutation_seq_before);
+            ticket.store_tree(cache, cfg, skipped_ignored);
+            if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                let (batch_bytes, batch_bins) = take_preloads();
+                let (reset, mutation) = ticket.content_epochs;
                 let can_fast_insert = roots_are_canonical && !saw_reparse.load(Ordering::Relaxed);
-                if can_fast_insert && epoch_clean {
-                    cache.put_watched_walk_bytes_batch(
-                        &dw,
-                        reset_epoch_before,
-                        mutation_seq_before,
-                        batch_bytes,
-                    );
-                    cache.put_watched_walk_binary_batch(
-                        &dw,
-                        reset_epoch_before,
-                        mutation_seq_before,
-                        batch_bins,
-                    );
+                if can_fast_insert && ticket.watcher.is_unchanged(reset, mutation) {
+                    ticket.bytes = batch_bytes;
+                    ticket.binaries = batch_bins;
+                    ticket.store_preloads(cache);
                 } else if !can_fast_insert || batch_bytes.len() <= 64 {
                     cache.put_file_bytes_batch(batch_bytes);
                     cache.put_binary_batch(batch_bins);
@@ -1170,23 +1159,10 @@ impl WorkspaceWalk {
                         cfg.no_ignore,
                         apply_default_noise,
                     );
-                    cache.put_tree(
-                        root,
-                        cfg.hidden,
-                        cfg.no_ignore,
-                        cfg.max_depth,
-                        std::mem::take(&mut ticket.entries),
-                        skipped,
-                        Some((ticket.watcher.clone(), ticket.tree_epoch)),
-                    );
+                    ticket.store_tree(cache, cfg, skipped);
                 }
                 if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                    let batch_bytes = std::mem::take(
-                        &mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                    let batch_bins = std::mem::take(
-                        &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
+                    let (batch_bytes, batch_bins) = take_preloads();
                     if check_multi && !saw_reparse.load(Ordering::Relaxed) {
                         for item in batch_bytes {
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -3174,28 +3150,54 @@ pub(super) fn run_find_sync(
         }
     }
 
+    // Unlike search, find must preserve repeated roots, emit depth-zero
+    // directories, and honor -mindepth before -exec. Reuse the walker and
+    // symlink fence, but not deduplicated or root-less directory snapshots.
     let permit = WalkPermit::acquire();
     let wb = build_walk(&roots, false, true, true, max_depth, false, permit.threads());
-
-    let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-    let type_filter = Arc::new(type_filter);
-    let name_filters = Arc::new(name_filters);
-    let path_filters = Arc::new(path_filters);
-    let cwd_owned = cwd.to_path_buf();
-    let single_root_prefix = if roots.len() == 1 {
-        Some(Arc::new((
-            roots[0].clone(),
-            DisplayPrefix::resolve(&cwd_owned, &roots[0]),
-        )))
-    } else {
-        None
+    let prefix = (roots.len() == 1).then(|| DisplayPrefix::resolve(cwd, &roots[0]));
+    let select = |entry: &ignore::DirEntry| {
+        let path = entry.path();
+        if entry.depth() < min_depth
+            || !WorkspaceWalk::permits_entry(ctx, cwd, path, entry.path_is_symlink())
+        {
+            return None;
+        }
+        if let Some((neg, kind)) = type_filter {
+            let matched = entry.file_type().is_some_and(|ty| match kind {
+                'f' => ty.is_file(),
+                'd' => ty.is_dir(),
+                'l' => ty.is_symlink(),
+                _ => false,
+            });
+            if matched == neg {
+                return None;
+            }
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mut lowercase = None;
+        for (neg, insensitive, pattern) in &name_filters {
+            let target: &str = if *insensitive {
+                lowercase.get_or_insert_with(|| name.to_ascii_lowercase())
+            } else {
+                name
+            };
+            if pattern.matches(target) == *neg {
+                return None;
+            }
+        }
+        let rel = match &prefix {
+            Some(prefix) => prefix.format_walk_entry(&roots[0], path, None).into_owned(),
+            None => format_path_display(cwd, path),
+        };
+        path_filters.iter().all(|(neg, pat)| pat.matches(&rel) != *neg).then_some(rel)
     };
 
-    struct FlushFind {
+    struct FlushFind<'a> {
         local: Vec<String>,
-        shared: Arc<Mutex<Vec<String>>>,
+        shared: &'a Mutex<Vec<String>>,
     }
-    impl Drop for FlushFind {
+    impl Drop for FlushFind<'_> {
         fn drop(&mut self) {
             if !self.local.is_empty() {
                 if let Ok(mut g) = self.shared.lock() {
@@ -3205,86 +3207,31 @@ pub(super) fn run_find_sync(
         }
     }
 
+    let out_paths = Mutex::new(Vec::new());
     wb.build_parallel().run(|| {
-        let out_paths = out_paths.clone();
-        let type_filter = type_filter.clone();
-        let name_filters = name_filters.clone();
-        let path_filters = path_filters.clone();
-        let cwd_owned = cwd_owned.clone();
-        let single_root_prefix = single_root_prefix.clone();
-        let ctx_worker = ctx.clone();
+        let select = &select;
         let mut flush = FlushFind {
             local: Vec::new(),
-            shared: out_paths,
+            shared: &out_paths,
         };
-
         Box::new(move |entry| {
-            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed) {
+            if stats.abort_flag.load(Ordering::Relaxed) {
                 return WalkState::Quit;
             }
-            let e = match entry {
-                Ok(e) => e,
-                Err(_) => return WalkState::Continue,
-            };
-            if e.depth() < min_depth {
-                return WalkState::Continue;
-            }
-            if ctx_worker.root.is_some()
-                && e.path_is_symlink()
-                && ctx_worker
-                    .resolve_path(&cwd_owned, &e.path().to_string_lossy(), PathAccess::Read)
-                    .is_err()
-            {
-                return WalkState::Continue;
-            }
-            let path = e.path();
-            let ft = e.file_type();
-
-            if let Some((neg, tc)) = *type_filter {
-                let m = match tc {
-                    'f' => ft.map(|f| f.is_file()).unwrap_or(false),
-                    'd' => ft.map(|f| f.is_dir()).unwrap_or(false),
-                    'l' => ft.map(|f| f.is_symlink()).unwrap_or(false),
-                    _ => false,
-                };
-                if m == neg {
-                    return WalkState::Continue;
+            if let Ok(entry) = entry {
+                if let Some(rel) = select(&entry) {
+                    flush.local.push(rel);
                 }
             }
-
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let file_name_lower = file_name.to_ascii_lowercase();
-            for (neg, ci, pat) in name_filters.iter() {
-                let m = if *ci {
-                    pat.matches(&file_name_lower)
-                } else {
-                    pat.matches(file_name)
-                };
-                if m == *neg {
-                    return WalkState::Continue;
-                }
-            }
-
-            let rel = if let Some(ref sr) = single_root_prefix {
-                sr.1.format_walk_entry(&sr.0, path, None).into_owned()
-            } else {
-                format_path_display(&cwd_owned, path)
-            };
-            for (neg, pat) in path_filters.iter() {
-                if pat.matches(&rel) == *neg {
-                    return WalkState::Continue;
-                }
-            }
-
-            flush.local.push(rel);
             WalkState::Continue
         })
     });
+    drop(permit);
 
     if stats.abort_flag.load(Ordering::Relaxed) {
         return Ok((124, String::new(), String::new()));
     }
-    let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
+    let mut list = out_paths.into_inner().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
 
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
