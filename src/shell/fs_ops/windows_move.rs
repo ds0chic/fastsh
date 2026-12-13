@@ -8,6 +8,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::{from_mut, from_ref, null_mut};
 
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE,
@@ -141,15 +144,40 @@ impl std::fmt::Display for CommittedBeforeCancellation {
 
 impl std::error::Error for CommittedBeforeCancellation {}
 
+// A volume can advertise POSIX unlink while rejecting the extended class
+// or flags. Retry only those capability errors, never a deletion refusal.
+fn request_disposition(posix: bool, mut apply: impl FnMut(bool) -> io::Result<()>) -> io::Result<()> {
+    if posix {
+        match apply(true) {
+            Err(e) if matches!(
+                e.raw_os_error().map(|code| code as u32),
+                Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+            ) => {}
+            result => return result,
+        }
+    }
+    apply(false)
+}
+
 impl PendingRemoval {
     pub(super) fn remove(self, cancelled: bool) -> io::Result<()> {
         if cancelled {
             return Err(io::Error::other(CommittedBeforeCancellation));
         }
+        request_disposition(self.posix, |extended| self.set_disposition(extended)).map_err(|error| {
+            io::Error::other(format!(
+                "destination committed but source could not be removed: {error}"
+            ))
+        })
+    }
+
+    // Both attempts use the same verified DELETE handle. Basic disposition
+    // keeps its normal read-only and image checks; never clear attributes.
+    fn set_disposition(&self, extended: bool) -> io::Result<()> {
         let handle = self.file.as_raw_handle();
         // SAFETY: both forms use their matching class, typed buffer and size.
         // The DELETE handle is live through the call and closes on return.
-        let ok = if self.posix {
+        let ok = if extended {
             // Use the same DELETE-authorized handle even if the read-only
             // attribute changed. Keep the legacy protection for mapped images.
             let info = FILE_DISPOSITION_INFO_EX {
@@ -174,11 +202,54 @@ impl PendingRemoval {
             }
         };
         if ok == 0 {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::other(format!(
-                "destination committed but source could not be removed: {error}"
-            )));
+            return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unsupported_extended_disposition_retries_once() {
+        for code in [87, 50, 1] {
+            let mut calls = Vec::new();
+            request_disposition(true, |extended| {
+                calls.push(extended);
+                if extended { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
+            }).unwrap();
+            assert_eq!(calls, [true, false]);
+        }
+
+        for code in [5, 32, 1224] { // access denied, sharing violation, mapped file
+            let err = request_disposition(true, |extended| {
+                assert!(extended);
+                Err(io::Error::from_raw_os_error(code))
+            }).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(code));
+        }
+        request_disposition(true, |extended| {
+            assert!(extended);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn basic_disposition_error_is_final() {
+        for posix in [false, true] {
+            let mut basic_calls = 0;
+            let err = request_disposition(posix, |extended| {
+                if extended {
+                    assert!(posix);
+                    return Err(io::Error::from_raw_os_error(87));
+                }
+                basic_calls += 1;
+                Err(io::Error::from_raw_os_error(5))
+            }).unwrap_err();
+            assert_eq!(basic_calls, 1);
+            assert_eq!(err.raw_os_error(), Some(5));
+        }
     }
 }
