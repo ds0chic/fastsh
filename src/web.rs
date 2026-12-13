@@ -752,8 +752,17 @@ enum CacheLookup {
 }
 
 fn insert_mem_cache(rt: &WebRuntime, key: String, ts: u64, entry: CachedRecord) {
+    insert_mem_cache_locked(rt, &mut rt.mem_cache.lock(), key, ts, entry);
+}
+
+fn insert_mem_cache_locked(
+    rt: &WebRuntime,
+    mem: &mut HashMap<String, MemCacheEntry>,
+    key: String,
+    ts: u64,
+    entry: CachedRecord,
+) {
     let last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
-    let mut mem = rt.mem_cache.lock();
     mem.insert(key, MemCacheEntry { ts, last_access, record: entry });
     let mut total_bytes: usize = mem.values().map(|e| e.record.approx_bytes()).sum();
     while (mem.len() > MAX_MEM_CACHE_ENTRIES || total_bytes > MAX_MEM_CACHE_BYTES) && mem.len() > 1 {
@@ -979,23 +988,41 @@ fn write_cache(
     rec
 }
 
-fn refresh_cache_meta_only(rt: &WebRuntime, url: &str, raw: bool, rec: &mut CachedRecord) {
+fn refresh_cache_meta_only(
+    rt: &WebRuntime, url: &str, raw: bool, rec: &mut CachedRecord, new_etag: Option<String>,
+) {
     let now = now_unix_secs();
+    let mut superseded = false;
     // A 304 refresh must not invent sidecar lengths or pair a previous ETag
     // with a different response published while the request was in flight.
     rec.cache_path = rec.cache_path.take().filter(|path| {
         let Some(mut meta) = CacheMeta::read(path) else { return false };
-        if !meta.matches_body(url, &rec.body)
-            || !fs::read(path).is_ok_and(|bytes| bytes == rec.body.as_bytes())
-        {
+        if meta.etag != rec.etag || !meta.matches_body(url, &rec.body) {
+            superseded = true;
+            return false;
+        }
+        if !fs::read(path).is_ok_and(|bytes| bytes == rec.body.as_bytes()) {
             return false;
         }
         meta.cached_at_secs = now;
-        meta.etag.clone_from(&rec.etag);
+        if new_etag.is_some() {
+            meta.etag.clone_from(&new_etag);
+        }
         meta.x_markdown_tokens.clone_from(&rec.x_markdown_tokens);
         meta.commit(path).is_some()
     });
-    insert_mem_cache(rt, cache_key(url, raw), now, rec.clone());
+    if superseded {
+        return;
+    }
+    rec.etag = new_etag.or(rec.etag.take());
+    let key = cache_key(url, raw);
+    let mut mem = rt.mem_cache.lock();
+    // A conditional request started from an expired snapshot. A fresh entry
+    // arrived later, even if its disk write failed. Check and insert atomically.
+    if mem.get(&key).is_some_and(|hit| now.saturating_sub(hit.ts) < CACHE_TTL_SECS) {
+        return;
+    }
+    insert_mem_cache_locked(rt, &mut mem, key, now, rec.clone());
 }
 
 fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
@@ -1759,10 +1786,9 @@ async fn fetch_url_internal(
 
     if status == StatusCode::NOT_MODIFIED {
         if let Some(mut rec) = expired_cached {
-            rec.etag = resp_etag.or(rec.etag);
             rec.x_markdown_tokens = resp_md_tokens.or(rec.x_markdown_tokens);
             let orig_b = rec.original_bytes.max(rec.body.len());
-            refresh_cache_meta_only(rt, &opts.url, opts.raw, &mut rec);
+            refresh_cache_meta_only(rt, &opts.url, opts.raw, &mut rec, resp_etag);
             let is_md = !opts.raw && rec.kind == "md";
             let src_ref = build_source_ref(&opts, rec.cache_path, &rec.kind);
             let mut web_tag = "web · 304 cached".to_string();
@@ -4259,6 +4285,35 @@ mod tests {
     }
 
     #[test]
+    fn late_304_preserves_newer_body_and_etag_in_memory_and_on_disk() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_late304_{}", std::process::id()));
+        let rt = test_cache(tmp.clone());
+        let url = "https://cache.test/late304";
+        let publish = |body: &str, tag: &str| write_cache(
+            &rt, url, url, false, 200, body.len(), "text", Some(tag.into()), None, false,
+            Arc::new(body.to_owned()),
+        );
+        for (body, tag, memory_only) in [("B", "v1", false), ("A", "v2", false), ("B", "v2", true)] {
+            let mut old = publish("A", "v1");
+            publish(body, tag);
+            if memory_only {
+                old.cache_path = None; // Exercise the lock guard without a disk comparison.
+            }
+            refresh_cache_meta_only(&rt, url, false, &mut old, Some("late".into()));
+            assert!(old.cache_path.is_none());
+            for _ in 0..2 {
+                let CacheLookup::Fresh(hit) = read_cache_status(&rt, url, false) else {
+                    panic!("lost the newer response");
+                };
+                assert_eq!(hit.body.as_str(), body);
+                assert_eq!(hit.etag.as_deref(), Some(tag));
+                rt.mem_cache.lock().clear();
+            }
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn partial_cache_writes_keep_memory_but_only_advertise_committed_files() {
         let tmp = std::env::temp_dir().join(format!("fastsh_web_partial_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -4291,7 +4346,7 @@ mod tests {
                 continue;
             }
             // A 304 must not resurrect sidecars that only exist in memory.
-            refresh_cache_meta_only(&rt, url, false, &mut rec);
+            refresh_cache_meta_only(&rt, url, false, &mut rec, None);
             assert_eq!(rec.cache_path.as_deref(), Some(path.as_path()));
             let meta = CacheMeta::read(&path).unwrap();
             assert_eq!(meta.display_bytes > 0, blocked == "struct.json");
@@ -4762,7 +4817,7 @@ mod tests {
         // even if the canonical file still has the expected length.
         let mut old = hit;
         fs::write(&path, "y".repeat(canonical.len())).unwrap();
-        refresh_cache_meta_only(&rt, url, false, &mut old);
+        refresh_cache_meta_only(&rt, url, false, &mut old, None);
         assert!(old.cache_path.is_none());
         rt.mem_cache.lock().clear();
         assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
