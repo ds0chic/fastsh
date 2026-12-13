@@ -1,0 +1,31 @@
+name: Observe cache publication under unrelated invalidations
+on:
+  push:
+    branches: [opt/fastsh-cache-isolation-2bd1bc9937]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, xcode-27]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: diagnostics
+      - uses: actions/checkout@v4
+        with:
+          ref: 2bd1bc9937b11429996e3a643db56c99252682c2
+          persist-credentials: false
+          path: source
+      - name: Repeat unchanged tests, then add a temporary observer test
+        working-directory: source
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc -vV
+          uname -sm
+          python3 -I -B -u ../diagnostics/scripts/observe-cache.py
