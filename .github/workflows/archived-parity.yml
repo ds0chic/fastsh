@@ -1,4 +1,4 @@
-name: Verify fastsh walk-cache candidate archived binaries on six native hosts
+name: Verify remaining walk-cache archive on Apple Silicon (macOS 26)
 
 on:
   push:
@@ -17,17 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            asset: fastsh-windows-amd64
-          - os: windows-11-arm
-            asset: fastsh-windows-arm64
-          - os: ubuntu-24.04
-            asset: fastsh-linux-x86_64
-          - os: ubuntu-24.04-arm
-            asset: fastsh-linux-arm64
-          - os: macos-15-intel
-            asset: fastsh-macos-x86_64
-          - os: macos-15
+          - os: macos-26
             asset: fastsh-macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
