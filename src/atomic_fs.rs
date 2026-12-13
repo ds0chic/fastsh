@@ -105,6 +105,13 @@ impl SafeAtomicFile {
 
         #[cfg(unix)]
         let existing_mode = match fs::symlink_metadata(&resolved_dst) {
+            // Never apply a link's mode to the staging file or replace a special file.
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing an atomic write to a symlink or non-regular file",
+                ));
+            }
             Ok(meta) if meta.permissions().readonly() => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "target is read-only"));
             }
@@ -352,6 +359,20 @@ mod tests {
         let mut count = 0;
         walk(dir, &mut count);
         count
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlinks_are_rejected_before_staging() {
+        let dir = TempTestDir::new("nonregular");
+        let original = dir.path.join("original");
+        fs::write(&original, b"unchanged").unwrap();
+        let link = dir.path.join("link");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let err = SafeAtomicFile::create(&link, None, false).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(count_tmp_files(&dir.path), 0);
+        assert_eq!(fs::read(&original).unwrap(), b"unchanged");
     }
 
     #[test]
