@@ -113,10 +113,9 @@ pub fn signal_event(handle: &OwnedHandle) {
     }
 }
 
-fn cancelled(flag: &AtomicBool, event: Option<&OwnedHandle>, deadline: Option<Instant>) -> bool {
+fn cancelled(flag: &AtomicBool, event: Option<&OwnedHandle>) -> bool {
     flag.load(Ordering::Acquire)
         || matches!(event.map(|e| &e.0), Some(Handle::Event { set, .. }) if set.load(Ordering::Acquire))
-        || deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 fn kill_group(pgid: libc::pid_t) {
@@ -547,6 +546,7 @@ impl ManagedChild {
         let mut error = self.child.stderr.take();
         let mut primary = None;
         let mut drain_until = None;
+        let mut aborted = false;
         let mut timed_out = false;
         let mut helpers = 0;
         #[cfg(target_os = "macos")]
@@ -561,12 +561,18 @@ impl ManagedChild {
         }
 
         loop {
-            if !timed_out && cancelled(abort.0, abort.1, deadline) {
-                timed_out = true;
-                helpers += self.finish(true);
-                drain_until = Some(Instant::now() + DRAIN_LIMIT);
+            if !aborted {
+                // Latch the reason before draining. A later deadline cannot turn
+                // an earlier caller cancellation into a timeout.
+                let cancel = cancelled(abort.0, abort.1);
+                if cancel || deadline.is_some_and(|d| Instant::now() >= d) {
+                    aborted = true;
+                    timed_out = !cancel;
+                    helpers += self.finish(true);
+                    drain_until = Some(Instant::now() + DRAIN_LIMIT);
+                }
             }
-            if !timed_out && primary.is_none() {
+            if !aborted && primary.is_none() {
                 match primary_status(self.pid()) {
                     Ok(Some(code)) => {
                         primary = Some(code);
@@ -583,7 +589,7 @@ impl ManagedChild {
                     Err(_) => break,
                 }
             }
-            if (timed_out || primary.is_some()) && output.is_none() && error.is_none() {
+            if (aborted || primary.is_some()) && output.is_none() && error.is_none() {
                 break;
             }
             let now = Instant::now();
@@ -596,14 +602,14 @@ impl ManagedChild {
             if let Some(d) = drain_until {
                 wait = wait.min(d.saturating_duration_since(now));
             }
-            if let Some(d) = deadline.filter(|_| !timed_out) {
+            if let Some(d) = deadline.filter(|_| !aborted) {
                 wait = wait.min(d.saturating_duration_since(now));
             }
             #[cfg(target_os = "linux")]
             {
                 let ready = self.events.wait(
-                    output.as_ref(), error.as_ref(), abort.1.filter(|_| !timed_out),
-                    primary.is_none() && !timed_out, wait,
+                    output.as_ref(), error.as_ref(), abort.1.filter(|_| !aborted),
+                    primary.is_none() && !aborted, wait,
                 );
                 match ready {
                     Ok([out, err]) => {
@@ -633,7 +639,7 @@ impl ManagedChild {
         }
 
         helpers += self.finish(output.is_some() || error.is_some());
-        let exit_code = if timed_out { 124 } else { primary.unwrap_or(1) };
+        let exit_code = if aborted { 124 } else { primary.unwrap_or(1) };
         if primary.is_none() {
             if let Some(cb) = hooks.on_primary_exit {
                 cb(exit_code);
@@ -795,11 +801,12 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     stdout_sink: &mut PipeSink,
     stderr_sink: &mut PipeSink,
 ) -> Result<ChildOutcome, String> {
-    if cancelled(abort_flag, abort_event, deadline) {
+    let cancel = cancelled(abort_flag, abort_event);
+    if cancel || deadline.is_some_and(|d| Instant::now() >= d) {
         return Ok(ChildOutcome {
             exit_code: 124,
             reaped_helpers: 0,
-            timed_out: true,
+            timed_out: !cancel,
         });
     }
     let mut child = ManagedChild::spawn(program, args, cwd, env)?;
@@ -1037,7 +1044,7 @@ mod tests {
                     ChildHooks::default(),
                 )
             });
-            assert!(result.timed_out, "{cause}");
+            assert_eq!(result.timed_out, cause == "deadline", "{cause}");
             assert_eq!(result.exit_code, 124);
             assert!(start.elapsed() < Duration::from_secs(2), "{cause}");
             assert_group_gone(pid);
@@ -1057,7 +1064,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(result.timed_out);
+        assert!(!result.timed_out);
         assert_eq!(result.exit_code, 124);
     }
 
