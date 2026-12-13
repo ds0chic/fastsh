@@ -108,6 +108,14 @@ cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
 
+### Oh My Pi 19.x
+
+With an existing OMP profile, preview `fastsh install --only oh-my-pi --dry-run`, then omit `--dry-run` and **restart OMP**. Use `OMP_PROFILE` for a named profile. Reapply `--with-rules` if upgrading old routing instructions; Windows adds the optional shell guard with those rules unless `--no-hooks` is given. Unix never adds enforcement hooks. The tools themselves do not require rules or hooks.
+
+OMP normally exposes discoverable MCP tools as commands inside `bash`. The managed `extensions/fastsh-tools.ts` instead registers **`fastsh_run`, `fastsh_run_batch`, `fastsh_session`** as essential, execution-tier tools and lazily starts one stdio server. It keeps the typed `mcpServers.fastsh` entry (including `--root`) and adds `fastsh` to the active profile's top-level `disabledServers` in `mcp.json`. That suppresses the duplicate native MCP route **by name across sources**, including project entries. Use separate names for independent servers. Disabling extension discovery also disables this integration. To opt out in OMP, disable the `fastsh-tools` extension and restart.
+
+The installer leaves custom entries, pre-existing enable/disable overrides and user-owned extensions alone. A matching old stdio entry can be reused without taking ownership. Uninstall removes unchanged managed tools and their own config additions, preserving that prior entry. A changed server or policy is left for manual review. This integration targets regular CLI and RPC sessions, not ACP.
+
 ---
 
 ## Security Boundaries & Opt-Outs

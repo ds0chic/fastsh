@@ -124,7 +124,7 @@ pub enum RuleNaming {
     AntigravityCallMcp,
     /// Host surfaces fastsh tools as `mcp__fastsh__run` (Claude Code, DSH, Pi).
     DoubleUnderscore,
-    /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
+    /// Oh-My-Pi's essential extension exposes `fastsh_run`, `fastsh_run_batch` and `fastsh_session`.
     Omp,
     /// Unprefixed names (`run`, `run_batch`, `session`).
     Plain,

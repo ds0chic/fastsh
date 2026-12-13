@@ -1,3 +1,5 @@
+mod omp;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -424,7 +426,7 @@ impl HomePaths {
             .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
         let pi_config_dir = std::env::var("PI_CONFIG_DIR").ok();
-        let omp_profile = std::env::var("OMP_PROFILE").ok();
+        let omp_profile = std::env::var("OMP_PROFILE").ok().or_else(|| std::env::var("PI_PROFILE").ok());
         let omp_agent_home = resolve_omp_agent_home(
             &user_profile,
             pi_config_dir.as_deref(),
@@ -500,6 +502,16 @@ impl HomePaths {
             strata_home,
             dsh_profile,
         })
+    }
+
+    // OMP may export PI_CODING_AGENT_DIR pointing at its own profile.
+    // Don't let Pi's generic JSON writer/remover also claim that file.
+    fn shared_pi_profile(&self) -> bool {
+        crate::shell::paths_equal_ci(&self.omp_agent_home, &self.pi_agent_home)
+            || matches!(
+                (fs::canonicalize(&self.omp_agent_home), fs::canonicalize(&self.pi_agent_home)),
+                (Ok(omp), Ok(pi)) if crate::shell::paths_equal_ci(&omp, &pi)
+            )
     }
 
     fn resolve_base(&self, base: HomeBase) -> &Path {
@@ -729,9 +741,9 @@ fn render_rule_content(
             "built-in `bash`/`powershell`/`pwsh`",
         ),
         RuleNaming::Omp => (
-            "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
-            "`mcp__fastsh_run_batch`",
-            "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "`fastsh_run`, `fastsh_run_batch`, `fastsh_session`",
+            "`fastsh_run_batch`",
+            "`fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "the built-in `bash` tool",
         ),
         RuleNaming::Plain => (
@@ -880,19 +892,17 @@ export default function fastshGuard(pi: PiApi) {
 "##;
 
 const OMP_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
-// Oh-My-Pi variant: OMP's MCP bridge names tools `mcp__fastsh_run` (single underscore), and its
+// Oh-My-Pi: the managed extension provides essential tools alongside bash. OMP's
 // built-in `bash` tool owns capabilities fastsh cannot express (pty sessions, managed services,
 // notify subscriptions, internal `scheme://` paths) that must stay reachable.
 type OmpApi = {
   on(event: "tool_call", handler: (event: { toolName?: string; input?: Record<string, unknown> }) => unknown): void;
   getActiveTools?: () => string[];
-  getAllTools?: () => Array<{ name: string }>;
 };
 
 const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
-// OMP mints MCP tool names as `mcp__<server>_<tool>`; accept any underscore run so both the OMP
-// form (`mcp__fastsh_run`) and the Pi-style legacy form (`mcp__fastsh__run`) match.
-const FASTSH_RUN_RE = /^mcp_+fastsh_+run$/;
+// Keep legacy MCP names usable during a rolling upgrade.
+const FASTSH_RUN_RE = /^(?:fastsh_run|mcp_+fastsh_+run)$/;
 const ALLOW_TOKENS = [
   "# allow-shell",
   "fastsh_allow_shell",
@@ -912,15 +922,11 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
-function fastshActive(omp: OmpApi): boolean {
+function activeRun(omp: OmpApi): string | undefined {
   try {
-    if (typeof omp.getActiveTools === "function") {
-      return omp.getActiveTools().some((name) => FASTSH_RUN_RE.test(name));
-    }
-    return typeof omp.getAllTools === "function"
-      && omp.getAllTools().some((tool) => FASTSH_RUN_RE.test(tool.name));
+    return omp.getActiveTools?.().find((name) => FASTSH_RUN_RE.test(name));
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -928,7 +934,8 @@ export default function fastshGuard(omp: OmpApi) {
   omp.on("tool_call", (event) => {
     if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
     if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
-    if (!fastshActive(omp)) return;
+    const run = activeRun(omp);
+    if (!run) return;
     const input = event.input ?? {};
     if (input.run_in_background || input.runInBackground) return;
     if (input.pty === true) return;
@@ -948,7 +955,7 @@ export default function fastshGuard(omp: OmpApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
+        "Blocked by fastsh guard: use " + run + ", " + run + "_batch, or " + run.replace(/run$/, "session") + " instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -1391,6 +1398,9 @@ fn is_target_configured(t: &AgentTarget) -> bool {
     let Ok(raw) = fs::read_to_string(&t.config_path) else {
         return false;
     };
+    if t.id == omp::ID {
+        return omp::configured(&t.config_path, &raw);
+    }
     match t.kind {
         ConfigKindSpec::JsonServers { path, shape, .. } => {
             json_servers_has_fastsh(&raw, path, shape)
@@ -1773,13 +1783,13 @@ pub fn run_install_filtered(
         args.push(r.to_string());
     }
 
-    let targets = detect_targets(homes);
+    let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
-    for t in &targets {
+    for t in &mut targets {
         if !allowed(t.id) {
             out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
             continue;
@@ -1788,7 +1798,38 @@ pub fn run_install_filtered(
             out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
             continue;
         }
+        if t.id == "pi" && homes.shared_pi_profile()
+            && (allowed(omp::ID) || omp::extension(&t.config_path).exists())
+        {
+            t.detected = false;
+            out.push_str("  - Pi              skipped (shared Oh-My-Pi profile)\n");
+            continue;
+        }
         detected_count += 1;
+        if t.id == omp::ID {
+            // A skipped/conflicting profile is not eligible for rules or a
+            // shell guard, even if it contains an existing native MCP entry.
+            match omp::install(&t.config_path, &config_exe, &args, dry_run) {
+                Ok(omp::Change::Applied) => {
+                    succeeded_count += 1;
+                    let action = if dry_run { "would configure" } else { "configured" };
+                    out.push_str(&format!(
+                        "  ✔ {:<15} {action} {} and {} (essential tools; restart OMP)\n",
+                        t.name, t.config_path.display(), omp::extension(&t.config_path).display()
+                    ));
+                }
+                Ok(omp::Change::Preserved(reason)) => {
+                    t.detected = false;
+                    out.push_str(&format!("  - {:<15} skipped: {reason}\n", t.name));
+                }
+                Err(e) => {
+                    t.detected = false;
+                    failed_count += 1;
+                    out.push_str(&format!("  ✗ {:<15} failed {}: {e}\n", t.name, t.config_path.display()));
+                }
+            }
+            continue;
+        }
         if dry_run {
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
@@ -2006,7 +2047,7 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+    if !dry_run && failed_count > 0 && succeeded_count == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
         ));
@@ -2070,6 +2111,29 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
 
     let targets = detect_targets_with_opts(homes, false);
     for t in &targets {
+        if t.id == "pi" && homes.shared_pi_profile() {
+            continue;
+        }
+        if t.id == omp::ID {
+            match omp::uninstall(&t.config_path, dry_run) {
+                Ok(omp::Change::Applied) => {
+                    let action = if dry_run { "would remove" } else { "removed" };
+                    out.push_str(&format!(
+                        "  ✔ {:<15} {action} managed OMP tools ({})\n",
+                        t.name, omp::extension(&t.config_path).display()
+                    ));
+                }
+                Ok(omp::Change::Preserved(reason)) => {
+                    out.push_str(&format!("  - {:<15} skipped: {reason}\n", t.name));
+                }
+                Err(e) => {
+                    let warn = format!("{}: {e}", t.config_path.display());
+                    out.push_str(&format!("  ⚠ {:<15} {warn}\n", t.name));
+                    warnings.push(warn);
+                }
+            }
+            continue;
+        }
         if !t.config_path.is_file() {
             out.push_str(&format!("  - {:<15} not found ({})\n", t.name, t.config_path.display()));
             continue;
@@ -6266,6 +6330,163 @@ model:
     }
 
     #[test]
+    fn omp_essential_tools_are_idempotent_and_track_the_real_mcp_schema() {
+        let (base, homes) = temp_homes("omp_essential");
+        let agent = &homes.omp_agent_home;
+        fs::create_dir_all(agent).unwrap();
+        let path = agent.join("mcp.json");
+        let file = omp::extension(&path);
+        let original = json!({
+            "mcpServers": {"other": {"command": "other"}},
+            "disabledServers": ["left", "right"],
+            "enabledServers": ["other"],
+            "preferences": {"title": "keep me"}
+        });
+        fs::write(&path, original.to_string()).unwrap();
+        let exe = homes.installed_binary();
+        let root = base.join("work tree");
+        let args = vec!["mcp".into(), "--root".into(), root.to_string_lossy().into_owned()];
+        let install = |args: &[String]| {
+            assert!(matches!(omp::install(&path, &exe, args, false).unwrap(), omp::Change::Applied));
+        };
+        install(&args);
+        let installed = fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let config = parse_json_str(&installed).unwrap();
+        assert!(omp::configured(&path, &installed));
+        assert_eq!(config["mcpServers"]["fastsh"]["args"], json!(args));
+        assert_eq!(config["disabledServers"], json!(["left", "right", "fastsh"]));
+        assert_eq!(config["enabledServers"], original["enabledServers"]);
+        assert_eq!(config["preferences"], original["preferences"]);
+        assert!(text.contains("loadMode: \"essential\"") && text.contains("approval: \"exec\""));
+        assert!(text.contains("notifications/cancelled") && text.contains("session_shutdown"));
+        let schemas = serde_json::to_string(&crate::FastshMcp::tool_router().list_all()).unwrap();
+        assert!(text.contains(&format!("const tools = {schemas};")));
+        install(&["mcp".into()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        omp::uninstall(&path, true).unwrap();
+        assert!(file.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        omp::uninstall(&path, false).unwrap();
+        omp::uninstall(&path, false).unwrap();
+        assert!(!file.exists());
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_migration_does_not_own_an_existing_server_or_lift_its_root() {
+        let (base, homes) = temp_homes("omp_migration");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let exe = homes.installed_binary();
+        let original = json!({
+            "disabledServers": [],
+            "mcpServers": {"fastsh": {
+                "type": "stdio", "enabled": true, "command": exe, "args": ["mcp", "--root", base]
+            }}
+        });
+        write_json_pretty(&path, &original).unwrap();
+        let args = ["mcp".to_string()];
+        for _ in 0..2 {
+            assert!(matches!(omp::install(&path, &exe, &args, false).unwrap(), omp::Change::Applied));
+        }
+        let installed = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(installed["mcpServers"], original["mcpServers"]);
+        assert_eq!(installed["disabledServers"], json!(["fastsh"]));
+        omp::uninstall(&path, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_skips_user_overrides_and_never_erases_an_unowned_extension() {
+        let (base, homes) = temp_homes("omp_preserve");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let file = omp::extension(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let exe = homes.installed_binary();
+        let args = ["mcp".to_string()];
+        let check = |config: Value| {
+            let original = config.to_string();
+            fs::write(&path, &original).unwrap();
+            assert!(matches!(omp::install(&path, &exe, &args, false).unwrap(), omp::Change::Preserved(_)));
+            omp::uninstall(&path, false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        };
+        check(json!({"disabledServers": ["other","fastsh"]}));
+        check(json!({"enabledServers": ["fastsh"]}));
+        check(json!({"mcpServers": {"fastsh": {"enabled":false}}}));
+        check(json!({"mcpServers": {"fastsh": {
+            "type":"stdio", "command":exe, "args":args, "enabled":true, "tools":["run"]
+        }}}));
+        assert!(!file.exists());
+        fs::write(&file, "// user tools").unwrap();
+        check(json!({"mcpServers": {}}));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "// user tools");
+        fs::remove_file(&file).unwrap();
+
+        omp::install(&path, &exe, &args, false).unwrap();
+        let edited = fs::read_to_string(&file).unwrap() + "// hand edited\n";
+        fs::write(&file, &edited).unwrap();
+        check(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_changed_policy_or_missing_config_does_not_reactivate_a_server() {
+        let (base, homes) = temp_homes("omp_changed");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let file = omp::extension(&path);
+        let exe = homes.installed_binary();
+        let args = ["mcp".to_string()];
+        omp::install(&path, &exe, &args, false).unwrap();
+        let mut changed = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        changed["mcpServers"]["fastsh"]["enabled"] = json!(false);
+        fs::write(&path, changed.to_string()).unwrap();
+        assert!(!omp::configured(&path, &changed.to_string()));
+        assert!(matches!(omp::install(&path, &exe, &args, false).unwrap(), omp::Change::Preserved(_)));
+        omp::uninstall(&path, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed.to_string());
+        assert!(!file.exists());
+
+        for invalid in ["{ invalid", r#"{"disabledServers": "fastsh"}"#, r#"{"mcpServers": []}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(omp::install(&path, &exe, &args, false).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+            assert!(!file.exists());
+        }
+        fs::remove_file(&path).unwrap();
+        omp::install(&path, &exe, &args, false).unwrap();
+        fs::remove_file(&path).unwrap();
+        omp::uninstall(&path, false).unwrap();
+        assert!(!file.exists() && !path.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_declined_profile_never_gets_rules_hooks_or_a_second_pi_update() {
+        let (base, mut homes) = temp_homes("omp_shared");
+        homes.pi_agent_home = homes.omp_agent_home.clone();
+        let path = homes.omp_agent_home.join("mcp.json");
+        let original = json!({
+            "disabledServers": ["fastsh"], "mcpServers": {"fastsh":{"command":"custom"}}
+        });
+        write_json_pretty(&path, &original).unwrap();
+        let ids = ["oh-my-pi".to_string(), "pi".to_string()];
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&ids)).unwrap();
+        assert!(out.contains("shared Oh-My-Pi profile"), "{out}");
+        assert!(!homes.omp_agent_home.join("AGENTS.md").exists());
+        assert!(!homes.omp_agent_home.join("extensions").exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn install_supports_oh_my_pi_alongside_pi_cleanly() {
         let (base, homes) = temp_homes("omp_pi_coexist");
         fs::create_dir_all(&homes.pi_agent_home).unwrap();
@@ -6284,6 +6505,7 @@ model:
         assert!(dry_out.contains("Pi"), "{dry_out}");
         assert!(!homes.omp_agent_home.join("AGENTS.md").exists());
         assert!(!homes.omp_agent_home.join("extensions").join("fastsh-guard.ts").exists());
+        assert!(!omp::extension(&omp_cfg).exists());
 
         // Live install wires both Pi and Oh-My-Pi independently
         run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
@@ -6293,6 +6515,8 @@ model:
             serde_json::from_str(&fs::read_to_string(homes.omp_agent_home.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(omp_v["mcpServers"]["fastsh"]["type"], "stdio");
         assert_eq!(omp_v["mcpServers"]["fastsh"]["enabled"], true);
+        assert_eq!(omp_v["disabledServers"], json!(["fastsh"]));
+        assert!(omp::extension(&omp_cfg).is_file());
         assert!(omp_v["mcpServers"]["omp-tool"].is_object());
         let pi_v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(homes.pi_agent_home.join("mcp.json")).unwrap()).unwrap();
@@ -6300,10 +6524,10 @@ model:
         assert!(pi_v["mcpServers"]["pi-tool"].is_object());
         assert!(pi_v["mcpServers"]["fastsh"].is_object());
 
-        // OMP rules reference the single-underscore bridge names; Pi keeps the double-underscore ones.
+        // OMP names essential tools; Pi keeps its double-underscore MCP names.
         let omp_rules = fs::read_to_string(homes.omp_agent_home.join("AGENTS.md")).unwrap();
-        assert!(omp_rules.contains("mcp__fastsh_run"));
-        assert!(!omp_rules.contains("mcp__fastsh__run"));
+        assert!(omp_rules.contains("`fastsh_run`"));
+        assert!(!omp_rules.contains("mcp__fastsh"));
         let pi_rules = fs::read_to_string(homes.pi_agent_home.join("AGENTS.md")).unwrap();
         assert!(pi_rules.contains("mcp__fastsh__run"));
 
@@ -6319,6 +6543,7 @@ model:
 
         // Uninstall removes fastsh entries and guards while preserving sibling configs
         run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!omp::extension(&omp_cfg).exists());
         for (dir, sibling_key) in [
             (&homes.pi_agent_home, "pi-tool"),
             (&homes.omp_agent_home, "omp-tool"),
@@ -6873,10 +7098,10 @@ model:
         assert!(claude_rule.contains("mcp__fastsh__run"), "{claude_rule}");
 
         let omp_rule = render_rule_content(false, RuleNaming::Omp, true);
-        assert!(omp_rule.contains("mcp__fastsh_run"), "{omp_rule}");
-        assert!(omp_rule.contains("mcp__fastsh_run_batch"), "{omp_rule}");
-        assert!(omp_rule.contains("mcp__fastsh_session"), "{omp_rule}");
-        assert!(!omp_rule.contains("mcp__fastsh__"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_run`"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_run_batch`"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_session`"), "{omp_rule}");
+        assert!(!omp_rule.contains("mcp__fastsh"), "{omp_rule}");
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
