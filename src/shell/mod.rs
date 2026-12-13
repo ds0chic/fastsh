@@ -14,7 +14,7 @@ pub use batch::run_batch;
 pub(crate) use batch::run_batch_borrowed;
 #[allow(unused_imports)]
 pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel, run_batch_with_root};
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{dispatch_subcommand, is_builtin_enabled, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
@@ -1522,6 +1522,110 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn grep_uses_basic_operators_without_changing_counts_labels() {
+        for (cmd, expected) in [
+            (r#"echo "test(1)" | grep "^test(\|^foo""#, "test(1)"),
+            (r"echo cdcd | grep -e '^foo$' -e '^\(ab\|cd\)\+$'", "cdcd"),
+            (r"echo abbd | grep '^ab\{2\}c\?d$'", "abbd"),
+            (r"echo '(a|+){}?' | grep '^(a|+){}?$'", "(a|+){}?"),
+            (r"echo '+(' | grep '^[[:alpha:]+|]($'", "+("),
+            (r"echo ']+(' | grep '^[]][^]]($'", "]+("),
+            (r"echo 'a\(' | grep '^a\\($'", r"a\("),
+            (r"echo 'α(' | grep '^\p{Greek}($'", "α("),
+            (r"echo 'a^b$z' | grep '^a^b$z$'", "a^b$z"),
+            (r"echo '++' | grep '^\+\{2\}$'", "++"),
+            (r"echo '*abc' | grep '^*abc$'", "*abc"),
+            (
+                r"echo 'test(1)' | grep --counts -e '^test(' -e 'foo\|bar'",
+                "^test(\t1\nfoo\\|bar\t0",
+            ),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{cmd}");
+        }
+        let no_match = run_command("echo aa | grep '^a+$'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(no_match.exit_code, 1);
+        assert!(no_match.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grep_bre_repeats_only_a_preceding_atom() {
+        let input = r"printf '%s\n' +add keep -old '?todo' '{2}foo' foo foofoo";
+        for (args, code, expected) in [
+            (r"'^\+'", 0, "+add\n"),
+            (r"-v '^\+'", 0, "keep\n-old\n?todo\n{2}foo\nfoo\nfoofoo\n"),
+            (r"'\+add'", 0, "+add\n"),
+            (r"-c '^\+'", 0, "1\n"),
+            (r"-q '^\+keep' && echo TAKEN", 1, ""),
+            (r"'^\?'", 0, "?todo\n"),
+            (r"'^\{'", 0, "{2}foo\n"),
+            (r"'^\{2\}foo$'", 0, "{2}foo\n"),
+            (r"'^\(foo\|\+add\)$'", 0, "+add\nfoo\n"),
+            (r"'^\(\?todo\|foo\)$'", 0, "?todo\nfoo\n"),
+            (r"'^\(foo\)\{1,2\}$'", 0, "foo\nfoofoo\n"),
+            (r"'^[f]\+o\+$'", 0, "foo\n"),
+            (r"'^\(foo\|keep\)\?$'", 0, "keep\nfoo\n"),
+            (r"--counts -e '^\+' -e 'keep'", 0, "^\\+\t1\nkeep\t1\n"),
+        ] {
+            let cmd = format!("{input} | grep {args}");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_bre_only_matching_skips_empty_spans_but_counts_selected_lines() {
+        for (cmd, code, expected) in [
+            (r"echo bbb | grep -o 'a\?'", 0, ""),
+            (r"echo aab | grep -o 'a\?'", 0, "a\na\n"),
+            (r"echo bbb | grep -o '^'", 0, ""),
+            (r"echo bbb | grep -o 'a\+'", 1, ""),
+            (r"echo bbb | grep -qo 'a\?'", 0, ""),
+            (r"printf '%s\n' bbb aab ba | grep -co 'a\?'", 0, "3\n"),
+            (r"printf '%s\n' bbb aab ba | grep -no 'a\?'", 0, "2:a\n2:a\n3:a\n"),
+            (r"echo bbb | grep 'a\?'", 0, "bbb\n"),
+            (r"echo 'a?' | grep -Eo 'a\?'", 0, "a?\n"),
+            (r"echo 'a?' | rg -o 'a\?'", 0, "a?\n"),
+            (r"echo 'a?' | grep -Fo 'a?'", 0, "a?\n"),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_bre_preserves_rust_word_boundary_forms() {
+        for pattern in [
+            r"^\b{start}foo\b{end}$",
+            r"^\b{start-half}foo\b{end-half}$",
+            r"^\b{start}fo\+$",
+        ] {
+            let cmd = format!(r"printf '%s\n' foo food | grep '{pattern}'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, "foo\n", "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_extended_fixed_and_rg_keep_their_syntax() {
+        for (cmd, expected) in [
+            (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
+            (r"echo '^a+b$' | grep -F '^a+b$'", "^a+b$"),
+            (r"echo cdcd | rg '^(ab|cd)+$'", "cdcd"),
+        ] {
+            let result = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{cmd}");
+        }
     }
 
     #[tokio::test]
@@ -3264,6 +3368,40 @@ mod tests {
         assert!(b2.stdout.contains("NEEDLE\t1"), "stdout: {}", b2.stdout);
 
         workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn multi_root_preloads_respect_sibling_prefixes_and_invalidation() {
+        let base = std::env::temp_dir().join(format!("fastsh_multi_preload_{}", std::process::id()));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("src-extra")).unwrap();
+        fs::write(base.join("src/file.txt"), b"NEEDLE\n").unwrap();
+        fs::write(base.join("src-extra/file.txt"), b"NEEDLE\n").unwrap();
+        fs::write(base.join("src-extra/raw.bin"), b"NEED\0E\n").unwrap();
+        fs::write(base.join("src/.ignore"), "ignored.txt\n").unwrap();
+        fs::write(base.join("src/ignored.txt"), b"NEEDLE\n").unwrap();
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+
+        // Equal-length edits must invalidate both the text and binary caches.
+        for (cmd, count) in [
+            ("rg --counts NEEDLE src src-extra", Some(2)),
+            ("rg --counts NEEDLE src-extra src", Some(2)),
+            ("rg --counts NEEDLE src", Some(1)),
+            ("printf 'BEFORE\\n' > src/file.txt", None),
+            ("rg --counts NEEDLE src src-extra", Some(1)),
+            ("printf 'NEEDLE\\n' > src-extra/raw.bin", None),
+            ("rg --counts NEEDLE src-extra src", Some(2)),
+            ("rg --counts NEEDLE src-extra", Some(2)),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            if let Some(n) = count {
+                assert_eq!(result.stdout.trim_end(), format!("NEEDLE\t{n}"), "{cmd}");
+            }
+        }
+        workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
 

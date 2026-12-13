@@ -1947,25 +1947,32 @@ fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
 }
 
 fn take_lossless_line_prefix(lines: &[&str], byte_cap: usize) -> (usize, String) {
-    if byte_cap == 0 || lines.is_empty() {
+    take_lossless_line_prefix_iter(lines.iter().copied(), byte_cap)
+}
+
+fn take_lossless_line_prefix_iter<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+    byte_cap: usize,
+) -> (usize, String) {
+    let Some(first) = lines.next() else {
         return (0, String::new());
+    };
+    let clipped_first = || {
+        let head = fit_head_utf8_fence_safe(first, byte_cap);
+        (usize::from(!head.is_empty()), head)
+    };
+    if byte_cap == 0 || first.len() > byte_cap {
+        return clipped_first();
     }
-    let mut out = String::new();
-    let mut kept = 0usize;
+    let mut out = first.to_owned();
+    let mut kept = 1usize;
     for line in lines {
-        let add = line.len() + usize::from(kept > 0);
-        if out.len() + add > byte_cap {
+        if out.len() + 1 + line.len() > byte_cap {
             break;
         }
-        if kept > 0 {
-            out.push('\n');
-        }
+        out.push('\n');
         out.push_str(line);
         kept += 1;
-    }
-    if kept == 0 {
-        let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
-        return (usize::from(!head.is_empty()), head);
     }
     // Close any open markdown code fence without exceeding `byte_cap`.
     if (out.contains("```") || out.contains("~~~")) && scan_unclosed_fence(&out).is_some() {
@@ -1988,8 +1995,7 @@ fn take_lossless_line_prefix(lines: &[&str], byte_cap: usize) -> (usize, String)
             }
         }
         if out.is_empty() {
-            let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
-            return (usize::from(!head.is_empty()), head);
+            return clipped_first();
         }
     }
     (kept, out)
@@ -2366,8 +2372,11 @@ fn format_exact_read_overflow(
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
+    // Reuse the first line across budget retries and count only from its
+    // terminator onward. A single huge line must not be scanned repeatedly.
+    let mut lines = text.lines().peekable();
+    let first_len = lines.peek().map_or(0, |line| line.len());
+    let total_lines = layout::line_breaks(&text[first_len..]) + usize::from(!text.ends_with('\n'));
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
@@ -2376,7 +2385,7 @@ fn format_exact_read_overflow(
         if body_cap < 24 {
             break;
         }
-        let (kept, body) = take_lossless_line_prefix(&lines, body_cap);
+        let (kept, body) = take_lossless_line_prefix_iter(lines.clone(), body_cap);
         let rem = total_lines.saturating_sub(kept);
         let marker = if rem == 0 {
             String::new()
@@ -2388,7 +2397,7 @@ fn format_exact_read_overflow(
                 }
                 (ExactReadKind::Diff, _) => {
                     let mut rem_files: Vec<&str> = Vec::new();
-                    for l in &lines[kept..] {
+                    for l in lines.clone().skip(kept) {
                         if let Some(rest) = l.strip_prefix("diff --git ") {
                             let f = rest
                                 .split_whitespace()
@@ -3099,6 +3108,58 @@ mod tests {
             rendered.contains("full output saved to:"),
             "missing spill note"
         );
+    }
+
+    #[test]
+    fn exact_prefix_preserves_normalized_lines_and_continuation_offsets() {
+        for (ending, total) in [("", 5), ("\n", 5), ("\r\n", 5), ("\r", 5), ("\n\n", 6)] {
+            let input = format!("🐈\r\n\r\nβ\n{}\nlast{ending}", "z".repeat(500));
+            let render =
+                |kind, file| format_exact_read_overflow(&input, &kind, file, 216, &JumpHint::None);
+            assert_eq!(
+                render(ExactReadKind::Cat, Some("my file.txt")),
+                format!(
+                    "🐈\n\nβ\n[truncated at L3/{total} — continue: slice 'my file.txt:4-{total}']"
+                )
+            );
+            assert_eq!(
+                render(ExactReadKind::Lines, None),
+                format!(
+                    "🐈\n\nβ\n[truncated at line 3/{total} (+{} more lines)]",
+                    total - 3
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn exact_prefix_keeps_fence_and_oversized_first_line_rules() {
+        let input = format!("~~~rs\r\nα\n{}\n~~~\n", "z".repeat(500));
+        assert_eq!(
+            format_exact_read_overflow(&input, &ExactReadKind::Lines, None, 216, &JumpHint::None),
+            "~~~rs\nα\n~~~\n[truncated at line 2/4 (+2 more lines)]"
+        );
+        let input = format!("{}\ntail", "界".repeat(100));
+        assert_eq!(
+            take_lossless_line_prefix_iter(input.lines(), 8),
+            (1, "界界".to_string())
+        );
+        assert_eq!(
+            take_lossless_line_prefix_iter(input.lines(), 0),
+            (0, String::new())
+        );
+    }
+
+    #[test]
+    fn exact_prefix_reuses_one_large_line_across_budget_retries() {
+        let long = "λ".repeat(16 * 1024);
+        for end in ["", "\n", "\r\n", "\r"] {
+            let input = format!("{long}{end}");
+            assert_eq!(
+                format_exact_read_overflow(&input, &ExactReadKind::Cat, None, 256, &JumpHint::None),
+                &long[..250]
+            );
+        }
     }
 
     #[test]

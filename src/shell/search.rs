@@ -45,6 +45,38 @@ type SharedCachedByteRecords = Arc<Mutex<Vec<CachedByteRecord>>>;
 type BinaryProbeRecord = (PathBuf, u64, u128);
 type SharedBinaryProbeRecords = Arc<Mutex<Vec<BinaryProbeRecord>>>;
 
+// Keep the content generations from *before* the walk with the watcher
+// that owns this root. A tree epoch alone does not cover in-place writes.
+struct MultiRootWalk<'a> {
+    root: &'a PathBuf,
+    watcher: Arc<DirWatcher>,
+    tree_epoch: u64,
+    content_epochs: (u64, u64),
+    entries: Vec<CachedFileEntry>,
+    bytes: Vec<CachedByteRecord>,
+    binaries: Vec<BinaryProbeRecord>,
+}
+
+impl MultiRootWalk<'_> {
+    fn store_preloads(&mut self, cache: &workspace_cache::WorkspaceCache) {
+        let (reset, mutation) = self.content_epochs;
+        // Both helpers recheck the original generations under each shard lock.
+        // Drop stale preloads rather than resnapshotting after a write.
+        cache.put_watched_walk_bytes_batch(
+            &self.watcher,
+            reset,
+            mutation,
+            std::mem::take(&mut self.bytes),
+        );
+        cache.put_watched_walk_binary_batch(
+            &self.watcher,
+            reset,
+            mutation,
+            std::mem::take(&mut self.binaries),
+        );
+    }
+}
+
 struct WalkPermit;
 impl WalkPermit {
     fn acquire() -> Self {
@@ -199,6 +231,86 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
 // Unified `WorkspaceWalk`
 // ============================================================================
 
+/// A single request's projection, never stored on a cached tree. None means the
+/// ordinary visitor must run (e.g. a non-canonical display key).
+struct FlatListing<'a> {
+    accepts: &'a dyn Fn(&CachedFileEntry) -> bool,
+    separator: char,
+    limit: Option<usize>,
+    rendered: Option<(String, usize)>,
+}
+
+impl FlatListing<'_> {
+    fn render(
+        &self,
+        entries: &[CachedFileEntry],
+        display: &DisplayPrefix,
+        abort: &AtomicBool,
+        visible: impl Fn(&CachedFileEntry) -> bool,
+    ) -> Option<(String, usize)> {
+        // None would replay the generic visitor. Consume a cancelled hit;
+        // the caller reports the abort separately and drops all output.
+        let cancelled = || Some((String::new(), 0));
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
+        let mut keys = Vec::with_capacity(entries.len());
+        {
+            let _permit = WalkPermit::acquire();
+            for entry in entries {
+                if abort.load(Ordering::Relaxed) {
+                    return cancelled();
+                }
+                if !visible(entry) || !(self.accepts)(entry) {
+                    continue;
+                }
+                let key = entry.rel_path.trim_start_matches('/');
+                if key.is_empty() || key == "." || entry.file_name.is_empty() {
+                    // Use the original display/filename fallback on the very same hit.
+                    return None;
+                }
+                keys.push(key);
+            }
+        }
+
+        // All display keys have the same prefix, and ties emit identical bytes.
+        // Only output keys are shortened; filters always see the original entry.
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
+        keys.sort_unstable();
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
+        let total = keys.len();
+        if let Some(limit) = self.limit {
+            keys.truncate(limit);
+        }
+        let prefix = match display {
+            DisplayPrefix::SameAsCwd => None,
+            DisplayPrefix::UnderCwd(s) | DisplayPrefix::External(s) => Some(s.as_str()),
+        };
+        let overhead = prefix.map_or(0, |p| p.len() + 1) + self.separator.len_utf8();
+        let bytes = keys.iter().map(|s| s.len() + overhead).sum();
+        if abort.load(Ordering::Relaxed) {
+            return cancelled();
+        }
+        let mut out = String::with_capacity(bytes);
+        for key in &keys {
+            if abort.load(Ordering::Relaxed) {
+                return cancelled();
+            }
+            if let Some(prefix) = prefix {
+                out.push_str(prefix);
+                out.push('/');
+            }
+            out.push_str(key);
+            out.push(self.separator);
+        }
+        Some((out, total - keys.len()))
+    }
+}
+
 pub(crate) struct WalkConfig<'a> {
     pub roots: &'a [PathBuf],
     pub cwd: &'a Path,
@@ -211,15 +323,9 @@ pub(crate) struct WalkConfig<'a> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
     pub rel_path: String,
-    pub file_name: String,
-    pub ext_lower: String,
-    pub is_dir: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
     pub watched: bool,
 }
 
@@ -239,11 +345,6 @@ impl WalkedEntryRef<'_> {
         WalkedFile {
             abs_path: self.abs_path.to_path_buf(),
             rel_path: self.rel_path.as_ref().to_string(),
-            file_name: self.file_name.to_string(),
-            ext_lower: self.ext_lower.to_string(),
-            is_dir: self.is_dir,
-            is_file: self.is_file,
-            is_symlink: self.is_symlink,
             watched: self.watched,
         }
     }
@@ -325,12 +426,22 @@ impl WorkspaceWalk {
         }
     }
 
-    /// Unified file/entry collector used by `rg --files`, `fd`, and Phase 2C `outline`.
+    /// Collect only the paths and watch state needed by `rg --files` and `outline`.
     pub(crate) fn collect_files(
         cfg: &WalkConfig<'_>,
         ctx: &ExecCtx,
         files_only: bool,
         include_root_dir: bool,
+    ) -> Result<WalkOutcome, String> {
+        Self::collect_files_or_list(cfg, ctx, files_only, include_root_dir, None)
+    }
+
+    fn collect_files_or_list(
+        cfg: &WalkConfig<'_>,
+        ctx: &ExecCtx,
+        files_only: bool,
+        include_root_dir: bool,
+        listing: Option<&mut FlatListing<'_>>,
     ) -> Result<WalkOutcome, String> {
         let ov_base = Self::override_base(cfg.roots, cfg.cwd);
         let ov = Self::compile_overrides(ov_base, cfg.globs)?;
@@ -343,6 +454,7 @@ impl WorkspaceWalk {
             false,
             files_only,
             include_root_dir,
+            listing,
             Vec::<WalkedFile>::new,
             |local, entry, _bytes| {
                 local.push(entry.to_owned_file());
@@ -373,6 +485,7 @@ impl WorkspaceWalk {
         cache_small_bytes: bool,
         files_only: bool,
         include_root_dir: bool,
+        listing: Option<&mut FlatListing<'_>>,
         init_worker: Init,
         visit: Visit,
         flush_worker: Flush,
@@ -425,82 +538,94 @@ impl WorkspaceWalk {
                 let entries = &tree.entries;
                 let tree_root = tree.root.as_path();
                 if !entries.is_empty() {
+                    let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
+                    let visible = |e: &CachedFileEntry| {
+                        if files_only && !e.is_file {
+                            return false;
+                        }
+                        if ctx.root.is_some()
+                            && e.is_symlink
+                            && ctx
+                                .resolve_path(
+                                    cfg.cwd,
+                                    &e.abs_path.to_string_lossy(),
+                                    PathAccess::Read,
+                                )
+                                .is_err()
+                        {
+                            return false;
+                        }
+                        matches_types(&e.ext_lower, cfg.types)
+                            && ov.is_none_or(|rules| {
+                                Self::override_allows(rules, &e.abs_path, e.is_dir)
+                            })
+                    };
+
+                    // Use this exact hit. A miss or a concurrent build continues through
+                    // the original lead/bypass path without probing the cache twice.
+                    // Keep path globs and ancestor exclusions parallel: matching
+                    // can cost much more than the projection it would save.
+                    if let Some(listing) = listing.filter(|_| ov.is_none()) {
+                        listing.rendered = listing.render(
+                            entries,
+                            &display_prefix,
+                            &ctx.stats.abort_flag,
+                            visible,
+                        );
+                        let aborted = ctx.stats.abort_flag.load(Ordering::Relaxed);
+                        if aborted || listing.rendered.is_some() {
+                            return Ok(VisitOutcome {
+                                errors: Vec::new(),
+                                skipped_ignored: tree.skipped_ignored,
+                                aborted,
+                            });
+                        }
+                    }
                     const STEAL_CHUNK: usize = 16;
                     let _permit = WalkPermit::acquire();
                     let workers = _permit.threads().min(entries.len()).max(1);
                     let next_idx = AtomicUsize::new(0);
-                    // Root-hoisted display formatter resolved ONCE for the entire tree (0 syscalls/entry).
-                    let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
-                    std::thread::scope(|s| {
-                        for _ in 0..workers {
-                            let init_ref = &init_worker;
-                            let visit_ref = &visit;
-                            let flush_ref = &flush_worker;
-                            let next_ref = &next_idx;
-                            let display_ref = &display_prefix;
-                            s.spawn(move || {
-                                let mut state = init_ref();
-                                loop {
-                                    let start = next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
-                                    if start >= entries.len() {
-                                        break;
-                                    }
-                                    let end = (start + STEAL_CHUNK).min(entries.len());
-                                    for e in &entries[start..end] {
-                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        if files_only && !e.is_file {
-                                            continue;
-                                        }
-                                        if ctx.root.is_some()
-                                            && e.is_symlink
-                                            && ctx
-                                                .resolve_path(
-                                                    cfg.cwd,
-                                                    &e.abs_path.to_string_lossy(),
-                                                    PathAccess::Read,
-                                                )
-                                                .is_err()
-                                        {
-                                            continue;
-                                        }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
-                                            continue;
-                                        }
-                                        if let Some(ov_ref) = ov {
-                                            if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir)
-                                            {
-                                                continue;
-                                            }
-                                        }
-                                        let rel = if !e.rel_path.is_empty() {
-                                            display_ref.format_rel(&e.rel_path)
-                                        } else {
-                                            display_ref.format_walk_entry(
-                                                tree_root,
-                                                &e.abs_path,
-                                                None,
-                                            )
-                                        };
-                                        let walked = WalkedEntryRef {
-                                            abs_path: &e.abs_path,
-                                            rel_path: rel,
-                                            file_name: &e.file_name,
-                                            ext_lower: &e.ext_lower,
-                                            is_dir: e.is_dir,
-                                            is_file: e.is_file,
-                                            is_symlink: e.is_symlink,
-                                            watched: true,
-                                        };
-                                        visit_ref(&mut state, &walked, None);
-                                    }
-                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                        break;
-                                    }
+                    let worker = || {
+                        let mut state = init_worker();
+                        loop {
+                            let start = next_idx.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                            if start >= entries.len() {
+                                break;
+                            }
+                            let end = (start + STEAL_CHUNK).min(entries.len());
+                            for e in &entries[start..end] {
+                                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                    break;
                                 }
-                                flush_ref(state);
-                            });
+                                if !visible(e) {
+                                    continue;
+                                }
+                                let rel = if !e.rel_path.is_empty() {
+                                    display_prefix.format_rel(&e.rel_path)
+                                } else {
+                                    display_prefix.format_walk_entry(tree_root, &e.abs_path, None)
+                                };
+                                let walked = WalkedEntryRef {
+                                    abs_path: &e.abs_path,
+                                    rel_path: rel,
+                                    file_name: &e.file_name,
+                                    ext_lower: &e.ext_lower,
+                                    is_dir: e.is_dir,
+                                    is_file: e.is_file,
+                                    is_symlink: e.is_symlink,
+                                    watched: true,
+                                };
+                                visit(&mut state, &walked, None);
+                            }
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        flush_worker(state);
+                    };
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(worker);
                         }
                     });
                 }
@@ -682,7 +807,7 @@ impl WorkspaceWalk {
         // therefore skip recording entirely; their output is unaffected
         // (dedup_paths below), and complete trees recorded by single-root
         // calls still serve the hot merge path.
-        let multi_tickets: Vec<(PathBuf, Arc<DirWatcher>, u64)> = if cache_active
+        let mut multi_tickets: Vec<MultiRootWalk<'_>> = if cache_active
             && cache_filters_ok
             && deduped_roots.len() > 1
             && !roots_prefix_related
@@ -691,10 +816,17 @@ impl WorkspaceWalk {
         {
             deduped_roots
                 .iter()
-                .filter_map(|r| {
-                    cache
-                        .begin_watched_walk(r)
-                        .map(|(dw, ep)| (r.clone(), dw, ep))
+                .filter_map(|root| {
+                    let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
+                    Some(MultiRootWalk {
+                        root,
+                        content_epochs: watcher.snapshot_epochs(),
+                        watcher,
+                        tree_epoch,
+                        entries: Vec::new(),
+                        bytes: Vec::new(),
+                        binaries: Vec::new(),
+                    })
                 })
                 .collect()
         } else {
@@ -710,11 +842,13 @@ impl WorkspaceWalk {
         let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
         let defer_override = lead_guard.is_some();
         let record_any_tree = record_tree || record_tree_multi;
-        let root_is_canonical = record_tree
-            && canonicalize_clean(&cfg.roots[0])
-                .is_ok_and(|c| workspace_cache::paths_equal_raw(&cfg.roots[0], &c));
-        let saw_reparse_dir = AtomicBool::new(false);
         let collect_small_bytes = cache_small_bytes && record_any_tree;
+        let roots_are_canonical = collect_small_bytes
+            && cfg.roots.iter().all(|root| {
+                canonicalize_clean(root).is_ok_and(|c| workspace_cache::paths_equal_raw(root, &c))
+            });
+        let check_multi = record_tree_multi && roots_are_canonical;
+        let saw_reparse = AtomicBool::new(false);
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -799,7 +933,7 @@ impl WorkspaceWalk {
                     shared_errs: errors.clone(),
                 };
                 let visit_ref = &visit;
-                let saw_reparse_ref = &saw_reparse_dir;
+                let saw_reparse_ref = &saw_reparse;
                 let base_root_w = base_root.clone();
                 let root_disp_ref = single_root_display.as_ref();
                 let dedup_ref = dedup_paths.clone();
@@ -837,10 +971,12 @@ impl WorkspaceWalk {
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-                    if record_any_tree && ((is_d && e.depth() > 0) || is_l) {
+                    if record_any_tree && ((is_d && e.depth() > 0) || is_l || (check_multi && is_f)) {
                         let is_reparse = is_l
                             || e.path_is_symlink()
-                            || e.metadata().is_ok_and(|m| {
+                            // Directory-entry metadata is already available from the Windows walk.
+                            // If uncertain, retain the validated multi-root fallback.
+                            || e.metadata().map_or(check_multi, |m| {
                                 #[cfg(windows)]
                                 {
                                     (m.file_attributes() & 0x0400) != 0
@@ -870,7 +1006,8 @@ impl WorkspaceWalk {
                     };
 
                     // Preserve files, symlinks, and non-root directories in the cached snapshot.
-                    let rel_from_base: Option<String> = if record_any_tree || root_disp_ref.is_some() {
+                    // Multi-root records get their relative path from the owning root below.
+                    let rel_from_base: Option<String> = if root_disp_ref.is_some() {
                         Some(if let Ok(r) = path.strip_prefix(&base_root_w) {
                             let s = r.to_string_lossy();
                             if s.is_empty() {
@@ -943,7 +1080,8 @@ impl WorkspaceWalk {
                                         return None;
                                     }
                                     let arc_bytes = Arc::new(bytes);
-                                    if can_cache_entry {
+                                    // A short or growing read is not a stable text or binary sample.
+                                    if can_cache_entry && (!record_tree_multi || arc_bytes.len() as u64 == sz) {
                                         let sample = &arc_bytes[..arc_bytes.len().min(8192)];
                                         if workspace_cache::is_binary_sample(sample) {
                                             wf.local_binaries.push((path.to_path_buf(), sz, mt));
@@ -1030,7 +1168,7 @@ impl WorkspaceWalk {
                     &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                 );
                 let epoch_clean = dw.is_unchanged(reset_epoch_before, mutation_seq_before);
-                let can_fast_insert = root_is_canonical && !saw_reparse_dir.load(Ordering::Relaxed);
+                let can_fast_insert = roots_are_canonical && !saw_reparse.load(Ordering::Relaxed);
                 if can_fast_insert && epoch_clean {
                     cache.put_watched_walk_bytes_batch(
                         &dw,
@@ -1051,47 +1189,40 @@ impl WorkspaceWalk {
             }
         }
         if record_tree_multi && errs.is_empty() && !aborted {
-            // Bucket collected entries by longest matching deduped root,
-            // rewriting rel_path against the bucket root. Recording only
-            // reaches here for disjoint deduped roots. Any entry that cannot
-            // be bucketed makes the whole recording incomplete, so skip it
-            // rather than caching a partial tree.
+            // Roots are disjoint. Use component prefixes, not string prefixes
+            // (e.g. "src" cannot own a file under "src-extra").
+            let owner = |path: &Path| deduped_roots.iter().position(|r| path.starts_with(r));
             let all_entries =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut buckets: Vec<Vec<CachedFileEntry>> = vec![Vec::new(); deduped_roots.len()];
             let mut incomplete = false;
             for mut entry in all_entries {
-                let mut best: Option<usize> = None;
-                for (idx, r) in deduped_roots.iter().enumerate() {
-                    if entry.abs_path.starts_with(r)
-                        && best.is_none_or(|b| {
-                            r.as_os_str().len() > deduped_roots[b].as_os_str().len()
-                        })
-                    {
-                        best = Some(idx);
-                    }
+                let Some(idx) = owner(&entry.abs_path) else {
+                    // Never publish a partial tree from an ambiguous walk.
+                    incomplete = true;
+                    break;
+                };
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    incomplete = true;
+                    break;
                 }
-                match best {
-                    Some(idx) => {
-                        let root = &deduped_roots[idx];
-                        match entry.abs_path.strip_prefix(root) {
-                            Ok(rel) => {
-                                let rel_s = rel.to_string_lossy();
-                                entry.rel_path = if rel_s.is_empty() {
-                                    ".".to_string()
-                                } else {
-                                    rel_s.replace('\\', "/")
-                                };
-                                buckets[idx].push(entry);
-                            }
-                            Err(_) => incomplete = true,
-                        }
-                    }
-                    None => incomplete = true,
-                }
+                let ticket = &mut multi_tickets[idx];
+                let Ok(rel) = entry.abs_path.strip_prefix(ticket.root) else {
+                    incomplete = true;
+                    break;
+                };
+                entry.rel_path = if rel.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    rel.to_string_lossy().replace('\\', "/")
+                };
+                ticket.entries.push(entry);
             }
             if !incomplete {
-                for ((root, dw, epoch), entries) in multi_tickets.iter().zip(buckets) {
+                for ticket in &mut multi_tickets {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let root = ticket.root;
                     let skipped = Self::count_skipped_root(
                         std::slice::from_ref(root),
                         cfg.hidden,
@@ -1103,20 +1234,45 @@ impl WorkspaceWalk {
                         cfg.hidden,
                         cfg.no_ignore,
                         cfg.max_depth,
-                        entries,
+                        std::mem::take(&mut ticket.entries),
                         skipped,
-                        Some((dw.clone(), *epoch)),
+                        Some((ticket.watcher.clone(), ticket.tree_epoch)),
                     );
                 }
-                if cache_small_bytes {
+                if cache_small_bytes && !ctx.stats.abort_flag.load(Ordering::Relaxed) {
                     let batch_bytes = std::mem::take(
                         &mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()),
                     );
                     let batch_bins = std::mem::take(
                         &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                     );
-                    cache.put_file_bytes_batch(batch_bytes);
-                    cache.put_binary_batch(batch_bins);
+                    if check_multi && !saw_reparse.load(Ordering::Relaxed) {
+                        for item in batch_bytes {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(idx) = owner(&item.0) {
+                                multi_tickets[idx].bytes.push(item);
+                            }
+                        }
+                        for item in batch_bins {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(idx) = owner(&item.0) {
+                                multi_tickets[idx].binaries.push(item);
+                            }
+                        }
+                        for ticket in &mut multi_tickets {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            ticket.store_preloads(cache);
+                        }
+                    } else {
+                        cache.put_file_bytes_batch(batch_bytes);
+                        cache.put_binary_batch(batch_bins);
+                    }
                 }
             }
         }
@@ -1125,7 +1281,7 @@ impl WorkspaceWalk {
         Ok(VisitOutcome {
             errors: errs,
             skipped_ignored,
-            aborted,
+            aborted: aborted || ctx.stats.abort_flag.load(Ordering::Relaxed),
         })
     }
 }
@@ -1268,6 +1424,23 @@ impl ShellCommand for SearchCommand {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchOutput {
+    Lines,
+    Spans,
+    NonEmptySpans,
+}
+
+impl MatchOutput {
+    fn from_flags(only_matching: bool, basic_regexp: bool) -> Self {
+        match (only_matching, basic_regexp) {
+            (false, _) => Self::Lines,
+            (true, false) => Self::Spans,
+            (true, true) => Self::NonEmptySpans,
+        }
+    }
+}
+
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
@@ -1275,7 +1448,7 @@ struct SearchSink<'a> {
     header_written: bool,
     max_columns: Option<usize>,
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1397,7 +1570,7 @@ impl Sink for SearchSink<'_> {
         }
         let line_bytes = trim_crlf_bytes(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
-        if self.only_matching && !self.invert_match {
+        if self.match_output != MatchOutput::Lines && !self.invert_match {
             let matcher = self.matcher;
             let prefix_name = self.prefix_name;
             let heading = self.heading;
@@ -1405,7 +1578,13 @@ impl Sink for SearchSink<'_> {
             let max_columns = self.max_columns;
             let line_nums = self.line_nums;
             let out = &mut *self.out;
+            let skip_empty = self.match_output == MatchOutput::NonEmptySpans;
             let _ = matcher.find_iter(line_bytes, |m| {
+                // A zero-width BRE still selects the line and sets the exit status.
+                // Only suppress its output, including any line number or file prefix.
+                if skip_empty && m.is_empty() {
+                    return true;
+                }
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
                 let snip = limit_search_columns(&snip, max_columns);
                 append_search_line(
@@ -1447,7 +1626,11 @@ impl Sink for SearchSink<'_> {
         _searcher: &grep_searcher::Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
-        if self.quiet || self.count_only || self.files_with_matches || self.only_matching {
+        if self.quiet
+            || self.count_only
+            || self.files_with_matches
+            || self.match_output != MatchOutput::Lines
+        {
             return Ok(true);
         }
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
@@ -1476,7 +1659,7 @@ impl Sink for SearchSink<'_> {
         if !self.quiet
             && !self.count_only
             && !self.files_with_matches
-            && !self.only_matching
+            && self.match_output == MatchOutput::Lines
             && !self.out.is_empty()
         {
             self.out.push_str("--\n");
@@ -1500,7 +1683,7 @@ fn search_slice_matches(
     matcher: &grep_regex::RegexMatcher,
     buf: &[u8],
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1516,7 +1699,7 @@ fn search_slice_matches(
         header_written: false,
         max_columns,
         invert_match,
-        only_matching,
+        match_output,
         quiet,
         count_only,
         files_with_matches,
@@ -1599,7 +1782,7 @@ fn search_one_file(
     active_searcher: &mut grep_searcher::Searcher,
     fallback_searcher: Option<&mut grep_searcher::Searcher>,
     invert_match: bool,
-    only_matching: bool,
+    match_output: MatchOutput,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
@@ -1622,7 +1805,7 @@ fn search_one_file(
         header_written: false,
         max_columns,
         invert_match,
-        only_matching,
+        match_output,
         quiet,
         count_only,
         files_with_matches,
@@ -1710,6 +1893,110 @@ fn search_one_file(
     Ok(None)
 }
 
+const BRE_OPERATORS: [char; 10] = ['(', ')', '{', '}', '+', '?', '|', '^', '$', '*'];
+
+/// In basic grep a quantifier at a branch start or after an anchor is a
+/// literal, and can itself be repeated. Leave classes and Rust escapes intact.
+fn basic_regex_to_rust(pattern: &str) -> String {
+    #[derive(PartialEq)]
+    enum Prev {
+        BranchStart,
+        Anchor,
+        Atom,
+    }
+    use Prev::{Anchor, Atom, BranchStart};
+
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut class_depth = 0;
+    let mut prev = BranchStart;
+    let mut interval = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                if class_depth > 0 {
+                    out.push('\\');
+                    out.push(escaped);
+                    continue;
+                }
+                match escaped {
+                    '(' | '|' => prev = BranchStart,
+                    ')' => prev = Atom,
+                    '+' | '?' if prev == Atom => {}
+                    '{' if prev == Atom => interval = true,
+                    '}' if interval => interval = false,
+                    _ => {
+                        out.push('\\');
+                        prev = match escaped {
+                            'b' | 'B' | 'A' | 'z' | '<' | '>' => Anchor,
+                            _ => Atom,
+                        };
+                    }
+                }
+                out.push(escaped);
+                // Keep Rust's braced properties, code points and word boundaries
+                // intact. A boundary is still an anchor, not a repeatable atom.
+                let rest = chars.as_str();
+                let boundary = escaped == 'b'
+                    && ["{start}", "{end}", "{start-half}", "{end-half}"]
+                        .iter()
+                        .any(|&suffix| rest.starts_with(suffix));
+                let braced_atom =
+                    matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && rest.starts_with('{');
+                if boundary || braced_atom {
+                    for c in chars.by_ref() {
+                        out.push(c);
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+            }
+            '[' => {
+                class_depth += 1;
+                out.push(ch);
+                // A leading ] is a literal, including just after a negating ^.
+                for prefix in ['^', ']'] {
+                    if chars.as_str().starts_with(prefix) {
+                        chars.next();
+                        out.push(prefix);
+                    }
+                }
+            }
+            ']' if class_depth > 0 => {
+                class_depth -= 1;
+                out.push(ch);
+                prev = Atom;
+            }
+            _ if class_depth > 0 => out.push(ch),
+            '^' if prev == BranchStart => {
+                prev = Anchor;
+                out.push(ch);
+            }
+            '$' if chars.as_str().is_empty()
+                || chars.as_str().starts_with(r"\|")
+                || chars.as_str().starts_with(r"\)") =>
+            {
+                prev = Anchor;
+                out.push(ch);
+            }
+            '*' if prev == Atom => out.push(ch),
+            _ => {
+                if BRE_OPERATORS.contains(&ch) {
+                    out.push('\\');
+                }
+                out.push(ch);
+                prev = Atom;
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1731,6 +2018,7 @@ pub(super) fn run_search_sync(
         _ => CaseMode::Sensitive,
     };
     let fixed_strings = parsed.has("fixed_strings");
+    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
@@ -1744,7 +2032,7 @@ pub(super) fn run_search_sync(
     let files_mode = parsed.has("files");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
-    let only_matching = parsed.has("only_matching");
+    let match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
     let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
     let text_mode = binary_mode == Some("text");
     let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
@@ -1832,7 +2120,17 @@ pub(super) fn run_search_sync(
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
-        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx);
+        let walk_cfg = WalkConfig {
+            roots: &roots,
+            cwd,
+            standard_filters: true,
+            hidden,
+            no_ignore,
+            max_depth,
+            globs: &globs,
+            types: &types,
+        };
+        return run_rg_files(&walk_cfg, ctx);
     }
 
     let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
@@ -1860,11 +2158,23 @@ pub(super) fn run_search_sync(
         None
     };
 
+    // Keep original labels for --counts; plain patterns need no extra copies.
+    let translated;
+    let matcher_patterns = if basic_regexp && patterns.iter().any(|p| p.contains(BRE_OPERATORS)) {
+        translated = patterns
+            .iter()
+            .map(|p| basic_regex_to_rust(p))
+            .collect::<Vec<_>>();
+        &translated
+    } else {
+        &patterns
+    };
     if per_pattern_counts {
         return run_rg_counts(
             cwd,
             &roots,
             &patterns,
+            matcher_patterns,
             fixed_strings,
             case_mode,
             word_regexp,
@@ -1893,7 +2203,7 @@ pub(super) fn run_search_sync(
         builder.word(true);
     }
     let matcher = builder
-        .build_many(&patterns)
+        .build_many(matcher_patterns)
         .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
 
     let explicit_grep_enc = match encoding_mode {
@@ -1945,7 +2255,7 @@ pub(super) fn run_search_sync(
             &matcher,
             &buf,
             invert_match,
-            only_matching,
+            match_output,
             quiet,
             count_only,
             files_with_matches,
@@ -2010,6 +2320,7 @@ pub(super) fn run_search_sync(
         !quiet,
         true,
         true,
+        None,
         || {
             let walk_bin_det = if text_mode {
                 BinaryDetection::none()
@@ -2081,7 +2392,7 @@ pub(super) fn run_search_sync(
                 active_searcher,
                 ws.fallback_walk_searcher.as_mut(),
                 invert_match,
-                only_matching,
+                match_output,
                 quiet,
                 count_only,
                 files_with_matches,
@@ -2287,7 +2598,7 @@ pub(super) fn search_cached_tree(
                             &mut searcher,
                             fallback_searcher.as_mut(),
                             invert_match,
-                            only_matching,
+                            MatchOutput::from_flags(only_matching, false),
                             quiet,
                             count_only,
                             files_with_matches,
@@ -2350,6 +2661,7 @@ fn run_rg_counts(
     cwd: &Path,
     roots: &[PathBuf],
     patterns: &[String],
+    matcher_patterns: &[String],
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
@@ -2399,14 +2711,16 @@ fn run_rg_counts(
     let matchers: Vec<grep_regex::RegexMatcher> = if ac.is_none() {
         patterns
             .iter()
-            .map(|p| {
+            .zip(matcher_patterns)
+            .map(|(label, pattern)| {
                 let mut b = RegexMatcherBuilder::new();
                 b.fixed_strings(fixed_strings);
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
                 }
-                b.build(p).map_err(|e| (2, format!("rg: invalid pattern '{p}': {e}")))
+                b.build(pattern)
+                    .map_err(|e| (2, format!("rg: invalid pattern '{label}': {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -2476,6 +2790,7 @@ fn run_rg_counts(
             true,
             true,
             true,
+            None,
             || CountsWorkerState {
                 local: vec![0usize; n_pats],
                 seen: vec![false; n_pats],
@@ -2575,30 +2890,29 @@ fn run_rg_counts(
     Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_rg_files(
-    roots: &[PathBuf],
-    cwd: &Path,
-    hidden: bool,
-    no_ignore: bool,
-    max_depth: Option<usize>,
-    globs: &[String],
-    types: &[String],
+    walk_cfg: &WalkConfig<'_>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let walk_cfg = WalkConfig {
-        roots,
-        cwd,
-        standard_filters: true,
-        hidden,
-        no_ignore,
-        max_depth,
-        globs,
-        types,
+    let mut listing = FlatListing {
+        accepts: &|_| true,
+        separator: '\n',
+        limit: None,
+        rendered: None,
     };
-    let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, true, true).map_err(|e| (2, e))?;
+    let outcome =
+        WorkspaceWalk::collect_files_or_list(walk_cfg, ctx, true, true, Some(&mut listing))
+            .map_err(|e| (2, e))?;
     if outcome.aborted {
         return Ok((124, String::new(), String::new()));
+    }
+    emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "--hidden --no-ignore");
+    if let Some((out, _)) = listing.rendered {
+        return Ok((
+            search_exit_code(!out.is_empty(), false, false),
+            out,
+            String::new(),
+        ));
     }
     let mut err_out = String::new();
     for e in outcome.errors {
@@ -2606,7 +2920,6 @@ fn run_rg_files(
     }
     let mut list: Vec<String> = outcome.files.into_iter().map(|f| f.rel_path).collect();
     list.sort();
-    emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "--hidden --no-ignore");
     let code = search_exit_code(!list.is_empty(), false, !err_out.is_empty());
     let mut out = list.join("\n");
     if !out.is_empty() {
@@ -2802,8 +3115,48 @@ pub(super) fn run_fd_sync(
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
-    // Filter inside the visit closure so rejected entries never allocate
-    // owned path strings; only matches are pushed.
+    let matches = |target: &str, ext: &str, file: bool, dir: bool, link: bool| {
+        if !types.is_empty()
+            && !types.iter().any(|t| match t {
+                'f' => file,
+                'd' => dir,
+                'l' => link,
+                _ => false,
+            })
+        {
+            return false;
+        }
+        if !exts.is_empty() && (!file || !exts.iter().any(|e| e == ext)) {
+            return false;
+        }
+        if let Some(ref gp) = glob_ov {
+            if !gp.matched(target, false).is_whitelist() {
+                return false;
+            }
+        }
+        regex_matcher
+            .as_ref()
+            .is_none_or(|rm| matches!(rm.is_match(target.as_bytes()), Ok(true)))
+    };
+    let terminator = if null_sep { '\0' } else { '\n' };
+    let mut listing = FlatListing {
+        accepts: &|e| {
+            matches(
+                &e.file_name,
+                &e.ext_lower,
+                e.is_file,
+                e.is_dir,
+                e.is_symlink,
+            )
+        },
+        separator: terminator,
+        limit: max_results,
+        rendered: None,
+    };
+    // Full-path matching must see the rendered prefix. Absolute and grouped
+    // output use different projections and stay on the general path too.
+    // Filename glob/regex work also benefits from the existing parallel scan.
+    let allow_flat = !full_path && !absolute_path && !grouped && pattern_opt.is_none();
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let outcome = WorkspaceWalk::visit_entries_parallel(
         &walk_cfg,
@@ -2812,43 +3165,22 @@ pub(super) fn run_fd_sync(
         false,
         false,
         false,
+        allow_flat.then_some(&mut listing),
         Vec::<String>::new,
         |local, entry, _bytes| {
-            if !types.is_empty() {
-                let matches_t = types.iter().any(|t| match t {
-                    'f' => entry.is_file,
-                    'd' => entry.is_dir,
-                    'l' => entry.is_symlink,
-                    _ => false,
-                });
-                if !matches_t {
-                    return;
-                }
-            }
-            if !exts.is_empty()
-                && (!entry.is_file || !exts.iter().any(|e| e == entry.ext_lower))
-            {
-                return;
-            }
-            let fname_or_rel: &str = if entry.file_name.is_empty() {
+            let target = if full_path || entry.file_name.is_empty() {
                 entry.rel_path.as_ref()
             } else {
                 entry.file_name
             };
-            let target_str: &str = if full_path {
-                entry.rel_path.as_ref()
-            } else {
-                fname_or_rel
-            };
-            if let Some(ref gp) = glob_ov {
-                if !gp.matched(target_str, false).is_whitelist() {
-                    return;
-                }
-            }
-            if let Some(ref rm) = regex_matcher {
-                if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
-                    return;
-                }
+            if !matches(
+                target,
+                entry.ext_lower,
+                entry.is_file,
+                entry.is_dir,
+                entry.is_symlink,
+            ) {
+                return;
             }
             local.push(if absolute_path {
                 entry.abs_path.to_string_lossy().replace('\\', "/")
@@ -2867,38 +3199,41 @@ pub(super) fn run_fd_sync(
     if outcome.aborted {
         return Ok((124, String::new()));
     }
-    let mut list = matched.into_inner().unwrap_or_default();
-
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
-    list.sort();
-    let more = if let Some(limit) = max_results {
-        let more = list.len().saturating_sub(limit);
-        list.truncate(limit);
-        more
+    let (mut out, more) = if let Some(rendered) = listing.rendered {
+        rendered
     } else {
-        0
-    };
-    let terminator = if null_sep { '\0' } else { '\n' };
-    let mut out = if grouped && !null_sep {
-        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
-            std::collections::BTreeMap::new();
-        for path in &list {
-            let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
-            groups.entry(dir).or_default().push(file);
+        let mut list = matched.into_inner().unwrap_or_default();
+        list.sort();
+        let more = if let Some(limit) = max_results {
+            let more = list.len().saturating_sub(limit);
+            list.truncate(limit);
+            more
+        } else {
+            0
+        };
+        let mut out = if grouped && !null_sep {
+            let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+                std::collections::BTreeMap::new();
+            for path in &list {
+                let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+                groups.entry(dir).or_default().push(file);
+            }
+            let mut out = String::new();
+            for (dir, files) in groups {
+                let _ = writeln!(out, "{dir}/: {}", files.join(", "));
+            }
+            out
+        } else if null_sep {
+            list.join("\0")
+        } else {
+            list.join("\n")
+        };
+        if !out.is_empty() && !out.ends_with(terminator) {
+            out.push(terminator);
         }
-        let mut out = String::new();
-        for (dir, files) in groups {
-            let _ = writeln!(out, "{dir}/: {}", files.join(", "));
-        }
-        out
-    } else if null_sep {
-        list.join("\0")
-    } else {
-        list.join("\n")
+        (out, more)
     };
-    if !out.is_empty() && !out.ends_with(terminator) {
-        out.push(terminator);
-    }
     if more > 0 && limit_won {
         if null_sep {
             let _ = write!(out, "... (+{more} more)\0");
@@ -3303,3 +3638,128 @@ pub(super) fn run_find_sync(
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
 const _: Option<NoError> = None;
+
+#[cfg(test)]
+mod flat_listing_tests {
+    use super::*;
+
+    fn entry(rel: &str) -> CachedFileEntry {
+        CachedFileEntry {
+            abs_path: PathBuf::from(rel),
+            rel_path: rel.to_owned(),
+            file_name: rel.rsplit('/').next().unwrap().to_owned(),
+            ext_lower: "rs".into(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        }
+    }
+
+    #[test]
+    fn borrowed_keys_match_formatted_stable_sort_and_limits() {
+        let entries = [
+            "z/x.rs",
+            "naïve.rs",
+            "a.rs",
+            "/a.rs",
+            "目录/b.rs",
+            "a/foo.rs",
+        ]
+        .map(entry);
+        for display in [
+            DisplayPrefix::SameAsCwd,
+            DisplayPrefix::UnderCwd("src/sub".into()),
+            DisplayPrefix::External("C:/other".into()),
+            DisplayPrefix::External("D:".into()),
+        ] {
+            for separator in ['\n', '\0'] {
+                for limit in [None, Some(0), Some(1), Some(2), Some(100)] {
+                    let listing = FlatListing {
+                        accepts: &|e| e.file_name != "x.rs",
+                        separator,
+                        limit,
+                        rendered: None,
+                    };
+                    let mut expected: Vec<_> = entries
+                        .iter()
+                        .filter(|e| (listing.accepts)(e))
+                        .map(|e| display.format_rel(&e.rel_path).into_owned())
+                        .collect();
+                    expected.sort();
+                    let n = expected.len();
+                    expected.truncate(limit.unwrap_or(n));
+                    let mut body = expected.join(&separator.to_string());
+                    if !body.is_empty() {
+                        body.push(separator);
+                    }
+                    let result =
+                        listing.render(&entries, &display, &AtomicBool::new(false), |_| true);
+                    assert_eq!(result, Some((body, n - expected.len())));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unusual_keys_defer_to_original_visitor_and_abort_never_returns_partial_data() {
+        let listing = FlatListing {
+            accepts: &|_| true,
+            separator: '\n',
+            limit: None,
+            rendered: None,
+        };
+        let abort = AtomicBool::new(false);
+        let display = DisplayPrefix::SameAsCwd;
+        for key in ["", ".", "/", "/."] {
+            assert!(listing
+                .render(&[entry(key)], &display, &abort, |_| true)
+                .is_none());
+        }
+        let mut missing_name = entry("file");
+        missing_name.file_name.clear();
+        assert!(listing
+            .render(&[missing_name], &display, &abort, |_| true)
+            .is_none());
+        assert_eq!(
+            listing.render(&[], &display, &abort, |_| true),
+            Some((String::new(), 0))
+        );
+        let result = listing.render(&[entry("a"), entry("b")], &display, &abort, |_| {
+            abort.store(true, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(result, Some((String::new(), 0)));
+    }
+
+    #[test]
+    fn abort_on_last_entry_does_not_return_a_truncation_note_or_trigger_fallback() {
+        let abort = AtomicBool::new(false);
+        let listing = FlatListing {
+            accepts: &|_| true,
+            separator: '\n',
+            limit: Some(0),
+            rendered: None,
+        };
+        let result = listing.render(&[entry("a")], &DisplayPrefix::SameAsCwd, &abort, |_| {
+            abort.store(true, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(result, Some((String::new(), 0)));
+    }
+
+    #[test]
+    fn cancelled_metadata_commands_report_timeout() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+        let cwd = std::env::current_dir().unwrap();
+        let fd = run_fd_sync(&[], &cwd, &ctx).unwrap();
+        assert_eq!(fd, (124, String::new()));
+        let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, &ctx).unwrap();
+        assert_eq!(rg, (124, String::new(), String::new()));
+    }
+}

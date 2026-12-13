@@ -74,6 +74,91 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Classification is per job, before arguments are discarded. Legacy events
+    /// have no candidate counts; never infer them from the verb alone.
+    #[serde(default, skip_serializing_if = "ExternalSummary::is_empty")]
+    pub ext: ExternalSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternalSummary {
+    #[serde(default)]
+    repl: ReplacementCounts,
+}
+
+// Typed keys keep paths, URLs and arbitrary command text out of the ledger.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct ReplacementCounts {
+    #[serde(rename = "where:which", skip_serializing_if = "is_zero")]
+    which: u32,
+    #[serde(rename = "findstr:rg", skip_serializing_if = "is_zero")]
+    rg: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+// Windows `where` can find ordinary files; `which` only resolves commands.
+// Accept simple executable names or an already-known external tool, not any filename.
+fn where_tool(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    match lower.split_once('.') {
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "exe" | "com" | "bat" | "cmd"),
+        None => {
+            is_known_op_verb(&lower)
+                && !is_in_process_builtin_op(&lower)
+                && !is_shell_preamble_op(&lower)
+        }
+    }
+}
+
+impl ExternalSummary {
+    fn is_empty(&self) -> bool {
+        self.repl == ReplacementCounts::default()
+    }
+
+    // Only suggest alternatives for successful, standalone literal forms.
+    // The shell may skip segments of a compound command; don't guess which ran.
+    fn record(&mut self, cmd: &str, out: &RunOutput) {
+        if !out.used_external || out.failed() {
+            return;
+        }
+        let mut words = cmd.split_ascii_whitespace();
+        let Some(exe) = words.next() else { return };
+        let (name, suffix) = exe.split_once('.').unwrap_or((exe, "exe"));
+        if !suffix.eq_ignore_ascii_case("exe") {
+            return;
+        }
+        let args = (words.next(), words.next());
+        if words.next().is_some() {
+            return;
+        }
+        let plain = |s: &str| {
+            !s.starts_with('-')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        let (count, builtin) = match args {
+            (Some(tool), None)
+                if name.eq_ignore_ascii_case("where") && plain(tool) && where_tool(tool) =>
+            {
+                (&mut self.repl.which, "which")
+            }
+            (Some(word), Some(file))
+                if name.eq_ignore_ascii_case("findstr")
+                    && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && plain(file) =>
+            {
+                (&mut self.repl.rg, "rg")
+            }
+            _ => return,
+        };
+        if !cmd.contains(['\r', '\n']) && crate::shell::is_builtin_enabled(builtin) {
+            *count += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1828,6 +1913,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "cmd"
             | "dir"
             | "docker"
+            | "findstr"
             | "gcloud"
             | "helm"
             | "kubectl"
@@ -2328,6 +2414,8 @@ pub fn build_run_event(
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
     let slowest_op = select_primary_op(&ops, out.used_external);
     let failed = is_command_failure_from_ops(out, &ops);
+    let mut ext = ExternalSummary::default();
+    ext.record(cmd, out);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -2353,6 +2441,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        ext,
     }
 }
 
@@ -2373,6 +2462,7 @@ pub fn build_batch_event(
     let mut seen_ops = HashSet::new();
     let mut builtin = 0u32;
     let mut external = 0u32;
+    let mut ext = ExternalSummary::default();
     let mut failed = 0u32;
     let mut timed_out = 0u32;
     let mut reaped = 0u32;
@@ -2395,6 +2485,7 @@ pub fn build_batch_event(
             Ok(o) => {
                 if o.used_external {
                     external += 1;
+                    ext.record(&job.cmd, o);
                 } else {
                     builtin += 1;
                 }
@@ -2471,6 +2562,7 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        ext,
     }
 }
 
@@ -2517,6 +2609,7 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        ext: ExternalSummary::default(),
     }
 }
 
@@ -3247,44 +3340,49 @@ fn detect_alerts(
         alerts.push(build_host_spill_alert(&other_risks, false));
     }
 
-    // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = builtin_jobs + external_jobs;
-    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
-        let mut ext_ops: HashMap<&str, u64> = HashMap::new();
-        for e in filtered {
-            if e.external > 0 {
-                let op = match e.slowest_op.as_deref() {
-                    Some(op) if !is_shell_preamble_op(op) && !is_in_process_builtin_op(op) => {
-                        Some(op)
-                    }
-                    // A batch's `ops` merge every job, so re-picking from them would charge the
-                    // slowest (in-process) job's time to a different job: leave it uncounted.
-                    _ if e.jobs > 1 => None,
-                    // Single command (incl. legacy records whose slowest_op is a preamble verb).
-                    slowest => select_primary_op_ref(&e.ops, true).or(slowest),
-                };
-                if let Some(op) = op {
-                    *ext_ops.entry(op).or_insert(0) += e.slowest_ms.max(1);
-                }
-            }
+    // 3. Count replacement candidates, not all external work or the slowest job.
+    let mut which = 0u64;
+    let mut rg = 0u64;
+    for e in filtered {
+        which += u64::from(e.ext.repl.which);
+        rg += u64::from(e.ext.repl.rg);
+    }
+    let mut ranked = [
+        ("where", "which", which, "`where` → `which -a`"),
+        ("findstr", "rg", rg, "`findstr` → `rg -N -F`"),
+    ];
+    // The dashboard or CLI may have different opt-outs than the recording process.
+    for (_, builtin, count, _) in &mut ranked {
+        if *count != 0 && !crate::shell::is_builtin_enabled(builtin) {
+            *count = 0;
         }
-        let top_ext = ext_ops
-            .into_iter()
-            .max_by_key(|(_, ms)| *ms)
-            .map(|(op, _)| op.to_string())
-            .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (external_jobs * 100) / total_mode;
+    }
+    let candidates: u64 = ranked.iter().map(|item| item.2).sum();
+    let total = builtin_jobs + external_jobs;
+    let pct = (candidates * 100).checked_div(total).unwrap_or(0);
+    if candidates >= 10 && pct >= 3 {
+        ranked.sort_by_key(|&(_, _, count, _)| std::cmp::Reverse(count));
+        let items = ranked
+            .iter()
+            .filter(|(_, _, count, _)| *count > 0)
+            .map(|(_, _, count, example)| format!("{example} ×{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut params = serde_json::Map::new();
-        params.insert("pct".to_string(), serde_json::json!(ext_pct));
-        params.insert("external".to_string(), serde_json::json!(external_jobs));
-        params.insert("top_op".to_string(), serde_json::json!(top_ext));
+        params.insert("pct".into(), serde_json::json!(external_jobs * 100 / total));
+        params.insert("external".into(), serde_json::json!(external_jobs));
+        params.insert("top_op".into(), serde_json::json!(ranked[0].0));
+        params.insert("top_with".into(), serde_json::json!(ranked[0].1));
+        params.insert("replaceable".into(), serde_json::json!(candidates));
+        params.insert("replaceable_pct".into(), serde_json::json!(pct));
+        params.insert("executed_jobs".into(), serde_json::json!(total));
+        params.insert("items_fmt".into(), serde_json::json!(items));
         alerts.push(DiagnosticAlert {
-            severity: "warn",
+            severity: if pct >= 10 { "warn" } else { "info" },
             kind: "external_drag",
-            title: format!("High external process ratio ({ext_pct}%)"),
+            title: format!("{candidates} external jobs may have built-in alternatives"),
             detail: format!(
-                "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                external_jobs
+                "Consider {items}. Share of executed jobs: {candidates}/{total} ({pct}%)."
             ),
             client: None,
             project: None,
@@ -4795,11 +4893,15 @@ mod tests {
             spilled: false,
         };
         let mut events = Vec::new();
-        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        // Distinct failed builds and successful lookup candidates before the clear.
+        let lookup = mk_run_out("ok", true, 0, 0, 0);
         for i in 0..10u64 {
             let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
             ev.ts = now - 60_000 + i * 1_000;
             events.push(ev);
+            let mut lookup_ev = build_run_event("cli", "cli", "where git", None, &lookup, &big_fmt);
+            lookup_ev.ts = now - 60_000 + i * 1_000;
+            events.push(lookup_ev);
         }
         let idle_agent = AgentStatus {
             id: "cursor",
@@ -5010,18 +5112,7 @@ mod tests {
 
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
 
-        let ext_alert = snap
-            .alerts
-            .iter()
-            .find(|a| a.kind == "external_drag")
-            .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
-        );
-        assert!(!ext_alert.detail.contains("`export`"), "detail: {}", ext_alert.detail);
+        assert!(!snap.alerts.iter().any(|a| a.kind == "external_drag"));
 
         let spill_alert = snap
             .alerts
@@ -5182,7 +5273,7 @@ mod tests {
     }
 
     #[test]
-    fn external_drag_does_not_charge_batch_in_process_time_to_another_job() {
+    fn external_drag_counts_per_batch_job_not_the_slowest_op() {
         let now = 1_700_000_300_000u64;
         let fmt = FormattedOutput {
             text: "ok".into(),
@@ -5208,9 +5299,19 @@ mod tests {
             let mut ev = build_batch_event(
                 "antigravity",
                 "batch",
-                &[job("rg needle src"), job("git status")],
+                &[
+                    job("rg needle src"),
+                    job("git status"),
+                    job("where cargo"),
+                    job("where other"),
+                ],
                 &BatchOutput {
-                    results: vec![Ok(slow_builtin), Ok(fast_external)],
+                    results: vec![
+                        Ok(slow_builtin),
+                        Ok(fast_external.clone()),
+                        Ok(fast_external),
+                        Err("skipped".into()),
+                    ],
                     total_elapsed_ms: 900,
                 },
                 &fmt,
@@ -5219,33 +5320,120 @@ mod tests {
             assert_eq!(ev.slowest_op.as_deref(), Some("rg"));
             events.push(ev);
         }
-        for i in 0..2u64 {
-            let mut out = mk_run_out("ok", true, 0, 0, 0);
-            out.elapsed_ms = 50;
-            let mut ev = build_run_event(
-                "antigravity",
-                "run",
-                "export CI=1 && cargo test",
-                Some("F:\\r\\alpha"),
-                &out,
-                &fmt,
-            );
-            ev.ts = now - 5_000 + i * 1_000;
-            events.push(ev);
-        }
-
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
         let ext_alert = snap
             .alerts
             .iter()
             .find(|a| a.kind == "external_drag")
             .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        assert_eq!(ext_alert.params["top_op"], "where");
+        assert_eq!(ext_alert.params["top_with"], "which");
+        assert_eq!(ext_alert.params["external"], 20);
+        assert_eq!(ext_alert.params["replaceable"], 10);
+        assert_eq!(ext_alert.params["replaceable_pct"], 33);
+        assert_eq!(ext_alert.params["executed_jobs"], 30);
+        assert!(ext_alert.detail.contains("10/30"));
+    }
+
+    #[test]
+    fn replacement_candidates_are_literal_external_jobs_without_arguments_in_the_ledger() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let ok = mk_run_out("ok", true, 0, 0, 0);
+        let event =
+            |cmd: &str, out: &RunOutput| build_run_event("cli", "cli", cmd, None, out, &fmt);
+        for (cmd, key) in [
+            ("WHERE.EXE demo_tool.EXE", "where:which"),
+            ("where npm.cmd", "where:which"),
+            ("where runner.bat", "where:which"),
+            ("where Git", "where:which"),
+            ("findstr demo_word demo_file.txt", "findstr:rg"),
+        ] {
+            let json = serde_json::to_value(event(cmd, &ok)).unwrap();
+            assert_eq!(json["ext"]["repl"], serde_json::json!({ (key): 1 }));
+            assert!(!json.to_string().contains("demo_"));
+        }
+        for cmd in [
+            "cargo build",
+            "git status",
+            "python train.py",
+            "python -m json.tool in.json out.json",
+            "python -m json.tool in.json",
+            "where README.md",
+            "where kernel32.dll",
+            "where demo.py",
+            "where README",
+            "where .exe",
+            "where /r src foo",
+            "where $name",
+            "where git && git status",
+            "git status || where git",
+            "where\ngit",
+            "findstr /r word file.txt",
+            "findstr a.b file.txt",
+            "findstr test file.txt>out",
+        ] {
+            let ev = event(cmd, &ok);
+            assert!(ev.ext.is_empty(), "{cmd}");
+            assert!(serde_json::to_value(ev).unwrap().get("ext").is_none());
+        }
+        for out in [
+            mk_run_out("", false, 0, 0, 0),
+            mk_run_out("", true, 1, 0, 0),
+        ] {
+            assert!(event("where git", &out).ext.is_empty());
+        }
+    }
+
+    #[test]
+    fn external_drag_requires_recorded_candidates_and_a_meaningful_share() {
+        let now = 1_700_000_400_000u64;
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let mut candidate = build_run_event(
+            "codex",
+            "run",
+            "where cargo",
+            None,
+            &mk_run_out("ok", true, 0, 0, 0),
+            &fmt,
         );
+        candidate.ts = now;
+        let mut json = serde_json::to_value(&candidate).unwrap();
+        json.as_object_mut().unwrap().remove("ext");
+        let legacy: MetricEvent = serde_json::from_value(json.clone()).unwrap();
+        json["ext"] = serde_json::json!({"repl": {"future:label": 12}});
+        let unknown: MetricEvent = serde_json::from_value(json).unwrap();
+        assert!(unknown.ext.is_empty());
+        assert!(!serde_json::to_string(&unknown)
+            .unwrap()
+            .contains("future:label"));
+        let alert = |n: usize, total: usize| {
+            let mut events = vec![candidate.clone(); n];
+            events.resize(total, legacy.clone());
+            aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now)
+                .alerts
+                .into_iter()
+                .find(|a| a.kind == "external_drag")
+        };
+        assert!(alert(0, 100).is_none());
+        assert!(alert(9, 9).is_none());
+        assert!(alert(12, 401).is_none());
+        assert_eq!(alert(12, 400).unwrap().severity, "info");
+        assert_eq!(alert(10, 101).unwrap().severity, "info");
+        let warning = alert(10, 100).unwrap();
+        assert_eq!(warning.severity, "warn");
+        assert_eq!(warning.params["replaceable"], 10);
+        assert_eq!(warning.params["replaceable_pct"], 10);
+        assert!(warning.detail.contains("which -a"));
     }
 
     fn make_dated_event(ts: u64, client: &str, project: &str) -> MetricEvent {
@@ -5274,6 +5462,7 @@ mod tests {
             ms: 10,
             slowest_ms: 10,
             slowest_op: None,
+            ext: ExternalSummary::default(),
         }
     }
 

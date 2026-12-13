@@ -1487,6 +1487,7 @@ mod tests {
                     ms: 50,
                     slowest_ms: 50,
                     slowest_op: Some("cargo".to_string()),
+                    ext: Default::default(),
                 },
             );
         }
@@ -1750,6 +1751,10 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("clientLabel(st.client)"));
         assert!(UI_HTML_TEMPLATE.contains("formatAlertText(a)"));
         assert!(UI_HTML_TEMPLATE.contains("alert.failureLoop.title"));
+        for key in ["alert.replaceable.title", "alert.replaceable.detail"] {
+            assert_eq!(UI_HTML_TEMPLATE.matches(&format!("\"{key}\":")).count(), 3);
+        }
+        assert!(!UI_HTML_TEMPLATE.contains("alert.externalDrag."));
         assert!(UI_HTML_TEMPLATE.contains("snap?.agents"));
         assert!(!UI_HTML_TEMPLATE.contains("\"claude-desktop\": \"Claude Desktop\""));
         assert!(!UI_HTML_TEMPLATE.contains("if (cid === \"antigravity\") return \"gemini\""));
@@ -1911,6 +1916,7 @@ mod tests {
             ms: 1,
             slowest_ms: 1,
             slowest_op: None,
+            ext: Default::default(),
         };
 
         metrics::record_event_to_path(&tmp, &mk_ev(1000));
