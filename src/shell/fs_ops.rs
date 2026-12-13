@@ -2461,6 +2461,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_clean);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
+        // Unwatching can wait on another thread. Do not start a new native
+        // deletion after a request was cancelled during that wait.
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         let res = if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
             fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
@@ -2598,7 +2603,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             if recursive {
                 directory_transfer_source(&src, &target, || format!(
                     "cannot copy directory '{src_raw}' into itself"
-                )).and_then(|_| copy_dir_recursive(&src, &target, ctx))
+                )).and_then(|_| copy_dir_recursive(&src, &target, force, ctx))
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2639,8 +2644,10 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().invalidate_file_mutation(&target, true);
         }
         if let Err(e) = res {
-            err.push_str(&format!("cp: {src_raw}: {e}\n"));
-            code = 1;
+            code = transfer_failure(ctx, "cp", src_raw, &e, &mut err);
+            if code == 124 {
+                break;
+            }
         }
     }
     (code, String::new(), err)
@@ -2710,6 +2717,20 @@ fn check_transfer(ctx: &ExecCtx) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer cancelled"));
     }
     Ok(())
+}
+
+fn transfer_failure(
+    ctx: &ExecCtx,
+    command: &str,
+    src: &str,
+    error: &io::Error,
+    stderr: &mut String,
+) -> i32 {
+    if error.kind() == io::ErrorKind::Interrupted && ctx.stats.abort_flag.load(Ordering::Acquire) {
+        return 124;
+    }
+    stderr.push_str(&format!("{command}: {src}: {error}\n"));
+    1
 }
 
 fn rename_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
@@ -2834,20 +2855,21 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-fn check_copy_pair(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
+fn check_recursive_roots(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
         check_path_within_clean_root(r, src, PathAccess::Read)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
         check_path_within_clean_root(r, dst, PathAccess::Write)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
     }
-    check_copy_target(dst)
+    Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, ctx: &ExecCtx) -> io::Result<()> {
+fn copy_dir_recursive(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
     let root = ctx.root.as_deref();
     check_transfer(ctx)?;
-    check_copy_pair(src, dst, root)?;
+    check_recursive_roots(src, dst, root)?;
+    check_copy_target(dst)?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         check_transfer(ctx)?;
@@ -2867,10 +2889,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path, ctx: &ExecCtx) -> io::Result<()> {
         }
         let out_path = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_dir_recursive(&entry_path, &out_path, ctx)?;
+            copy_dir_recursive(&entry_path, &out_path, force, ctx)?;
         } else {
-            check_copy_pair(&entry_path, &out_path, root)?;
-            fs::copy(&entry_path, &out_path)?;
+            check_recursive_roots(&entry_path, &out_path, root)?;
+            copy_file_with_force(&entry_path, &out_path, force, ctx)?;
         }
     }
     Ok(())
@@ -3010,8 +3032,10 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         workspace_cache::global().invalidate_file_mutation(&canon_target, true);
         if let Err(e) = result {
-            err.push_str(&format!("mv: {src_raw}: {e}\n"));
-            code = 1;
+            code = transfer_failure(ctx, "mv", src_raw, &e, &mut err);
+            if code == 124 {
+                break;
+            }
         }
     }
     (code, String::new(), err)
@@ -3057,6 +3081,51 @@ mod transfer_tests {
         assert!(!base.join("dir").exists());
         assert_eq!(fs::read(base.join("src")).unwrap(), b"new");
         assert_eq!(fs::read(base.join("dst")).unwrap(), b"old");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn transfer_cancellation_preserves_prior_errors_without_adding_a_failure() {
+        let ctx = transfer_context(Path::new("."));
+        let mut err = String::new();
+        let interrupted = io::Error::new(io::ErrorKind::Interrupted, "interrupted I/O");
+        assert_eq!(transfer_failure(&ctx, "cp", "one", &interrupted, &mut err), 1);
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        let cancelled = check_transfer(&ctx).unwrap_err();
+        for command in ["cp", "mv"] {
+            assert_eq!(transfer_failure(&ctx, command, "two", &cancelled, &mut err), 124);
+            assert_eq!(err, "cp: one: interrupted I/O\n");
+        }
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        assert_eq!(transfer_failure(&ctx, "mv", "three", &denied, &mut err), 1);
+        assert!(err.ends_with("mv: three: access denied\n"));
+    }
+
+    #[tokio::test]
+    async fn recursive_force_copy_replaces_nested_readonly_files_without_changing_source() {
+        let base = fixture("recursive_force");
+        let src = base.join("source/sub/file.txt");
+        let dst = base.join("out/source/sub/file.txt");
+        let flat = base.join("flat.txt");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"new").unwrap();
+        for path in [&dst, &flat] {
+            fs::write(path, b"old").unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        let cwd = base.to_string_lossy();
+        for command in ["cp -rf source out", "cp -f source/sub/file.txt flat.txt"] {
+            let result = crate::shell::run_command_with_root(command, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
+        }
+        for path in [&src, &dst, &flat] {
+            assert_eq!(fs::read(path).unwrap(), b"new");
+        }
+        workspace_cache::global().unwatch_root(&base);
         fs::remove_dir_all(base).unwrap();
     }
 
