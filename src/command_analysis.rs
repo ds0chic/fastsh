@@ -3,17 +3,33 @@
 //! allowlist the returned verb before retaining it, and must not store arguments.
 use std::borrow::Cow;
 
+/// A word boundary also starts arguments and comments. Only a new command
+/// (possibly after shell keywords) can introduce a standalone shell group.
+fn command_position(prefix: &str) -> bool {
+    prefix.split_whitespace().all(|word| matches!(
+        word, "!" | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time"
+    ))
+}
+
+fn command_keyword(input: &str, i: usize, keyword: &str) -> bool {
+    let Some(rest) = input[i..].strip_prefix(keyword) else { return false };
+    (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&<>()".contains(c)))
+        && command_position(&input[..i])
+}
+
 /// Unquoted top-level commands and pipeline stages, borrowed from the input.
 /// No argument lists are built for stages the caller skips.
 pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
     // Bare shell groups span stages. Parentheses attached to a word, such
     // as $(...) substitutions, remain opaque within a single argument.
     let mut groups = 0usize;
+    let mut case_pattern = false;
     std::iter::from_fn(move || {
         while !input.is_empty() {
             let mut quote = None;
             let mut depth = 0usize;
             let mut boundary = true;
+            let mut in_test = false;
             let mut end = input.len();
             let mut next = end;
             let mut chars = input.char_indices().peekable();
@@ -31,7 +47,27 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                 }
                 match c {
                     '\'' | '"' | '`' => quote = Some(c),
-                    '(' if boundary && depth == 0 => {
+                    '[' if boundary && depth == 0 && command_keyword(input, i, "[[") => in_test = true,
+                    ']' if in_test && boundary && depth == 0 && input[i..].starts_with("]]") => {
+                        in_test = false;
+                    }
+                    'c' if boundary && depth == 0 && command_keyword(input, i, "case") => {
+                        case_pattern = true;
+                    }
+                    'e' if case_pattern && boundary && depth == 0 && command_keyword(input, i, "esac") => {
+                        case_pattern = false;
+                    }
+                    // A case arm starts with an optional '(' and ends its pattern
+                    // with ')'. Neither the label nor its alternatives are verbs.
+                    '(' if case_pattern && boundary && depth == 0 => {}
+                    ')' if case_pattern && depth == 0 => {
+                        case_pattern = false;
+                        end = 0;
+                        next = i + 1;
+                        break;
+                    }
+                    '|' if case_pattern => {}
+                    '(' if boundary && depth == 0 && command_position(&input[..i]) => {
                         groups += 1;
                         end = i;
                         next = i + 1;
@@ -45,12 +81,12 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                     }
                     '(' => depth += 1,
                     ')' => depth = depth.saturating_sub(1),
-                    '#' if boundary && depth == 0 => {
+                    '#' if boundary && depth == 0 && !in_test => {
                         end = i;
                         next = input[i..].find('\n').map_or(input.len(), |n| i + n + 1);
                         break;
                     }
-                    ';' | '\n' | '|' | '&' if depth == 0 => {
+                    ';' | '\n' | '|' | '&' if depth == 0 && !in_test => {
                         // Do not treat a redirection like 2>&1, &>log or >|log as a separator.
                         let following = chars.peek().map(|&(_, b)| b);
                         let previous = i.checked_sub(1).map(|p| input.as_bytes()[p]);
@@ -62,7 +98,10 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
                         }
                         end = i;
                         next = i + 1;
-                        if matches!((c, following), ('&', Some('&')) | ('|', Some('|' | '&'))) {
+                        if c == ';' && matches!(following, Some(';' | '&')) {
+                            case_pattern = true;
+                            next += if input[i..].starts_with(";;&") { 2 } else { 1 };
+                        } else if matches!((c, following), ('&', Some('&')) | ('|', Some('|' | '&'))) {
                             next += 1;
                         }
                         break;
