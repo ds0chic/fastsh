@@ -1300,8 +1300,27 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
             let _ = stderr.write_line("sed: -i requires at least one file");
             return 2;
         }
+        let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
+        // None means cancellation. Drop the staged sibling instead of publishing
+        // it if the request was cancelled while writing either file.
+        let write_staged = |path: &Path, bytes: &[u8]| -> std::io::Result<Option<PathBuf>> {
+            if aborted() {
+                return Ok(None);
+            }
+            let mut staged =
+                crate::atomic_fs::SafeAtomicFile::create(path, ctx.root.as_deref(), true)?;
+            staged.write_all(bytes)?;
+            staged.flush()?;
+            if aborted() {
+                return Ok(None);
+            }
+            staged.commit().map(Some)
+        };
         let mut code = 0;
         for f in &files {
+            if aborted() {
+                return 124;
+            }
             if raw_implies_dir_target(f) {
                 let _ = stderr.write_line(&format!("sed: {f}: Is a directory"));
                 code = 2;
@@ -1365,19 +1384,27 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                             }
                             None => bak_cand,
                         };
-                        if let Err(e) =
-                            write_atomic_safe(&bak_path, &raw_bytes, ctx.root.as_deref(), true)
-                        {
-                            let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
-                            code = 2;
-                            continue;
+                        match write_staged(&bak_path, &raw_bytes) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return 124,
+                            Err(e) => {
+                                let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
+                                code = 2;
+                                continue;
+                            }
                         }
                     }
-                    if let Err(e) =
-                        write_atomic_safe(&clean, &encoded, ctx.root.as_deref(), true)
-                    {
-                        let _ = stderr.write_line(&format!("sed: {f}: {e}"));
-                        code = if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
+                    match write_staged(&clean, &encoded) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return 124,
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("sed: {f}: {e}"));
+                            code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                1
+                            } else {
+                                2
+                            };
+                        }
                     }
                 }
                 Err(e) => {
@@ -1741,6 +1768,36 @@ mod tests {
     use crate::shell::run_command;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cancelled_sed_in_place_leaves_source_and_backup_untouched() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_cancel_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("input.txt");
+        fs::write(&file, b"old\r\n").unwrap();
+        let ctx = super::ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        ctx.stats.abort_flag.store(true, std::sync::atomic::Ordering::Release);
+        let code = super::run_sed_sync(
+            &["-i.bak".into(), "s/old/new/".into(), "input.txt".into()],
+            &dir,
+            &ctx,
+            &mut std::io::empty(),
+            &mut std::io::sink(),
+            &mut std::io::sink(),
+        );
+        assert_eq!(code, 124);
+        assert_eq!(fs::read(&file).unwrap(), b"old\r\n");
+        assert!(!dir.join("input.txt.bak").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn sed_in_place_preserves_each_line_ending_and_backup_bytes() {
