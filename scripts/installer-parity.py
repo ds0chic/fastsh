@@ -511,7 +511,9 @@ def run_omp(omp, workspace, agent, env, version, model, restriction=()):
             frames.append(typ)
             if typ=="extension_error":
                 raise AssertionError(("extension failed",str(frame.get("error"))[:700]))
-            if typ=="extension_ui_request":
+            # OMP sends passive renderer-only frames even on startup.
+            if typ=="extension_ui_request" and frame.get("method") not in (
+                "notify","setStatus","setWidget","setTitle","set_editor_text"):
                 raise AssertionError(("Unexpected permission or interactive request; no approval sent",frame.get("method")))
             if typ=="tool_execution_end":
                 label=frame.get("toolName")
