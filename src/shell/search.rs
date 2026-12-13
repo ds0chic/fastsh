@@ -775,11 +775,14 @@ impl WorkspaceWalk {
         // keeps walk/output semantics; the deduped list only drives watcher
         // tickets and post-walk bucketing below.
         let (deduped_roots, roots_prefix_related) = {
-            let mut seen_keys: HashSet<String> = HashSet::new();
+            let mut seen_keys = HashSet::new();
             let mut roots_out: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
             let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
             for r in cfg.roots.iter() {
                 let canon = canonicalize_clean(r).unwrap_or_else(|_| r.clone());
+                #[cfg(unix)]
+                let key = canon.clone();
+                #[cfg(windows)]
                 let key = canon
                     .to_string_lossy()
                     .to_ascii_lowercase()
@@ -2390,7 +2393,11 @@ pub(super) fn run_search_sync(
                 &entry.rel_path,
                 preloaded,
                 is_explicit,
-                entry.watched,
+                // An explicit binary needs grep's offset report, not a directory
+                // walk's SkipBinary sentinel. Preserve forced encoding as well.
+                entry.watched
+                    && (cfg!(windows)
+                        || (!is_explicit && explicit_grep_enc.is_none() && fallback_enc.is_none())),
                 &matcher,
                 active_searcher,
                 ws.fallback_walk_searcher.as_mut(),
@@ -2802,7 +2809,10 @@ fn run_rg_counts(
             |ws, entry, preloaded| {
                 let bytes_res = if let Some(b) = preloaded {
                     Ok(SearchReadResult::Bytes(b))
-                } else if entry.watched {
+                } else if entry.watched
+                    && (cfg!(windows)
+                        || (fallback_enc.is_none() && !matches!(encoding_mode, EncodingMode::Explicit(_))))
+                {
                     workspace_cache::global().read_or_probe_for_search(entry.abs_path, text_mode)
                 } else {
                     Ok(SearchReadResult::StreamFromDisk)

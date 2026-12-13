@@ -1155,6 +1155,7 @@ pub fn resolve_mcp_client_with_env(
     norm
 }
 
+#[cfg(any(windows, test))]
 pub fn client_from_parent_exe_name(exe_name: &str) -> Option<&'static str> {
     let lower = exe_name.trim().to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);

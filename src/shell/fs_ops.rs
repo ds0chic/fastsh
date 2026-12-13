@@ -146,7 +146,9 @@ impl DisplayPrefix {
             }
             Self::UnderCwd(prefix) | Self::External(prefix) => {
                 if clean_rel.is_empty() || clean_rel == "." {
-                    if prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+                    if cfg!(unix) && prefix.is_empty() {
+                        std::borrow::Cow::Borrowed("/")
+                    } else if cfg!(windows) && prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
                         std::borrow::Cow::Owned(format!("{prefix}/"))
                     } else {
                         std::borrow::Cow::Owned(prefix.clone())
@@ -826,10 +828,29 @@ fn format_ls_entry(
     } else {
         '-'
     };
-    let ro = if meta.permissions().readonly() {
-        "r-x"
+    #[cfg(windows)]
+    let mode = if meta.permissions().readonly() {
+        "r-xr-xr-x"
     } else {
-        "rwx"
+        "rwxrwxrwx"
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = meta.permissions().mode();
+        let mut mode = String::with_capacity(9);
+        for (shift, special, marker) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+            let access = bits >> shift;
+            mode.push(if access & 4 != 0 { 'r' } else { '-' });
+            mode.push(if access & 2 != 0 { 'w' } else { '-' });
+            mode.push(match (bits & special != 0, access & 1 != 0) {
+                (true, true) => marker,
+                (true, false) => marker.to_ascii_uppercase(),
+                (false, true) => 'x',
+                (false, false) => '-',
+            });
+        }
+        mode
     };
     let size_str = if opts.human {
         format_human_size(meta.len())
@@ -841,7 +862,7 @@ fn format_ls_entry(
         .ok()
         .map(format_system_time)
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
+    out.push_str(&format!("{kind}{mode} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
 
 fn format_human_size(bytes: u64) -> String {

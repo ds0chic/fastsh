@@ -580,7 +580,7 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
     check_path_within_root_access(root, candidate, PathAccess::Write)
 }
 
-/// On macOS whitespace may be part of an existing directory name. Prefer that
+/// On Unix whitespace may be part of an existing directory name. Prefer that
 /// exact spelling, retaining legacy padded-input handling for other callers.
 pub(crate) fn cwd_operand<'a>(base: &Path, raw: &'a str) -> &'a str {
     let trimmed = raw.trim();
