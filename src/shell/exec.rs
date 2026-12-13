@@ -4865,6 +4865,10 @@ impl DirectRun<'_> {
             && builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
         let deadline = self.timeout_ms.map(|ms| self.start + Duration::from_millis(ms));
         let execute = move |cwd: &Path, ctx: &ExecCtx| {
+            // A queued blocking task can start during its caller's drain grace.
+            if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                return (124, String::new(), String::new());
+            }
             if let Some((spec, dispatch)) = builtin {
                 if fallback.is_some() {
                     return run_direct_external(&lower, &args, cwd, ctx, deadline, fallback);
