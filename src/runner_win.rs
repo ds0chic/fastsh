@@ -217,17 +217,6 @@ impl Drop for AttrListBuf {
     }
 }
 
-/// Live isolated process + Job Object + pipe handles (compat wrapper).
-#[allow(dead_code)]
-pub struct SpawnedProcess {
-    pub job: OwnedHandle,
-    pub process: OwnedHandle,
-    pub pid: u32,
-    pub stdin_write: Option<OwnedHandle>,
-    pub stdout_read: Option<OwnedHandle>,
-    pub stderr_read: Option<OwnedHandle>,
-}
-
 /// Result from `run_external`.
 pub struct ExternalResult {
     pub(crate) truncated: TruncatedStreams,
@@ -1120,30 +1109,6 @@ fn build_cmd_raw_launch(
     Ok((comspec, cmdline_w))
 }
 
-/// Spawns an isolated Win32 process with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
-/// and a dedicated `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
-#[allow(dead_code)]
-pub fn spawn_isolated(
-    program: &Path,
-    args: &[OsString],
-    cwd: &Path,
-    env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
-    spawn_win32_process(&actual_prog, cmdline_w, cwd, env)
-}
-
-/// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object.
-#[allow(dead_code)]
-pub fn spawn_cmd_raw(
-    command: &str,
-    cwd: &Path,
-    env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-    spawn_win32_process(&comspec, cmdline_w, cwd, env)
-}
-
 struct ChildStdioHandles {
     stdin_read: OwnedHandle,
     stdout_write: OwnedHandle,
@@ -1305,40 +1270,6 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
         }));
     }
     Ok(job)
-}
-
-#[allow(dead_code)]
-fn spawn_win32_process(
-    actual_prog: &Path,
-    cmdline_w: Vec<u16>,
-    cwd: &Path,
-    env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (stdin_read, stdin_write) = create_pipe_pair()?;
-    let (stdout_read, stdout_write) = create_pipe_pair()?;
-    let (stderr_read, stderr_write) = create_pipe_pair()?;
-    let job = create_kill_on_close_job()?;
-    let (process, pid) = spawn_into_job_with_stdio(
-        actual_prog,
-        cmdline_w,
-        cwd,
-        env,
-        &job,
-        ChildStdioHandles {
-            stdin_read,
-            stdout_write,
-            stderr_write,
-        },
-    )?;
-
-    Ok(SpawnedProcess {
-        job,
-        process,
-        pid,
-        stdin_write: Some(stdin_write),
-        stdout_read: Some(stdout_read),
-        stderr_read: Some(stderr_read),
-    })
 }
 
 pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
@@ -2059,34 +1990,6 @@ fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
         .count()
 }
 
-/// Reads bytes from a Win32 pipe handle up to `MAX_PIPE_CAPTURE_BYTES`, draining any excess until EOF.
-#[allow(dead_code)]
-pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
-    read_pipe_to_end_with_cap(handle, MAX_PIPE_CAPTURE_BYTES)
-}
-
-fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
-    let mut out = CappedWriter::new(max_bytes);
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let mut read_bytes: u32 = 0;
-        let ok = unsafe {
-            ReadFile(
-                handle.raw(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read_bytes,
-                null_mut(),
-            )
-        };
-        if ok == 0 || read_bytes == 0 {
-            break;
-        }
-        out.push(&buf[..read_bytes as usize]);
-    }
-    out.into_raw_bytes()
-}
-
 /// Writes bytes to a Win32 pipe handle.
 pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), String> {
     while !data.is_empty() {
@@ -2288,20 +2191,6 @@ pub fn terminate_job(job: &OwnedHandle, exit_code: u32) {
     }
 }
 
-/// Waits indefinitely on a process handle and returns its exit code (compat helper).
-#[allow(dead_code)]
-pub fn wait_process_exit(process: &OwnedHandle) -> i32 {
-    if !process.is_valid() {
-        return 1;
-    }
-    unsafe {
-        WaitForSingleObject(process.raw(), INFINITE);
-        let mut code: u32 = 1;
-        GetExitCodeProcess(process.raw(), &mut code);
-        code as i32
-    }
-}
-
 fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
     match deadline {
         None => INFINITE,
@@ -2450,22 +2339,6 @@ mod tests {
         // Current test binary is a live non-console process -> must be counted.
         set.insert(std::process::id());
         assert_eq!(count_non_console_helpers(&set), 1);
-    }
-
-    #[test]
-    fn read_pipe_to_end_caps_buffer_and_drains_excess_cleanly() {
-        let (read_h, write_h) = create_pipe_pair().unwrap();
-        let writer = thread::spawn(move || {
-            let chunk = vec![b'Z'; 4096];
-            for _ in 0..8 {
-                write_all_handle(&write_h, &chunk).unwrap();
-            }
-            drop(write_h);
-        });
-        let captured = read_pipe_to_end_with_cap(read_h, 1024);
-        writer.join().expect("writer should finish draining without broken pipe");
-        assert_eq!(captured.len(), 1024);
-        assert!(captured.iter().all(|&b| b == b'Z'));
     }
 
     #[test]
@@ -2618,6 +2491,8 @@ mod tests {
         assert!(!res.timed_out);
         assert_eq!(res.stdout.len(), 2048);
         assert_eq!(res.stderr.len(), 2048);
+        assert!(res.stdout.starts_with(b"NOISY_OUT_1_0123456789ABCDEF"));
+        assert!(res.stderr.starts_with(b"NOISY_ERR_1_0123456789ABCDEF"));
         assert!(res.truncated.stdout && res.truncated.stderr);
 
         let mut sink = PipeSink::capped(8);
