@@ -793,6 +793,26 @@ fn render_rule_content(
     out
 }
 
+// Advisory only. Neither client needs a hook or a tool-loading override.
+const CODEX_USAGE_RULE: &str = "\
+# fastsh Usage
+- Use `fastsh` MCP (`run`, `run_batch`, `session`) when available and suitable for local searches, file inspection, builds, and tests.
+- If the tools are not listed, look up `fastsh` with tool search when available. Use an allowed native tool for unsupported commands or if fastsh is unavailable.
+- Batch independent checks with `run_batch`, limit long output with `compact: true` and `max_output_bytes`, and reserve `session` for background tasks.
+- Follow user and project instructions, sandbox restrictions, and approval requirements. Never switch tools to bypass a denial.
+";
+
+// Cursor documents .mdc files as project rules. Its global User Rules are
+// managed in settings. The MCP --root fence is not consent to edit a project.
+const CURSOR_PROJECT_RULE: &str = "\
+---
+alwaysApply: true
+---
+
+- Prefer fastsh MCP when available and suitable: `run` for local searches and checks, `run_batch` for independent checks, and `session` for background tasks.
+- Follow user and project instructions, sandbox restrictions, and approval requirements. If fastsh is unavailable or unsuitable, use another permitted tool. Never switch tools to bypass a denial.
+";
+
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
 const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
 const DSH_MCP_START: &str = "# fastsh:start";
@@ -1503,7 +1523,11 @@ fn detect_rule_targets(
                     });
                 }
                 RuleFormat::MarkedBlock { naming } => {
-                    let content = render_rule_content(false, naming, include_allow_shell);
+                    let content = if spec.id == "codex" {
+                        CODEX_USAGE_RULE.to_owned()
+                    } else {
+                        render_rule_content(false, naming, include_allow_shell)
+                    };
                     rules.push(RuleTarget::MarkedBlock {
                         agent: spec.id,
                         path,
@@ -1963,6 +1987,14 @@ pub fn run_install_filtered(
                     _ => {}
                 }
             }
+        }
+
+        if allowed("cursor") && is_mcp_ready(&targets, "cursor", dry_run) {
+            out.push_str("\nOptional Cursor editor project rule (no project files written):\n");
+            out.push_str("Copy the block contents into a new .cursor/rules/fastsh.mdc in your project. Keep existing rules; remove your copy manually to undo.\n");
+            out.push_str("```mdc\n");
+            out.push_str(CURSOR_PROJECT_RULE);
+            out.push_str("```\n");
         }
 
         let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
@@ -6923,6 +6955,67 @@ model:
     }
 
     #[test]
+    fn cursor_editor_rule_is_opt_in_copy_only_and_preserves_project_files() {
+        let (base, homes) = temp_homes("cursor_editor_rule");
+        let exe = base.join("source.exe");
+        fs::write(&exe, b"test executable").unwrap();
+        let project = base.join("project");
+        let rule = project.join(".cursor/rules/fastsh.mdc");
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, "User's project rule\n").unwrap();
+        let original = fs::metadata(&rule).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&rule, readonly).unwrap();
+
+        let install = |id: &str, with_rules: bool, dry_run: bool| {
+            run_install_filtered(
+                &homes, &exe, dry_run, Some(project.to_str().unwrap()),
+                with_rules, true, Some(&[id.to_owned()]),
+            ).unwrap()
+        };
+        let cursor = homes.user_profile.join(".cursor");
+        let config = cursor.join("mcp.json");
+        assert!(!install("cursor", true, true).contains(CURSOR_PROJECT_RULE));
+        fs::create_dir_all(&cursor).unwrap();
+        assert!(!install("codex", true, true).contains(CURSOR_PROJECT_RULE));
+        assert!(!install("cursor", false, true).contains(CURSOR_PROJECT_RULE));
+        let preview = install("cursor", true, true);
+        assert!(preview.contains("no project files written"));
+        assert!(!config.exists());
+        assert!(!homes.installed_binary().exists());
+
+        fs::write(&config, "{invalid").unwrap();
+        let failed = run_install_filtered(
+            &homes, &exe, false, None, true, true, Some(&["cursor".to_owned()]),
+        ).unwrap_err();
+        assert!(!failed.contains(CURSOR_PROJECT_RULE));
+        fs::write(&config, r#"{"mcpServers":{"other":{"command":"demo"}}}"#).unwrap();
+        let output = install("cursor", true, false);
+        for report in [preview, output] {
+            assert!(report.contains(".cursor/rules/fastsh.mdc"));
+            let (_, block) = report.split_once("```mdc\n").unwrap();
+            let (rule_text, _) = block.split_once("```").unwrap();
+            assert!(rule_text.starts_with("---\nalwaysApply: true\n---\n"));
+            for word in ["fastsh", "`run`", "`run_batch`", "`session`", "approval requirements"] {
+                assert!(rule_text.contains(word));
+            }
+        }
+        assert!(read_json_object_or_empty(&config).unwrap()["mcpServers"]["fastsh"].is_object());
+        assert!(!cursor.join("rules").exists());
+        assert!(!homes.codex_home.join("AGENTS.md").exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let after = read_json_object_or_empty(&config).unwrap();
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(after["mcpServers"]["other"]["command"], "demo");
+        assert_eq!(fs::read_to_string(&rule).unwrap(), "User's project rule\n");
+        assert!(fs::metadata(&rule).unwrap().permissions().readonly());
+        assert_eq!(fs::read_dir(rule.parent().unwrap()).unwrap().count(), 1);
+        fs::set_permissions(&rule, original).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn codex_install_with_rules_writes_agents_md_and_tips_without_rules() {
         let (base, mut homes) = temp_homes("codex_rules");
         let custom_codex = base.join("custom_codex_home");
@@ -6931,6 +7024,8 @@ model:
 
         let cfg_path = custom_codex.join("config.toml");
         let agents_md = custom_codex.join("AGENTS.md");
+        let override_md = custom_codex.join("AGENTS.override.md");
+        fs::write(&override_md, "Temporary user override.\n").unwrap();
         fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
         fs::write(&agents_md, "# Existing Codex Rules\nKeep diffs focused.\n").unwrap();
 
@@ -6946,6 +7041,8 @@ model:
         assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
         let cfg_txt = fs::read_to_string(&cfg_path).unwrap();
         assert!(cfg_txt.contains("[mcp_servers.fastsh]"));
+        assert!(!cfg_txt.contains("alwaysLoad"));
+        assert!(!cfg_txt.contains("defer_loading"));
 
         // Dry-run --with-rules previews AGENTS.md without mutating it
         let dry_rules_out = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
@@ -6959,6 +7056,9 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains("tool search when available"));
+        assert!(agents_txt.contains("user and project instructions"));
+        assert!(agents_txt.contains("approval requirements"));
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
@@ -6973,6 +7073,7 @@ model:
         assert!(agents_after.contains("# Existing Codex Rules"));
         assert!(agents_after.contains("Keep diffs focused."));
         assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
+        assert_eq!(fs::read_to_string(&override_md).unwrap(), "Temporary user override.\n");
         let cfg_after = fs::read_to_string(&cfg_path).unwrap();
         assert!(cfg_after.contains("model = \"o3\""));
         assert!(!cfg_after.contains("[mcp_servers.fastsh]"));
