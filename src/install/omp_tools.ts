@@ -12,9 +12,17 @@ function enabled(pi: ExtensionAPI): boolean {
   // Earlier 19.x versions predate mcp.allowedServers.
   const allowed = lookup("mcp.allowedServers")?.get(pi.pi.settings);
   if (Array.isArray(allowed) && allowed.length && !allowed.includes("fastsh")) return false;
-  const args = process.argv;
-  if (args.includes("--no-mcp") || args.includes("--mode=acp")
-    || args.some((s, i) => s === "--mode" && args[i + 1] === "acp")) return false;
+  // "omp acp" sets parsed.mode without rewriting process.argv. OMP 19.x's
+  // public ExtensionMode omits ACP, so also guard the CLI spelling (including
+  // global flags before the subcommand). Unknown explicit modes fail closed.
+  const args = process.argv.slice(2);
+  for (const [i, arg] of args.entries()) {
+    if (arg === "acp" || arg === "--no-mcp" || arg === "--acp") return false;
+    if (arg === "--mode" || arg.startsWith("--mode=")) {
+      const mode = arg === "--mode" ? args[i + 1] : arg.slice(7);
+      if (!["text", "json", "rpc", "rpc-ui"].includes(mode)) return false;
+    }
+  }
   try {
     const file = new URL("../mcp.json", import.meta.url);
     const cfg = JSON.parse(readFileSync(file, "utf8"));
@@ -145,7 +153,8 @@ export default function fastshTools(pi: ExtensionAPI) {
       mcpToolName: tool.name,
       async execute(_id, params, signal, _update, ctx) {
         signal?.throwIfAborted();
-        if (!ctx.isProjectTrusted() || !enabled(pi)) {
+        if (!["tui", "rpc", "json", "print"].includes(ctx.mode)
+          || ctx.agent?.id?.startsWith("acp:") || !ctx.isProjectTrusted() || !enabled(pi)) {
           throw new Error("fastsh unavailable: check OMP settings and restart");
         }
         const needsCwd = tool.name !== "session" || params.action === "start";

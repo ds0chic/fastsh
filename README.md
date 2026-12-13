@@ -110,12 +110,23 @@ cargo build --release --locked
 
 ### Oh My Pi 19.x
 
-With an existing OMP profile, preview `fastsh install --only oh-my-pi --dry-run`, then omit `--dry-run` and **restart OMP**. Use `OMP_PROFILE` for a named profile. Reapply `--with-rules` if upgrading old routing instructions; Windows adds the optional shell guard with those rules unless `--no-hooks` is given. Unix never adds enforcement hooks. The tools themselves do not require rules or hooks.
+Preview `fastsh install --only oh-my-pi --omp-essential --dry-run`, then omit `--dry-run` and **restart OMP**. The flag confirms you use 19.x. Windows also selects essential tools automatically if the standalone `%LOCALAPPDATA%\omp\omp.exe` is first on PATH and its version metadata reports 19.x. Other layouts without the flag retain native MCP discovery; use this fallback for older versions.
+
+Use `OMP_PROFILE` for a named profile. Default profiles honor an absolute `PI_CODING_AGENT_DIR`; if Pi and OMP share a location, select just one client. To update routing instructions, add `--with-rules`. Windows then adds the optional shell guard unless `--no-hooks` is given. Unix never adds enforcement hooks. Tools do not require rules or hooks.
 
 OMP normally exposes discoverable MCP tools as commands inside `bash`. The managed `extensions/fastsh-tools.ts` instead registers **`fastsh_run`, `fastsh_run_batch`, `fastsh_session`** as essential, execution-tier tools and lazily starts one stdio server. It keeps the typed `mcpServers.fastsh` entry (including `--root`) and adds `fastsh` to the active profile's top-level `disabledServers` in `mcp.json`. That suppresses the duplicate native MCP route **by name across sources**, including project entries. Use separate names for independent servers. Disabling extension discovery also disables this integration. To opt out in OMP, disable the `fastsh-tools` extension and restart.
 
 The installer leaves custom entries, pre-existing enable/disable overrides and user-owned extensions alone. A matching old stdio entry can be reused without taking ownership. Uninstall removes unchanged managed tools and their own config additions, preserving that prior entry. A changed server or policy is left for manual review. This integration targets regular CLI and RPC sessions, not ACP.
+ Keep the profile's `.fastsh-omp.json` receipt for uninstall.
 
+### Client-specific discovery
+
+- **Antigravity:** New server entries request eager loading for `run` only. Use `mcp_fastsh_run` when advertised; `run_batch` and `session` remain on demand via `call_mcp_tool`. Existing entries retain their settings. To opt in manually, merge `"tools": {"run": {"eager": true}}` under `mcpServers.fastsh` in `~/.gemini/config/mcp_config.json`, preserving other tool settings, and reload MCP. Set `eager` to `false` to opt out. Availability is subject to [client limits and settings](https://antigravity.google/docs/mcp/#configure-eager-tools).
+- **Claude Code:** Each MCP tool advertises `_meta["anthropic/alwaysLoad"] = true`. Claude Code can override this preference.
+- **Codex:** `fastsh install --only codex --with-rules` adds discovery guidance to `$CODEX_HOME/AGENTS.md` (default `~/.codex`); `AGENTS.override.md` takes precedence.
+- **Cursor:** `fastsh install --only cursor --with-rules` prints a copy-ready `.cursor/rules/fastsh.mdc` template, also in dry-run. No project file or global User Rule is written. Remove manually copied rules yourself.
+
+These are discovery preferences and guidance, not permission changes or guarantees of eager loading.
 ---
 
 ## Security Boundaries & Opt-Outs

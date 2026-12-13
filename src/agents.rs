@@ -126,6 +126,8 @@ pub enum RuleNaming {
     DoubleUnderscore,
     /// Oh-My-Pi's essential extension exposes `fastsh_run`, `fastsh_run_batch` and `fastsh_session`.
     Omp,
+    /// Native OMP uses a single separator after the MCP server name.
+    OmpNative,
     /// Unprefixed names (`run`, `run_batch`, `session`).
     Plain,
 }

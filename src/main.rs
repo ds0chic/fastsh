@@ -99,6 +99,9 @@ enum Commands {
         /// Only configure these agents (comma-separated ids, e.g. claude-code,zcode)
         #[arg(long, value_delimiter = ',')]
         only: Option<Vec<String>>,
+        /// Confirm Oh My Pi 19.x and use essential tools (requires --only oh-my-pi)
+        #[arg(long)]
+        omp_essential: bool,
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
@@ -1126,6 +1129,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
+            omp_essential,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
@@ -1133,6 +1137,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            omp_essential,
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
