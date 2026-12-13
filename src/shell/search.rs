@@ -33,7 +33,7 @@ use crate::workspace_cache::{
 };
 
 use super::exec::dispatch_subcommand;
-use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
+use super::fence::{canonicalize_clean, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
     arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
 };
@@ -411,6 +411,12 @@ struct VisitOutcome {
 pub(crate) struct WorkspaceWalk;
 
 impl WorkspaceWalk {
+    fn roots_overlap(a: &Path, b: &Path) -> bool {
+        // canonicalize_clean can strip the verbatim prefix from a short
+        // parent while retaining it on a child over 240 UTF-16 units.
+        path_starts_with_ci(a, b) || path_starts_with_ci(b, a)
+    }
+
     pub(crate) fn compile_overrides(base: &Path, globs: &[String]) -> Result<Option<Override>, String> {
         if globs.is_empty() {
             return Ok(None);
@@ -783,11 +789,8 @@ impl WorkspaceWalk {
                     canon_roots.push(canon);
                 }
             }
-            let prefix_related = (0..canon_roots.len()).any(|i| {
-                (i + 1..canon_roots.len()).any(|j| {
-                    canon_roots[i].starts_with(&canon_roots[j])
-                        || canon_roots[j].starts_with(&canon_roots[i])
-                })
+            let prefix_related = canon_roots.iter().enumerate().any(|(i, root)| {
+                canon_roots[..i].iter().any(|other| Self::roots_overlap(root, other))
             });
             (roots_out, prefix_related)
         } else {
@@ -3303,6 +3306,27 @@ pub(super) fn run_find_sync(
 #[cfg(test)]
 mod walk_cache_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_roots_overlap_across_the_verbatim_prefix_threshold() {
+        for len in [239, 240] {
+            let parent = format!(r"C:\{}", "x".repeat(len - 3));
+            assert_eq!(parent.encode_utf16().count(), len);
+            let child = format!(r"{parent}\y");
+            assert!(child.encode_utf16().count() > 240);
+            let extended = PathBuf::from(format!(r"\\?\{child}"));
+            let sibling = PathBuf::from(format!(r"\\?\{parent}-peer"));
+            let root = Path::new(&parent);
+            assert!(WorkspaceWalk::roots_overlap(root, &extended));
+            assert!(WorkspaceWalk::roots_overlap(&extended, root));
+            assert!(!WorkspaceWalk::roots_overlap(root, &sibling));
+        }
+
+        let share = Path::new(r"\\server\share\src");
+        assert!(WorkspaceWalk::roots_overlap(share, Path::new(r"\\?\UNC\SERVER\SHARE\Src\sub")));
+        assert!(!WorkspaceWalk::roots_overlap(share, Path::new(r"\\?\UNC\server\other\src\sub")));
+    }
 
     #[test]
     fn a_fence_omission_disqualifies_the_entire_walk_but_not_the_next_walk() {
