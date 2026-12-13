@@ -625,6 +625,7 @@ def smoke_omp(exe, base, version):
     original={"disabledServers":["retired"],"mcpServers":{}}
     write_json(config,original)
     env["PI_CODING_AGENT_DIR"]=str(agent)
+    env["OMP_DAEMON_DIR"]=str(home/"omp-daemon")
     env.update({"NO_PROXY":"127.0.0.1,localhost","HTTP_PROXY":"http://127.0.0.1:1",
                 "HTTPS_PROXY":"http://127.0.0.1:1","NO_COLOR":"1","CI":"true"})
     omp=official_omp(home,version)
@@ -681,7 +682,16 @@ def smoke_omp(exe, base, version):
     write_json(alt,user)
     cli(*install)
     check(not module.exists() and read_json(alt)==user and read_json(config)==original,"compat config retained")
-    omp.unlink()
+    # A freshly spawned Oh My Pi daemon keeps its image mapped through
+    # the documented 3-second idle shutdown. Never signal other processes.
+    limit=time.monotonic()+20
+    while True:
+        try:
+            omp.unlink()
+            break
+        except PermissionError:
+            if time.monotonic()>=limit: raise
+            time.sleep(.25)
     record("OMP "+version+" preserved unrelated extension, compatibility entry and original disabledServers on uninstall")
 
 
