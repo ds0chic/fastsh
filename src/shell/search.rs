@@ -32,7 +32,7 @@ use crate::workspace_cache::{
 };
 
 use super::exec::dispatch_subcommand;
-use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
+use super::fence::{canonicalize_clean, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
     arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
 };
@@ -913,9 +913,19 @@ impl WorkspaceWalk {
             }
         }
 
-        // Overlapping roots can visit the same file twice; count it once.
+        // The walker uses the original list, not the canonical, deduped roots.
+        // Keep the shared set for A A B and for Windows spelling aliases or
+        // ancestors the case-sensitive tree bookkeeping may not distinguish.
+        let unique_disjoint_roots = check_multi
+            && cfg.roots.len() == deduped_roots.len()
+            && cfg.roots.iter().enumerate().all(|(i, root)| {
+                cfg.roots[i + 1..].iter().all(|other| {
+                    !path_starts_with_ci(root, other) && !path_starts_with_ci(other, root)
+                })
+            });
         let dedup_paths: Option<Arc<Mutex<HashSet<PathBuf>>>> =
-            (cfg.roots.len() > 1).then(|| Arc::new(Mutex::new(HashSet::new())));
+            (cfg.roots.len() > 1 && !unique_disjoint_roots)
+                .then(|| Arc::new(Mutex::new(HashSet::new())));
 
         std::thread::scope(|_scope| {
             wb.build_parallel().run(|| {

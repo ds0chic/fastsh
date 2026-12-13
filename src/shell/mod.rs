@@ -3372,6 +3372,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_duplicate_and_disjoint_roots_count_each_file_once() {
+        let base = std::env::temp_dir().join(format!("fastsh_mixed_roots_{}", std::process::id()));
+        for dir in ["A/sub", "B"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+            fs::write(base.join(dir).join("item.txt"), "NEEDLE\n").unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+        // Start each case cold, then compare its repeat in the same process.
+        for roots in ["A A B", "B A B", "A A/sub B", "A B"] {
+            workspace_cache::global().unwatch_root(&base);
+            let cmd = format!("rg --counts NEEDLE {roots}");
+            for _ in 0..2 {
+                let r = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+                assert_eq!(r.stdout.trim_end(), "NEEDLE\t2", "{cmd}");
+            }
+        }
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn multi_root_preloads_respect_sibling_prefixes_and_invalidation() {
         let base = std::env::temp_dir().join(format!("fastsh_multi_preload_{}", std::process::id()));
         fs::create_dir_all(base.join("src")).unwrap();
