@@ -3372,6 +3372,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_root_large_probe_preserves_boundary_text_and_binary_results() {
+        let base = std::env::temp_dir().join(format!("fastsh_large_probe_{}", std::process::id()));
+        fs::create_dir_all(base.join("a")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        let cap = workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES;
+        let mut data = vec![b'x'; cap - 7];
+        data.extend_from_slice(b"\nNEEDLE");
+        fs::write(base.join("a/exact.txt"), &data).unwrap();
+        data.push(b'\n');
+        fs::write(base.join("b/over.txt"), &data).unwrap();
+        data[0] = 0;
+        fs::write(base.join("a/over.bin"), &data).unwrap();
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+
+        for (cmd, count) in [
+            ("rg --counts NEEDLE a b", 2),
+            ("rg --counts NEEDLE b a", 2),
+            ("rg --counts -a NEEDLE a b", 3),
+            ("rg --counts NEEDLE a b", 2),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), format!("NEEDLE\t{count}"), "{cmd}");
+        }
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn multi_root_preloads_respect_sibling_prefixes_and_invalidation() {
         let base = std::env::temp_dir().join(format!("fastsh_multi_preload_{}", std::process::id()));
         fs::create_dir_all(base.join("src")).unwrap();

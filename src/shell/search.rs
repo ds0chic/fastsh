@@ -365,6 +365,11 @@ struct VisitOutcome {
 
 pub(crate) struct WorkspaceWalk;
 
+enum WalkPreload {
+    Disabled,
+    Search { text_mode: bool },
+}
+
 impl WorkspaceWalk {
     pub(crate) fn compile_overrides(base: &Path, globs: &[String]) -> Result<Option<Override>, String> {
         if globs.is_empty() {
@@ -451,7 +456,7 @@ impl WorkspaceWalk {
             cfg,
             ctx,
             ov.as_ref(),
-            false,
+            WalkPreload::Disabled,
             files_only,
             include_root_dir,
             listing,
@@ -482,7 +487,7 @@ impl WorkspaceWalk {
         cfg: &WalkConfig<'_>,
         ctx: &ExecCtx,
         ov: Option<&Override>,
-        cache_small_bytes: bool,
+        preload: WalkPreload,
         files_only: bool,
         include_root_dir: bool,
         listing: Option<&mut FlatListing<'_>>,
@@ -842,12 +847,17 @@ impl WorkspaceWalk {
         let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
         let defer_override = lead_guard.is_some();
         let record_any_tree = record_tree || record_tree_multi;
+        let cache_small_bytes = !matches!(preload, WalkPreload::Disabled);
         let collect_small_bytes = cache_small_bytes && record_any_tree;
         let roots_are_canonical = collect_small_bytes
             && cfg.roots.iter().all(|root| {
                 canonicalize_clean(root).is_ok_and(|c| workspace_cache::paths_equal_raw(root, &c))
             });
         let check_multi = record_tree_multi && roots_are_canonical;
+        // Normal search will probe large files in read_or_probe_for_search.
+        // Text mode skips that probe, so keep its existing preload behavior.
+        let defer_large_probe =
+            check_multi && matches!(preload, WalkPreload::Search { text_mode: false });
         let saw_reparse = AtomicBool::new(false);
         let mut wb = build_walk(
             cfg.roots,
@@ -971,12 +981,19 @@ impl WorkspaceWalk {
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
+                    let mut large_hint = false;
                     if record_any_tree && ((is_d && e.depth() > 0) || is_l || (check_multi && is_f)) {
                         let is_reparse = is_l
                             || e.path_is_symlink()
                             // Directory-entry metadata is already available from the Windows walk.
                             // If uncertain, retain the validated multi-root fallback.
                             || e.metadata().map_or(check_multi, |m| {
+                                // A stale size can only defer optional preloading:
+                                // the visitor still validates and reads the file.
+                                large_hint = defer_large_probe
+                                    && is_f
+                                    && m.is_file()
+                                    && m.len() > workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64;
                                 #[cfg(windows)]
                                 {
                                     (m.file_attributes() & 0x0400) != 0
@@ -988,6 +1005,7 @@ impl WorkspaceWalk {
                                 }
                             });
                         if is_reparse {
+                            large_hint = false;
                             saw_reparse_ref.store(true, Ordering::Relaxed);
                         }
                     }
@@ -1046,7 +1064,7 @@ impl WorkspaceWalk {
                         }
                     }
 
-                    let preloaded = if collect_small_bytes && is_f {
+                    let preloaded = if collect_small_bytes && is_f && !large_hint {
                         if let Some(cached) = cache.probe_raw_watched_bytes(path) {
                             Some(cached)
                         } else {
@@ -2317,7 +2335,11 @@ pub(super) fn run_search_sync(
         &walk_cfg,
         ctx,
         ov.as_ref(),
-        !quiet,
+        if quiet {
+            WalkPreload::Disabled
+        } else {
+            WalkPreload::Search { text_mode }
+        },
         true,
         true,
         None,
@@ -2787,7 +2809,7 @@ fn run_rg_counts(
             &walk_cfg,
             ctx,
             ov.as_ref(),
-            true,
+            WalkPreload::Search { text_mode },
             true,
             true,
             None,
@@ -3162,7 +3184,7 @@ pub(super) fn run_fd_sync(
         &walk_cfg,
         ctx,
         ov.as_ref(),
-        false,
+        WalkPreload::Disabled,
         false,
         false,
         allow_flat.then_some(&mut listing),
