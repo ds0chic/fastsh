@@ -527,6 +527,27 @@ def behavior(exe, root, env, side):
             check(not reply.get("isError"), (name,text[:160]))
             return text
 
+        def combined_list(dir_arg):
+            file_out=root/"combined-list.txt"
+            err_out=root/"combined-list.err"
+            call("run",cmd=f'rg {dir_arg} &> "{file_out}" --files 2> "{err_out}"',compact=False)
+            check(b"operand.txt" in file_out.read_bytes() and err_out.read_bytes()==b"",
+                  "multi-redirection wrapper retains late --files")
+
+        redirects=root/"redirect-work"
+        redirects.mkdir()
+        (redirects/"operand.txt").write_bytes(b"REDIRECT_RESULT\n")
+        old_out=root/"single-list.txt"
+        legacy,_=send("tools/call",{"name":"run","arguments":{
+            "cmd":f'rg "redirect-work" &> "{old_out}" --files',"compact":False}})
+        diag="\n".join(part["text"] for part in legacy["content"])
+        check(legacy.get("isError") and "--files: command not found" in diag
+              and "exit 127" in diag and old_out.read_bytes()==b"",
+              (side,"unchanged single interposed redirect limitation",diag[:240]))
+        record(side+": single interposed redirect still reports late --files as unsupported")
+        if side=="A":
+            combined_list('"redirect-work"')
+
         tools,_=send("tools/list",{})
         check(sorted(t["name"] for t in tools["tools"])==["run","run_batch","session"],"MCP surface")
         tool=next(t for t in tools["tools"] if t["name"]=="run")
@@ -604,9 +625,7 @@ def behavior(exe, root, env, side):
             check(cli("run","-q",sed)=="SED_LATE_OPTION_RESULT\n","late sed script")
             check(call("run",cmd=sed,compact=False).splitlines()[:-1]==["SED_LATE_OPTION_RESULT"],
                   "MCP late sed native file")
-            file_out=root/"late-list.txt"
-            call("run",cmd=f'rg {native_dir} &> "{file_out}" --files',compact=False)
-            check(b"operand.txt" in file_out.read_bytes(),"late list with a combined redirect")
+            combined_list(native_dir)
             record("B: normal late rg, grep and sed options preserve native paths and combined redirection")
             inside = root/"inside"
             inside.mkdir()
@@ -1062,8 +1081,13 @@ def smoke_anti_first_install(exe, base):
         write_json(prefs,{"keep":True})
         primary=gemini/"config"/"mcp_config.json"
         previous=gemini/"antigravity"/"mcp_config.json"
-        (gemini/marker).mkdir()
         install=("install","--only","antigravity")
+        if marker=="antigravity":
+            preview=cli(*install,"--dry-run")
+            check("not detected" in preview and "would update" not in preview
+                  and not primary.exists() and not previous.exists(),
+                  "only Gemini settings must not detect Antigravity")
+        (gemini/marker).mkdir()
         if not WINDOWS:
             cli("install")
             check(not primary.exists() and not previous.exists(),"Unix default install stays binary-only")
