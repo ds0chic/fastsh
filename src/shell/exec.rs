@@ -4297,25 +4297,41 @@ impl ExternalWinCommand {
                 None
             };
             let stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
+                let forward = |out: ShellPipeWriter| {
+                    let ctx = ctx.clone();
+                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
+                        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                            return true;
+                        }
+                        // The child can exit before a downstream write stalls.
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            ctx.request_abort(AbortReason::Timeout);
+                            return true;
+                        }
+                        false
+                    })
+                };
+                // A diagnostic may itself be redirected to a stalled pipe.
+                let report = |msg: &str| {
+                    if !ctx.stats.abort_flag.load(Ordering::Acquire) {
+                        let mut sink = forward(stderr.clone());
+                        sink.push(msg.as_bytes());
+                        sink.push(b"\n");
+                        let _ = sink.finish();
+                    }
+                };
                 let exe = match resolved.map_or_else(
                     || runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
                     Ok,
                 ) {
                     Ok(p) => p,
                     Err(msg) => {
-                        let _ = stderr.write_line(&msg);
+                        report(&msg);
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
-                };
-                let forward = |out: ShellPipeWriter| {
-                    let stats = ctx.stats.clone();
-                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
-                        stats.abort_flag.load(Ordering::Acquire)
-                            || deadline.is_some_and(|dl| Instant::now() >= dl)
-                    })
                 };
                 let mut out_sink = runner_win::PipeSink::Forward(forward(stdout));
                 let mut err_sink = runner_win::PipeSink::Forward(forward(stderr.clone()));
@@ -4339,17 +4355,19 @@ impl ExternalWinCommand {
                     Ok(ext) => {
                         ctx.record_child(ext.reaped_helpers, ext.timed_out);
                         let written = out_sink.finish().and(err_sink.finish());
+                        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                            return 124;
+                        }
                         match written {
                             Ok(()) => ext.exit_code,
                             Err(err) => {
-                                let _ = stderr
-                                    .write_line(&format!("{}: write error: {err}", command_name));
+                                report(&format!("{command_name}: write error: {err}"));
                                 if ext.exit_code == 0 { 1 } else { ext.exit_code }
                             }
                         }
                     }
                     Err(msg) => {
-                        let _ = stderr.write_line(&msg);
+                        report(&msg);
                         1
                     }
                 }

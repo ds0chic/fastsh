@@ -2,8 +2,10 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -120,7 +122,115 @@ impl Write for CappedWriter {
 /// Chunks queued between the process driver and a slow downstream reader.
 const FORWARD_QUEUE_CHUNKS: usize = 64;
 
-type ForwardStream = (SyncSender<Vec<u8>>, JoinHandle<io::Result<()>>);
+// A generic Write cannot be interrupted inside a system call. Keep its
+// permit until it really returns, even if the command has stopped waiting.
+// Batch concurrency tops out at 32 jobs. Budget a stdout/stderr pair for
+// each. Multiple batches or longer pipelines may need more: fail explicitly
+// instead of queuing behind a writer that needs this very output drained.
+static FORWARD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+// Keep two stream pairs warm, not the peak batch thread count.
+const MAX_IDLE_WRITERS: usize = 4;
+const FORWARD_POLL: Duration = Duration::from_millis(5);
+type ForwardJob = Box<dyn FnOnce() + Send>;
+static IDLE_WRITERS: parking_lot::Mutex<Vec<SyncSender<ForwardJob>>> =
+    parking_lot::const_mutex(Vec::new());
+
+// Reuse a few idle threads for ordinary buffered writes. Each idle mailbox
+// is handed to exactly one caller and has room for its job without waiting.
+fn submit_forward(mut job: ForwardJob) -> io::Result<()> {
+    let idle = IDLE_WRITERS.lock().pop();
+    if let Some(idle) = idle {
+        return idle.try_send(job).map_err(|_| io::Error::other("forward writer stopped"));
+    }
+    thread::Builder::new()
+        .name("fastsh-forward".into())
+        .spawn(move || {
+            let (ready, jobs) = sync_channel(1);
+            loop {
+                job();
+                {
+                    let mut idle = IDLE_WRITERS.lock();
+                    if idle.len() >= MAX_IDLE_WRITERS {
+                        return;
+                    }
+                    idle.push(ready.clone());
+                }
+                let Ok(next) = jobs.recv() else { return };
+                job = next;
+            }
+        })
+        .map(drop)
+}
+
+struct ForwardWriter {
+    abandoned: Arc<AtomicBool>,
+    done: Receiver<io::Result<()>>,
+}
+
+impl ForwardWriter {
+    fn start(
+        mut out: Box<dyn Write + Send>,
+        head: Vec<u8>,
+        tail: Option<Receiver<Vec<u8>>>,
+    ) -> io::Result<Self> {
+        let slot = FORWARD_SLOTS
+            .try_acquire()
+            .map_err(|_| io::Error::other("too many pending pipe writes"))?;
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&abandoned);
+        let (send, done) = sync_channel(1);
+        submit_forward(Box::new(move || {
+            // One writer owns the buffered prefix and its FIFO tail. Recheck
+            // abandonment between short writes as well as between chunks.
+            let mut chunks = std::iter::once(head).chain(tail.into_iter().flatten());
+            let result: io::Result<()> = chunks.try_for_each(|chunk| {
+                let mut rest = chunk.as_slice();
+                while !rest.is_empty() {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    match out.write(&rest[..rest.len().min(64 * 1024)]) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            });
+            drop(chunks);
+            drop(out);
+            drop(slot);
+            let _ = send.send(result);
+        }))?;
+        Ok(Self { abandoned, done })
+    }
+
+    fn wait(self, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        // Give ready output priority, including partial output on cancellation.
+        // Poll the caller's existing stop condition, not a fresh drain timeout.
+        loop {
+            match self.done.recv_timeout(FORWARD_POLL) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) if stop() => {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("forward writer stopped"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ForwardWriter {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+}
+
+type ForwardStream = (SyncSender<Vec<u8>>, io::Result<ForwardWriter>);
 
 /// Lossless hand-off of one child stream to the next pipe or redirect.
 ///
@@ -157,17 +267,17 @@ impl ForwardSink {
             self.buf.extend_from_slice(chunk);
             return;
         }
-        let (tx, _) = self.stream.get_or_insert_with(|| {
-            let mut out = self.out.take().expect("forward target");
+        let (tx, writer) = self.stream.get_or_insert_with(|| {
+            let out = self.out.take().expect("forward target");
             let head = std::mem::take(&mut self.buf);
             let (tx, rx) = sync_channel::<Vec<u8>>(FORWARD_QUEUE_CHUNKS);
-            let writer = thread::spawn(move || {
-                out.write_all(&head)?;
-                drop(head);
-                rx.iter().try_for_each(|chunk| out.write_all(&chunk))
-            });
+            let writer = ForwardWriter::start(out, head, Some(rx));
             (tx, writer)
         });
+        let Ok(writer) = writer else { return };
+        if writer.abandoned.load(Ordering::Acquire) {
+            return;
+        }
         let mut pending = chunk.to_vec();
         loop {
             match tx.try_send(pending) {
@@ -176,6 +286,7 @@ impl ForwardSink {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => return,
                 Err(TrySendError::Full(chunk)) => {
                     if (self.stop)() {
+                        writer.abandoned.store(true, Ordering::Release);
                         return;
                     }
                     pending = chunk;
@@ -187,15 +298,15 @@ impl ForwardSink {
 
     /// Delivers the rest. A reader that closed early (`| head`) is not an error.
     pub(crate) fn finish(self) -> io::Result<()> {
-        let written = match (self.stream, self.out) {
+        let writer = match (self.stream, self.out) {
             (Some((tx, writer)), _) => {
                 drop(tx);
-                writer.join().expect("forward writer panicked")
+                writer?
             }
-            (None, Some(mut out)) if !self.buf.is_empty() => out.write_all(&self.buf),
-            _ => Ok(()),
+            (None, Some(out)) if !self.buf.is_empty() => ForwardWriter::start(out, self.buf, None)?,
+            _ => return Ok(()),
         };
-        match written {
+        match writer.wait(&self.stop) {
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
             other => other,
         }
@@ -272,7 +383,64 @@ mod tests {
             sink.push(&[b'x'; 16 * 1024]);
         }
         drop(reader);
-        sink.finish().unwrap();
+        // The closed reader and the stop notification can race.
+        if let Err(err) = sink.finish() {
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        }
+    }
+
+    #[test]
+    fn forward_finish_stops_waiting_and_discards_pending_writes() {
+        struct Paused {
+            entered: SyncSender<()>,
+            resume: Receiver<()>,
+            closed: SyncSender<usize>,
+            writes: usize,
+        }
+        impl Write for Paused {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == 1 {
+                    self.entered.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return Ok(1); // No suffix retry after cancellation.
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Paused {
+            fn drop(&mut self) {
+                let _ = self.closed.send(self.writes);
+            }
+        }
+
+        for cap in [0, 1024] {
+            let (entered, ready) = sync_channel(1);
+            let (release, resume) = sync_channel(1);
+            let (closed, dropped) = sync_channel(1);
+            let (sent, returned) = sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&cancel);
+            let writer = Paused { entered, resume, closed, writes: 0 };
+            let mut sink = ForwardSink::new(cap, writer, move || stop.load(Ordering::Acquire));
+            sink.push(b"first");
+            sink.push(b"second");
+            let caller = thread::spawn(move || sent.send(sink.finish()).unwrap());
+
+            let limit = Duration::from_secs(2);
+            ready.recv_timeout(limit).unwrap();
+            cancel.store(true, Ordering::Release);
+            let outcome = returned.recv_timeout(limit);
+            // Always release the synthetic writer, even if the wait regresses.
+            let _ = release.send(());
+            caller.join().unwrap();
+            assert_eq!(outcome.unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(dropped.recv_timeout(limit).unwrap(), 1);
+        }
     }
 
     #[test]
