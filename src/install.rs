@@ -612,13 +612,28 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
         let cfg = &spec.config;
         match cfg.detect_mode {
             DetectMode::AntigravityDual => {
-                // Supports both App (~/.gemini/config/mcp_config.json) and IDE (~/.gemini/antigravity/mcp_config.json)
                 let agy_cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
                 let agy_cfg_file = agy_cfg_dir.join(cfg.file_name);
-                let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+                let gemini = homes.user_profile.join(".gemini");
+                let agy_ide_dir = gemini.join("antigravity");
                 let agy_ide_file = agy_ide_dir.join(cfg.file_name);
 
-                if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
+                // Current App, CLI and IDE share config/mcp_config.json. An existing
+                // legacy config still selects the old path; never auto-migrate it.
+                let shared_first_install = [agy_cfg_file.as_path(), agy_ide_file.as_path()]
+                    .into_iter()
+                    .all(|path| {
+                        path.symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+                    && (agy_ide_dir.is_dir()
+                        || gemini.join("antigravity-cli").is_dir()
+                        || gemini.join("antigravity-ide").is_dir());
+
+                if agy_cfg_file.is_file()
+                    || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir())
+                    || shared_first_install
+                {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
@@ -5286,6 +5301,45 @@ mod tests {
         assert!(!codex_after.contains("[mcp_servers.fastsh]"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_first_install_uses_the_shared_config() {
+        for marker in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+            let (base, homes) = temp_homes(marker);
+            let gemini = homes.user_profile.join(".gemini");
+            fs::create_dir_all(&gemini).unwrap();
+            fs::write(gemini.join("settings.json"), "{}").unwrap();
+            let targets = || {
+                detect_targets(&homes)
+                    .into_iter()
+                    .filter(|t| t.id == "antigravity")
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(targets().iter().filter(|t| t.detected).count(), 0);
+            let shared = gemini.join("config").join("mcp_config.json");
+            let legacy = gemini.join("antigravity").join("mcp_config.json");
+            fs::create_dir_all(gemini.join(marker)).unwrap();
+
+            let first = targets();
+            assert_eq!(first.len(), 1);
+            assert!(first[0].detected);
+            assert_eq!(first[0].config_path, shared);
+            let exe = std::env::current_exe().unwrap();
+            let only = ["antigravity".to_string()];
+            let run = |dry_run| {
+                run_install_filtered(&homes, &exe, dry_run, None, false, true, Some(&only))
+                    .unwrap()
+            };
+            assert!(run(true).contains(&shared.display().to_string()));
+            assert!(!shared.exists());
+            run(false);
+            let live = read_json_object_or_empty(&shared).unwrap();
+            assert_eq!(live["mcpServers"]["fastsh"]["tools"], json!({"run": {"eager": true}}));
+            assert!(!legacy.exists());
+            assert_eq!(fs::read_to_string(gemini.join("settings.json")).unwrap(), "{}");
+            fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]
