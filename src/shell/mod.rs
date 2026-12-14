@@ -298,6 +298,8 @@ mod tests {
             (r"rg c:\work\ -e same", "rg C:/work/ -e same"),
             (r"grep c:\work\ -Ee same", "grep C:/work/ -Ee same"),
             (r#"sed c:\work\~draft.txt -e 'p'"#, r#"sed C:/work/~draft.txt -e 'p'"#),
+            (r#"sed "/c/p" -ie c:\work\data.txt"#, r#"sed "/c/p" -ie C:/work/data.txt"#),
+            (r#"sed "/c/p" -nie c:\work\data.txt"#, r#"sed "/c/p" -nie C:/work/data.txt"#),
             (r#"sed c:\work\~draft.txt --expression="s:\d+:n:""#,
              r#"sed C:/work/~draft.txt --expression="s:\d+:n:""#),
             (r#"rg c:\work\ &>c:\out.txt --regexp="s:\d+""#,

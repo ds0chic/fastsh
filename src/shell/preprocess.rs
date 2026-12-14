@@ -613,8 +613,10 @@ fn has_explicit_program_mode(tail: &str, role: CmdRole) -> Option<bool> {
                     return Some(true);
                 }
                 let spec = flags.iter().find(|s| s.short == Some(flag))?;
-                if takes_value(spec) {
-                    option_value = i + flag.len_utf8() == group.len();
+                // An optional attached value (for example sed -ie)
+                // consumes the remainder, but never the following word.
+                if spec.arg_type != ArgType::Flag {
+                    option_value = takes_value(spec) && i + flag.len_utf8() == group.len();
                     break;
                 }
             }
