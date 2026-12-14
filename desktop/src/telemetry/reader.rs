@@ -1,9 +1,7 @@
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-
-use same_file::Handle;
 
 use crate::telemetry::{MetricEvent, now_unix_ms};
 
@@ -21,8 +19,28 @@ pub struct LedgerReader {
     last_offset: u64,
     last_len: Option<u64>,
     last_mod: Option<SystemTime>,
-    last_file: Option<Handle>,
+    last_file: Option<FileIdentity>,
     cached: Vec<MetricEvent>,
+}
+
+type FileIdentity = (u64, u64);
+
+#[cfg(windows)]
+fn opened_file_identity(file: &File, _meta: &Metadata) -> Option<FileIdentity> {
+    let info = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
+    let index = info.file_index();
+    (index != 0).then_some((info.volume_serial_number(), index))
+}
+
+#[cfg(unix)]
+fn opened_file_identity(_file: &File, meta: &Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn opened_file_identity(_file: &File, _meta: &Metadata) -> Option<FileIdentity> {
+    None
 }
 
 impl LedgerReader {
@@ -65,11 +83,10 @@ impl LedgerReader {
         let modified = meta.modified().ok();
         // Compare the file we actually opened, not path metadata that can race a rename.
         // If this filesystem cannot provide identity, keep the existing size/time checks.
-        let opened = file.try_clone().and_then(Handle::from_file).ok();
+        let opened = opened_file_identity(&file, &meta);
         let replaced = self
             .last_file
-            .as_ref()
-            .zip(opened.as_ref())
+            .zip(opened)
             .is_some_and(|(last, current)| last != current);
         if !replaced
             && self.last_len == Some(len)
