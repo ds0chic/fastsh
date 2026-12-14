@@ -200,6 +200,13 @@ fn regular_binary(path: &Path) -> bool {
     })
 }
 
+// The legacy .exe.tmp.<pid> / .exe.old.<pid> naming convention belongs
+// only to an .exe destination; a differently named sibling must not claim it.
+fn owns_pid_names(exe_path: &Path) -> bool {
+    exe_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("exe")))
+        && regular_binary(exe_path)
+}
+
 fn remove_unlocked_artifact(path: &Path) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -228,7 +235,7 @@ fn remove_unlocked_artifact(path: &Path) {
 /// Only retire the colliding backup from a previous use of our PID. The new
 /// temporary file is already staged and must not be included in this sweep.
 pub(crate) fn prepare_install_swap(exe_path: &Path) {
-    if regular_binary(exe_path) {
+    if owns_pid_names(exe_path) {
         remove_unlocked_artifact(&exe_path.with_extension(format!("exe.old.{}", std::process::id())));
     }
 }
@@ -356,10 +363,25 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
     Ok(buf)
 }
 
-// Never unlink or truncate a pre-existing sibling, including a reused PID's
-// temporary file. Keep this handle exclusive until verification is complete.
+// Never open a pre-existing sibling for writing. Keep the new handle
+// exclusive until verification is complete.
 fn create_download(dst: &Path) -> io::Result<File> {
     File::options().read(true).write(true).create_new(true).share_mode(0).open(dst)
+}
+
+// Only a modifying update can get here. If a prior process reused our PID,
+// retire just that exact unlocked staging name, then retry exclusive creation
+// once. An in-use file, link or unexpected replacement is never opened to write.
+fn stage_download(exe_path: &Path) -> io::Result<(PathBuf, File)> {
+    let tmp = exe_path.with_extension(format!("exe.tmp.{}", std::process::id()));
+    let file = match create_download(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && owns_pid_names(exe_path) => {
+            remove_unlocked_artifact(&tmp);
+            create_download(&tmp)?
+        }
+        result => result?,
+    };
+    Ok((tmp, file))
 }
 
 fn verify_download(file: &mut File, expected: &str) -> Result<(), String> {
@@ -476,12 +498,13 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
     bin_asset.check_digest(&expected_sha)?;
 
     let bin_resp = pinned_get(&bin_asset.browser_download_url, "application/octet-stream").await?;
-    let tmp_exe: PathBuf = exe_path.with_extension(format!("exe.tmp.{}", std::process::id()));
-    let mut file = create_download(&tmp_exe)
-        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_exe.display()))?;
+    let (tmp_exe, mut file) = stage_download(&exe_path)
+        .map_err(|e| format!("failed to stage update for '{}': {e}", exe_path.display()))?;
     let downloaded = stream_download_to_file(bin_resp, &mut file, &expected_sha).await;
     drop(file);
     let dl_bytes = downloaded.inspect_err(|_| remove_unlocked_artifact(&tmp_exe))?;
+    // Leave any rollback copy alone until a verified replacement is ready.
+    prepare_install_swap(&exe_path);
     if let Err(e) = replace_exe_atomic(&tmp_exe, &exe_path) {
         remove_unlocked_artifact(&tmp_exe);
         return Err(e);
@@ -603,6 +626,53 @@ mod tests {
         }
         assert!(create_download(&tmp).is_err());
         assert_eq!(fs::read(&tmp).unwrap(), b"kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modifying_update_recovers_only_unlocked_current_pid_collisions() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("fastsh_update_reuse_{pid}"));
+        fs::create_dir(&dir).unwrap();
+        let exe = dir.join("fastsh.exe");
+        let tmp = dir.join(format!("fastsh.exe.tmp.{pid}"));
+        let backup = dir.join(format!("fastsh.exe.old.{pid}"));
+        let other = dir.join(format!("fastsh.exe.tmp.{}", pid.wrapping_add(1)));
+        fs::write(&tmp, b"stale").unwrap();
+        fs::write(&backup, b"rollback").unwrap();
+        fs::write(&other, b"peer").unwrap();
+
+        // Preserve recoverable files when there is no live target.
+        assert!(stage_download(&exe).is_err());
+        prepare_install_swap(&exe);
+        assert_eq!(fs::read(&backup).unwrap(), b"rollback");
+        let unrelated = dir.join("fastsh.bin");
+        fs::write(&unrelated, b"other").unwrap();
+        assert!(stage_download(&unrelated).is_err());
+        prepare_install_swap(&unrelated);
+        assert_eq!(fs::read(&backup).unwrap(), b"rollback");
+        fs::write(&exe, b"installed").unwrap();
+        let held = File::open(&tmp).unwrap();
+        assert!(stage_download(&exe).is_err());
+        drop(held);
+        assert_eq!(fs::read(&tmp).unwrap(), b"stale");
+
+        let (path, mut staged) = stage_download(&exe).unwrap();
+        assert_eq!(path, tmp);
+        assert_eq!(staged.metadata().unwrap().len(), 0);
+        staged.write_all(b"replacement").unwrap();
+        verify_download(&mut staged, &hash_ops::sha256_bytes(b"replacement").unwrap()).unwrap();
+        drop(staged);
+        let held = File::open(&backup).unwrap();
+        prepare_install_swap(&exe);
+        assert!(replace_exe_atomic(&path, &exe).is_err());
+        drop(held);
+        assert_eq!(fs::read(&exe).unwrap(), b"installed");
+        assert_eq!(fs::read(&backup).unwrap(), b"rollback");
+        prepare_install_swap(&exe);
+        replace_exe_atomic(&path, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"replacement");
+        assert_eq!(fs::read(&other).unwrap(), b"peer");
         fs::remove_dir_all(dir).unwrap();
     }
 
