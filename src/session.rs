@@ -1873,13 +1873,17 @@ mod tests {
         let started = mgr.start_with_root_opts(REPL, None, None, None, Some(50)).unwrap();
         let id = started.split_whitespace().nth(1).unwrap();
         let stdin = lock_unpoisoned(&mgr.sessions)[id].stdin_write.clone();
-        for timeout in [0, 50] {
+        let refused = platform_cmd("echo MUST_NOT_SEND\r\n", "echo MUST_NOT_SEND\n");
+        for (wait_ms, wait_for, timeout_ms) in [
+            (Some(0), None, None),
+            (Some(50), None, None),
+            (None, Some("MUST_NOT_SEND"), Some(50)),
+        ] {
             let held = lock_unpoisoned(&stdin);
             let (tx, rx) = std::sync::mpsc::channel();
             let result = thread::scope(|scope| {
                 scope.spawn(|| {
-                    let refused = platform_cmd("echo MUST_NOT_SEND\r\n", "echo MUST_NOT_SEND\n");
-                    let _ = tx.send(mgr.write_opts(id, refused, Some(timeout), None, None));
+                    let _ = tx.send(mgr.write_opts(id, refused, wait_ms, wait_for, timeout_ms));
                 });
                 let result = rx.recv_timeout(Duration::from_secs(3));
                 // Always release before joining, even if an implementation is blocking.
@@ -1888,6 +1892,31 @@ mod tests {
             });
             assert_eq!(result.unwrap().unwrap_err(), STDIN_NOT_SENT);
         }
+        let cancellation = AtomicBool::new(false);
+        let held = lock_unpoisoned(&stdin);
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cancelled = thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = start_tx.send(());
+                let result = mgr.write_opts_cancel(
+                    id, refused, None, Some("MUST_NOT_SEND"), Some(10_000), Some(&cancellation),
+                );
+                let _ = done_tx.send(result);
+            });
+            let started = start_rx.recv_timeout(Duration::from_secs(3));
+            cancellation.store(true, Ordering::Relaxed);
+            let result = done_rx.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            started.unwrap();
+            result
+        });
+        assert_eq!(cancelled.unwrap().unwrap_err(), SESSION_CANCELLED);
+        let shared = lock_unpoisoned(&mgr.sessions)[id].shared.clone();
+        let expired = Instant::now();
+        let missing = parse_wait_for("MUST_NOT_SEND").unwrap();
+        assert!(!wait_for_session_condition_until(&shared, &missing, expired, None, None)
+            .unwrap().3);
         let okay = platform_cmd("echo ADMITTED\r\n", "echo ADMITTED\n");
         let immediate = mgr.write_opts(id, okay, Some(0), None, None).unwrap();
         let rest = if immediate.contains("ADMITTED") {
