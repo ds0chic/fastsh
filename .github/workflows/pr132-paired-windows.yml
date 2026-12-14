@@ -1,0 +1,107 @@
+name: Build exact PR 132 benchmark pair (Windows x64)
+
+on:
+  push:
+    branches: [bench/pr132-win-x64]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out the exact upstream v1.4.3 source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: QwinkleTee/fastsh
+          ref: 768c27c4c48845333852ad8a34e519568f15d468
+          path: A
+          persist-credentials: false
+
+      - name: Check out the exact PR 132 head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ds0chic/fastsh
+          ref: bcbd14ae49fbe7a44e2d721e0abb33888d59417f
+          path: B
+          persist-credentials: false
+
+      - name: Build both exact release executables with one toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected a native Windows x64 runner' }
+          $toolchain = $env:RUST_TOOLCHAIN
+          $target = $env:RUST_TARGET
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE) { throw 'Cannot install pinned Rust toolchain' }
+          $rustc = (rustup run $toolchain rustc -Vv | Out-String).Trim()
+          if ($LASTEXITCODE -or $rustc -notmatch 'rustc 1[.]100[.]1 ' -or $rustc -notmatch 'host: x86_64-pc-windows-msvc') { throw 'Unexpected Rust toolchain' }
+          $cargo = (rustup run $toolchain cargo -V | Out-String).Trim()
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo version' }
+          Write-Host $rustc; Write-Host $cargo
+          $pair = @(
+            @{ name = 'A'; repo = 'QwinkleTee/fastsh'; sha = '768c27c4c48845333852ad8a34e519568f15d468'; binary = 'A-upstream.exe' },
+            @{ name = 'B'; repo = 'ds0chic/fastsh'; sha = 'bcbd14ae49fbe7a44e2d721e0abb33888d59417f'; binary = 'B-pr132.exe' }
+          )
+          $out = Join-Path $env:RUNNER_TEMP 'fastsh-pr132-pair'
+          New-Item -Path $out -ItemType Directory | Out-Null
+          $rows = @()
+          foreach ($source in $pair) {
+            $root = Join-Path $env:GITHUB_WORKSPACE $source.name
+            $targetDir = Join-Path $env:RUNNER_TEMP ('fastsh-target-' + $source.name)
+            Push-Location -LiteralPath $root
+            try {
+              if ((git rev-parse HEAD) -ne $source.sha -or $LASTEXITCODE) { throw 'Source SHA mismatch' }
+              if (@(git status --porcelain).Count -ne 0 -or $LASTEXITCODE) { throw 'Unexpected checkout changes' }
+              $cfg = (Get-FileHash -LiteralPath '.cargo/config.toml' -Algorithm SHA256).Hash.ToLowerInvariant()
+              $lock = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant()
+              $cfgBlob = git hash-object '.cargo/config.toml'
+              if ($LASTEXITCODE -or $cfgBlob -ne '81b00ec497a12f6e7ed4abe1aba07e6c613f0fd1') { throw 'Unexpected Windows target flags' }
+              rustup run $toolchain cargo build --release --locked --target $target --target-dir $targetDir
+              if ($LASTEXITCODE) { throw "Build failed for $($source.name)" }
+              if (@(git status --porcelain).Count -ne 0 -or $LASTEXITCODE) { throw 'Build changed tracked inputs' }
+            } finally { Pop-Location }
+            $exe = Join-Path $out $source.binary
+            Copy-Item -LiteralPath (Join-Path $targetDir "$target/release/fastsh.exe") -Destination $exe
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            if ($bytes.Length -lt 128 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { throw 'Not a PE file' }
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            if ($pe -lt 64 -or $pe -gt $bytes.Length - 26 -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($bytes, $pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes, $pe+24) -ne 0x20b) {
+              throw 'Expected PE32+ AMD64'
+            }
+            $version = (& $exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -or $version -ne 'fastsh 1.4.3') { throw 'Unexpected binary version' }
+            $rows += [ordered]@{
+              label = $source.name; repository = $source.repo; head_sha = $source.sha; filename = $source.binary
+              sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+              size_bytes = $bytes.Length; version = $version; pe_machine = 'AMD64'
+              cargo_lock_sha256 = $lock; cargo_config_sha256 = $cfg
+            }
+          }
+          if ($rows[0].cargo_config_sha256 -ne $rows[1].cargo_config_sha256) { throw 'Windows target flags differ' }
+          $manifest = [ordered]@{
+            format = 1; github_run_id = $env:GITHUB_RUN_ID; github_run_attempt = $env:GITHUB_RUN_ATTEMPT
+            workflow_sha = $env:GITHUB_SHA; runner_image = $env:ImageOS; runner_image_version = $env:ImageVersion
+            target = $target; toolchain = $toolchain; rustc = $rustc; cargo = $cargo
+            build = 'cargo build --release --locked --target x86_64-pc-windows-msvc'; binaries = $rows
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [IO.File]::WriteAllText((Join-Path $out 'BUILD.json'), $json + [char]10, [Text.UTF8Encoding]::new($false))
+          $checksums = ($rows | ForEach-Object { "$($_.sha256)  $($_.filename)" }) -join [char]10
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.txt'), $checksums + [char]10, [Text.UTF8Encoding]::new($false))
+          Write-Host $json
+
+      - name: Upload the exact pair and its provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fastsh-pr132-x64-pair
+          path: ${{ runner.temp }}/fastsh-pr132-pair/
+          if-no-files-found: error
+          retention-days: 7
