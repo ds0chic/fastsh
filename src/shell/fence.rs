@@ -23,6 +23,27 @@ pub(crate) struct ExecCtx {
 }
 
 impl ExecCtx {
+    /// Use native paths for both CLI operands and entries returned by a walk.
+    /// A per-command file allowance is read-only and matches the full path.
+    pub(super) fn checked_fenced_path(
+        &self,
+        root: &Path,
+        candidate: &Path,
+        access: PathAccess,
+    ) -> Option<PathBuf> {
+        if let Ok(path) = check_path_within_clean_root(root, candidate, access) {
+            return Some(path);
+        }
+        if access != PathAccess::Read || self.allowed_read_files.is_empty() {
+            return None;
+        }
+        let canon = canonicalize_clean(candidate).ok()?;
+        self.allowed_read_files
+            .iter()
+            .any(|allowed| paths_equal_ci(allowed, &canon))
+            .then_some(canon)
+    }
+
     pub fn resolve_path(
         &self,
         cwd: &Path,
@@ -31,23 +52,9 @@ impl ExecCtx {
     ) -> Result<PathBuf, String> {
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
-            Some(r) => match check_path_within_clean_root(r, &candidate, access) {
-                Ok(p) => p,
-                Err(_) => {
-                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
-                        if let Ok(canon) = canonicalize_clean(&candidate) {
-                            if self
-                                .allowed_read_files
-                                .iter()
-                                .any(|allowed| paths_equal_ci(allowed, &canon))
-                            {
-                                return Ok(canon);
-                            }
-                        }
-                    }
-                    return Err(blocked_root_path_err(raw, r));
-                }
-            },
+            Some(r) => self
+                .checked_fenced_path(r, &candidate, access)
+                .ok_or_else(|| blocked_root_path_err(raw, r))?,
             None => candidate,
         };
         if access != PathAccess::Read {
@@ -138,7 +145,8 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
 /// only when the stripped path fits safely within legacy `MAX_PATH` (<= 240 UTF-16 units).
 pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
-    let s = canon.to_string_lossy();
+    // Never strip a prefix by round-tripping through replacement characters.
+    let Some(s) = canon.to_str() else { return Ok(canon) };
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
         let unc = format!(r"\\{stripped}");
         if unc.encode_utf16().count() > 240 {
@@ -197,7 +205,11 @@ fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     if ab.is_ascii() && bb.is_ascii() {
         return false;
     }
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    // The encoded comparison above already covers identical native names.
+    // Only case-fold when both components have a lossless Unicode spelling.
+    a.to_str()
+        .zip(b.to_str())
+        .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
 /// Namespace-agnostic, case-insensitive component equality (`\\?\C:` == `C:`,

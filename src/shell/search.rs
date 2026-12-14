@@ -431,9 +431,10 @@ impl WorkspaceWalk {
     }
 
     fn permits_entry(ctx: &ExecCtx, cwd: &Path, path: &Path, symlink: bool) -> bool {
-        ctx.root.is_none()
-            || !symlink
-            || ctx.resolve_path(cwd, &path.to_string_lossy(), PathAccess::Read).is_ok()
+        !symlink
+            || ctx.root.as_deref().is_none_or(|root| {
+                ctx.checked_fenced_path(root, &cwd.join(path), PathAccess::Read).is_some()
+            })
     }
 
     fn override_allows(ov: &Override, abs_path: &Path, is_dir: bool) -> bool {
@@ -3306,6 +3307,41 @@ pub(super) fn run_find_sync(
 #[cfg(test)]
 mod walk_cache_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fenced_walk_keeps_native_name_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = canonicalize_clean(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let name = Path::new(OsStr::from_bytes(b"fastsh-fixture/walk-\xff"));
+        let candidate = root.join(name);
+        assert_eq!(
+            ctx.checked_fenced_path(&root, &candidate, PathAccess::Read).as_deref(),
+            Some(candidate.as_path())
+        );
+        assert!(WorkspaceWalk::permits_entry(&ctx, &root, name, true));
+        assert!(WorkspaceWalk::permits_entry(&ctx, &root, &candidate, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn component_comparison_preserves_native_wide_units() {
+        use std::os::windows::ffi::OsStringExt;
+        use crate::shell::fence::paths_equal_ci;
+
+        let first = PathBuf::from(OsString::from_wide(&[0xd800]));
+        let second = PathBuf::from(OsString::from_wide(&[0xd801]));
+        assert!(paths_equal_ci(&first, &first));
+        assert!(!paths_equal_ci(&first, &second));
+    }
 
     #[cfg(windows)]
     #[test]
