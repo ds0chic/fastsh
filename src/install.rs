@@ -6711,14 +6711,38 @@ model:
         let exe = homes.installed_binary();
         let args = ["mcp".to_string()];
         omp::install(&path, &exe, &args, true, false).unwrap();
-        let mut changed = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        changed["mcpServers"]["fastsh"]["enabled"] = json!(false);
-        fs::write(&path, changed.to_string()).unwrap();
-        assert!(!omp::configured(&path, &changed.to_string()));
-        assert!(matches!(omp::install(&path, &exe, &args, true, false).unwrap(), omp::Change::Preserved(_)));
+        let receipt = path.with_file_name(".fastsh-omp.json");
+        let saved = fs::read(&receipt).unwrap();
+        let module = fs::read(&file).unwrap();
+        let mut original = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (key, value) in [
+            ("enabled", json!(false)),
+            ("args", json!(["mcp", "--root", base.join("new root")])),
+            ("env", json!({"FASTSH_NO_CACHE":"1"})),
+        ] {
+            let mut changed = original.clone();
+            changed["mcpServers"]["fastsh"][key] = value;
+            let edited = changed.to_string();
+            fs::write(&path, &edited).unwrap();
+            assert!(!omp::configured(&path, &edited));
+            assert!(matches!(omp::install(&path, &exe, &args, true, false).unwrap(), omp::Change::Preserved(_)));
+            for dry_run in [true, false] {
+                let report = run_uninstall_with_paths(&homes, dry_run).unwrap();
+                assert!(report.contains("review mcp.json"), "{report}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+                assert_eq!(fs::read(&receipt).unwrap(), saved);
+                assert_eq!(fs::read(&file).unwrap(), module);
+            }
+        }
+        // Reconcile just the managed entry: unrelated edits do not block cleanup.
+        original["preferences"] = json!({"keep":true});
+        fs::write(&path, original.to_string()).unwrap();
         omp::uninstall(&path, false).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), changed.to_string());
-        assert!(!file.exists());
+        assert!(!file.exists() && !receipt.exists());
+        assert_eq!(
+            parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(),
+            json!({"preferences":{"keep":true}})
+        );
 
         for invalid in ["{ invalid", r#"{"disabledServers": "fastsh"}"#, r#"{"mcpServers": []}"#] {
             fs::write(&path, invalid).unwrap();

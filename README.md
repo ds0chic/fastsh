@@ -116,8 +116,9 @@ Use `OMP_PROFILE` for a named profile. Default profiles honor an absolute `PI_CO
 
 OMP normally exposes discoverable MCP tools as commands inside `bash`. The managed `extensions/fastsh-tools.ts` instead registers **`fastsh_run`, `fastsh_run_batch`, `fastsh_session`** as essential, execution-tier tools and lazily starts one stdio server. It keeps the typed `mcpServers.fastsh` entry (including `--root`) and adds `fastsh` to the active profile's top-level `disabledServers` in `mcp.json`. That suppresses the duplicate native MCP route **by name across sources**, including project entries. Use separate names for independent servers. Disabling extension discovery also disables this integration. To opt out in OMP, disable the `fastsh-tools` extension and restart.
 
-The installer leaves custom entries, pre-existing enable/disable overrides and user-owned extensions alone. A matching old stdio entry can be reused without taking ownership. Uninstall removes unchanged managed tools and their own config additions, preserving that prior entry. A changed server or policy is left for manual review. This integration targets regular CLI and RPC sessions, not ACP.
- Keep the profile's `.fastsh-omp.json` receipt for uninstall.
+The installer leaves custom entries, pre-existing enable/disable overrides and user-owned extensions alone. A matching old stdio entry can be reused without taking ownership. Uninstall removes unchanged managed tools and their own config additions, preserving that prior entry. Keep the profile's `.fastsh-omp.json` receipt for uninstall. This integration targets regular CLI and RPC sessions, not ACP.
+
+Changing the managed server (for example, its `--root` or `env`) stops the extension from using the old launch settings. If `fastsh` is still in `disabledServers` when the server or policy no longer matches, uninstall leaves `mcp.json`, the extension and its receipt together for manual review. It does not re-enable native MCP. Check the intended server, root and disable policy before reconciling these files.
 
 ### Client-specific discovery
 

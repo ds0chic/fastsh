@@ -322,10 +322,18 @@ pub(super) fn uninstall(path: &Path, dry_run: bool) -> Result<Change, String> {
     };
     let raw = read(path)?;
     let mut config = config_object(raw.as_deref())?;
+    let matches = state.matches(&config);
+    // A changed entry may reflect a new root or an intentional disable. Do
+    // not lift that policy or discard the bridge and its proof of ownership.
+    if !matches && module.is_some() && listed(&config, "disabledServers") {
+        return Ok(Change::Preserved(
+            "fastsh server or policy changed; review mcp.json, fastsh-tools.ts and .fastsh-omp.json together",
+        ));
+    }
     if dry_run {
         return Ok(Change::Applied);
     }
-    let replacement = if state.matches(&config) {
+    let replacement = if matches {
         if state.created_server {
             let servers = config["mcpServers"].as_object_mut().unwrap();
             servers.remove("fastsh");
