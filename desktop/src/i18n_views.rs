@@ -180,9 +180,9 @@ impl Copy {
             ),
             AlertKind::ConfiguredIdle { .. } => pick(
                 l,
-                "查看空闲宿主 →",
-                "Show idle hosts →",
-                "未使用ホストを表示 →",
+                "查看配置文件线索 →",
+                "Show config file hints →",
+                "設定ファイルの検出結果を表示 →",
             ),
         }
     }
@@ -214,8 +214,8 @@ impl Copy {
             AlertKind::ExternalDrag { candidates, .. } => {
                 format!("外部ジョブ {candidates} 件に内蔵代替あり")
             }
-            AlertKind::ConfiguredIdle { name, .. } if zh => format!("{name} 已配置，等待首次调用"),
-            AlertKind::ConfiguredIdle { name, .. } => format!("{name} は設定済み・未呼び出し"),
+            AlertKind::ConfiguredIdle { name, .. } if zh => format!("发现 {name} 配置文件"),
+            AlertKind::ConfiguredIdle { name, .. } => format!("{name} の設定ファイルを検出"),
         }
     }
 
@@ -279,9 +279,9 @@ impl Copy {
             }
             AlertKind::ConfiguredIdle { .. } => pick(
                 l,
-                "已找到配置文件，但尚无调用记录。",
+                "当前账本中没有匹配的活动；文件存在不代表已接入 fastsh。",
                 "",
-                "設定ファイルはありますが記録がありません。",
+                "この台帳に一致するアクティビティはありません。設定ファイルだけでは fastsh 連携は確認できません。",
             )
             .to_owned(),
         }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::{Local, NaiveDate, TimeZone};
 use gpui_kit::SharedString;
@@ -64,35 +64,33 @@ fn is_shell_preamble_op(op: &str) -> bool {
     )
 }
 
-pub(super) fn detect_configured_idle_hosts(seen_clients: &HashSet<&str>) -> Vec<IdleHost> {
+pub(super) fn detect_idle_host_config_files(seen_clients: &HashSet<&str>) -> Vec<IdleHost> {
     let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
         return Vec::new();
     };
-    let h = PathBuf::from(home);
-    let candidates: [(&str, &str, PathBuf); 5] = [
+    idle_host_config_files_in(Path::new(&home), seen_clients)
+}
+
+fn idle_host_config_files_in(home: &Path, seen_clients: &HashSet<&str>) -> Vec<IdleHost> {
+    let candidates: [(&str, &str, &[&str]); 5] = [
         (
             "antigravity",
             "Antigravity",
-            h.join(".gemini")
-                .join("antigravity")
-                .join("mcp_config.json"),
+            &[".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"],
         ),
-        ("claude-code", "Claude Code", h.join(".claude.json")),
-        ("codex", "Codex", h.join(".codex").join("config.toml")),
-        ("cursor", "Cursor", h.join(".cursor").join("mcp.json")),
-        (
-            "opencode",
-            "OpenCode",
-            h.join(".config").join("opencode").join("opencode.jsonc"),
-        ),
+        ("claude-code", "Claude Code", &[".claude.json"]),
+        ("codex", "Codex", &[".codex/config.toml"]),
+        ("cursor", "Cursor", &[".cursor/mcp.json"]),
+        ("opencode", "OpenCode", &[".config/opencode/opencode.jsonc"]),
     ];
     candidates
         .into_iter()
-        .filter(|(id, _, path)| !seen_clients.contains(id) && path.exists())
-        .map(|(id, name, path)| IdleHost {
+        .filter(|(id, _, paths)| {
+            !seen_clients.contains(id) && paths.iter().any(|path| home.join(path).is_file())
+        })
+        .map(|(id, name, _)| IdleHost {
             id: id.to_string(),
             name: name.to_string(),
-            config_path: path.display().to_string(),
         })
         .collect()
 }
@@ -485,11 +483,9 @@ pub(super) fn detect_alerts(
                     client: h.id.clone(),
                     name: h.name.clone(),
                 },
-                title: format!("{} configured — awaiting first call", h.name),
-                detail: format!(
-                    "Config found at {}; zero events recorded yet.",
-                    h.config_path
-                ),
+                title: format!("{} config file found", h.name),
+                detail: "No matching activity in this ledger. File presence does not verify fastsh integration."
+                    .to_string(),
             });
         }
     }
@@ -504,6 +500,44 @@ mod tests {
     use super::*;
     use crate::format::format_markdown_summary;
     use crate::telemetry::{ExternalSummary, FilterSpec, LedgerReader, aggregate_snapshot};
+
+    #[test]
+    fn antigravity_config_presence_is_deduplicated_and_does_not_expose_profile_paths() {
+        let home = std::env::temp_dir().join(format!(
+            "fastsh-config-presence-test-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_unix_ms()
+        ));
+        fs::create_dir(&home).unwrap();
+        let shared = home.join(".gemini/config/mcp_config.json");
+        let legacy = home.join(".gemini/antigravity/mcp_config.json");
+        for path in [&shared, &legacy] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let seen = HashSet::new();
+        fs::write(&legacy, "synthetic presence, not JSON").unwrap();
+        assert_eq!(idle_host_config_files_in(&home, &seen)[0].id, "antigravity");
+        fs::write(&shared, "synthetic presence, not JSON").unwrap();
+        assert_eq!(idle_host_config_files_in(&home, &seen).len(), 1);
+
+        fs::remove_file(legacy).unwrap();
+        let found = idle_host_config_files_in(&home, &seen);
+        assert_eq!(found.len(), 1);
+        let alerts = detect_alerts(
+            &[],
+            &MeasuredTotals::default(),
+            &found,
+            FilterScope::Unfiltered,
+            0,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "Antigravity config file found");
+        assert!(alerts[0].detail.contains("No matching activity in this ledger"));
+        assert!(!alerts[0].detail.contains(home.to_string_lossy().as_ref()));
+        assert!(!alerts[0].detail.contains("mcp_config.json"));
+        assert!(idle_host_config_files_in(&home, &HashSet::from(["antigravity"])).is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
 
     fn sample_event(
         ts: u64,

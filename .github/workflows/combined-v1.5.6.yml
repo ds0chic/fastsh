@@ -63,6 +63,12 @@ jobs:
           $fixture = Join-Path $env:RUNNER_TEMP ("fastsh-desktop-" + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory $fixture | Out-Null
           $ledger = Join-Path $fixture 'metrics.jsonl'
+          $syntheticHome = Join-Path $fixture 'profile'
+          $env:USERPROFILE = $syntheticHome
+          $env:HOME = $syntheticHome
+          $env:LOCALAPPDATA = Join-Path $syntheticHome 'AppData/Local'
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+          "FASTSH_DESKTOP_TEST_HOME=$syntheticHome" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           $env:FASTSH_METRICS_PATH = $ledger
           Remove-Item Env:FASTSH_NO_METRICS -ErrorAction SilentlyContinue
           & $exe run --quiet 'echo desktop-contract-fixture'
@@ -72,6 +78,11 @@ jobs:
       - name: Desktop tests and CLI-to-desktop ledger contract
         shell: pwsh
         run: |
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
+          if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup' }
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
           cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked
           if ($LASTEXITCODE -ne 0) { throw 'Desktop tests failed' }
           $fixtureTest = cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked telemetry::reader::tests::reads_packaged_cli_ledger -- --ignored --exact
@@ -109,8 +120,9 @@ jobs:
             throw 'Desktop source or binary checksum mismatch'
           }
 
-          $env:LOCALAPPDATA = Join-Path (Split-Path $env:FASTSH_DESKTOP_CLI_FIXTURE) 'desktop-profile'
-          New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
           $ledgerArg = '"' + $env:FASTSH_DESKTOP_CLI_FIXTURE + '"'
           $app = Start-Process -FilePath $exe -ArgumentList @('--ledger', $ledgerArg) -PassThru
           try {

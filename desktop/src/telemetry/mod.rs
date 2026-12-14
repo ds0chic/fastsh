@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub use reader::{LedgerReader, PollOutcome};
 
 use analysis::{
-    FilterScope, build_buckets, compute_savings, detect_alerts, detect_configured_idle_hosts,
+    FilterScope, build_buckets, compute_savings, detect_alerts, detect_idle_host_config_files,
     local_day_bounds_ms,
 };
 
@@ -211,7 +211,6 @@ pub struct ClientRow {
 pub struct IdleHost {
     pub id: String,
     pub name: String,
-    pub config_path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -674,7 +673,7 @@ pub fn aggregate_snapshot(
 
     let savings_estimate = compute_savings(&totals, &by_client, params);
     let buckets = build_buckets(&filtered, filter.window, filter.drill_date, now_ms);
-    let idle_hosts = detect_configured_idle_hosts(&seen_all);
+    let idle_hosts = detect_idle_host_config_files(&seen_all);
     let scope =
         if filter.client.is_some() || filter.project.is_some() || filter.drill_date.is_some() {
             FilterScope::Filtered
