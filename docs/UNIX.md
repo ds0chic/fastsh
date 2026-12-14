@@ -4,7 +4,7 @@ The Unix builds use the same Rust CLI, MCP server, parser and built-in search en
 
 | Release archive | Native CI environment | Runtime |
 | --- | --- | --- |
-| `fastsh-macos-arm64.tar.gz` | macOS 15, Apple Silicon | Mach-O arm64 |
+| `fastsh-macos-arm64.tar.gz` | macOS 26, Apple Silicon | Mach-O arm64 |
 | `fastsh-macos-x86_64.tar.gz` | macOS 15, Intel | Mach-O x86_64 |
 | `fastsh-linux-x86_64.tar.gz` | Ubuntu 24.04, AMD64 | GNU/Linux, glibc and OpenSSL 3 |
 | `fastsh-linux-arm64.tar.gz` | Ubuntu 24.04, ARM64 | GNU/Linux, glibc and OpenSSL 3 |
