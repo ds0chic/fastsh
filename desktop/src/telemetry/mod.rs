@@ -335,50 +335,6 @@ pub fn default_ledger_path() -> PathBuf {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{latency_percentiles, windows_default_ledger_path};
-    use std::env::VarError;
-    use std::path::PathBuf;
-
-    #[test]
-    fn two_events_use_the_cli_latency_percentile_convention() {
-        let mut latencies = [100, 12];
-        assert_eq!(latency_percentiles(&mut latencies), (100, 100));
-        assert_eq!(latency_percentiles(&mut []), (0, 0));
-    }
-
-    #[test]
-    fn windows_default_ledger_keeps_nonblank_local_app_data_verbatim() {
-        let home = "  nonblank profile  ";
-        let path = windows_default_ledger_path(Ok(home.into()), || {
-            panic!("a nonblank local app directory should not use the temp directory")
-        });
-        assert_eq!(
-            path,
-            PathBuf::from(home).join("fastsh").join("metrics.jsonl")
-        );
-    }
-
-    #[test]
-    fn windows_default_ledger_uses_temp_without_valid_local_app_data() {
-        let expected = PathBuf::from("fixture-temp")
-            .join("fastsh")
-            .join("metrics.jsonl");
-        for value in [
-            Ok(String::new()),
-            Ok(" \t ".into()),
-            Err(VarError::NotPresent),
-            Err(VarError::NotUnicode("fixture".into())),
-        ] {
-            assert_eq!(
-                windows_default_ledger_path(value, || PathBuf::from("fixture-temp")),
-                expected
-            );
-        }
-    }
-}
-
 /// Returns current Unix epoch time in milliseconds.
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -724,5 +680,49 @@ pub fn aggregate_snapshot(
         filtered_indices,
         slowest_top5,
         recent_failures,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{latency_percentiles, windows_default_ledger_path};
+    use std::env::VarError;
+    use std::path::PathBuf;
+
+    #[test]
+    fn two_events_use_the_cli_latency_percentile_convention() {
+        let mut latencies = [100, 12];
+        assert_eq!(latency_percentiles(&mut latencies), (100, 100));
+        assert_eq!(latency_percentiles(&mut []), (0, 0));
+    }
+
+    #[test]
+    fn windows_default_ledger_keeps_nonblank_local_app_data_verbatim() {
+        let home = "  nonblank profile  ";
+        let path = windows_default_ledger_path(Ok(home.into()), || {
+            panic!("a nonblank local app directory should not use the temp directory")
+        });
+        assert_eq!(
+            path,
+            PathBuf::from(home).join("fastsh").join("metrics.jsonl")
+        );
+    }
+
+    #[test]
+    fn windows_default_ledger_uses_temp_without_valid_local_app_data() {
+        let expected = PathBuf::from("fixture-temp")
+            .join("fastsh")
+            .join("metrics.jsonl");
+        for value in [
+            Ok(String::new()),
+            Ok(" \t ".into()),
+            Err(VarError::NotPresent),
+            Err(VarError::NotUnicode("fixture".into())),
+        ] {
+            assert_eq!(
+                windows_default_ledger_path(value, || PathBuf::from("fixture-temp")),
+                expected
+            );
+        }
     }
 }
