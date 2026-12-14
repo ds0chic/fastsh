@@ -418,7 +418,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "One command (POSIX subset). Windows/Unix built-ins include rg, fd, jq, awk, sed, outline, slice, fetch, websearch. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a script.")]
+    #[tool(description = "One command (POSIX subset). Run built-ins (rg, fd, jq, awk, sed, outline, slice, fetch, websearch) and CLI binaries directly, without cmd/PowerShell wrappers. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets. Use run_batch for multiple commands, a script for control flow, or the host shell for cmdlets.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
