@@ -7,22 +7,49 @@ import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
+// OMP 19.x routes the first positional as a possible subcommand, even
+// after global flags. Only infer prompt boundaries for known launch forms:
+// an unfamiliar flag could itself consume the next token (including "--").
+const valueFlags = new Set([
+  "--system-prompt", "--append-system-prompt", "--system-prompt-template",
+  "--prompt-cache-key", "--model", "--provider", "--cwd", "--profile", "--approval-mode", "--config",
+]);
+const switches = new Set(["--print", "-p", "--no-session", "--no-ui", "--continue", "-c"]);
+
+function permitsLaunch(args: string[]): boolean {
+  let known = true;
+  let first = true;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if ((first && arg === "acp") || /^--(acp|no-mcp|no-tools)(=|$)/.test(arg)) return false;
+    if (arg === "--mode" || arg.startsWith("--mode=")) {
+      const mode = arg === "--mode" ? args[++i] : arg.slice(7);
+      if (!["text", "json", "rpc", "rpc-ui"].includes(mode)) return false;
+      continue;
+    }
+    if (!known) continue;
+    if (arg === "--") break;
+    if (!arg.startsWith("-")) {
+      first = false;
+      continue;
+    }
+    if (switches.has(arg) || (arg.startsWith("--") && arg.includes("="))) continue;
+    const next = args[i + 1];
+    const prompt = arg === "--system-prompt" || arg === "--append-system-prompt";
+    if (valueFlags.has(arg) && next !== undefined && !next.startsWith("-")) i++;
+    else if (prompt && (next === "--no-mcp" || next === "--acp")) i++;
+    else known = false;
+  }
+  return true;
+}
+
 function enabled(pi: ExtensionAPI): boolean {
   // The extension must not turn a session-scoped MCP restriction into access.
   // Earlier 19.x versions predate mcp.allowedServers.
   const allowed = lookup("mcp.allowedServers")?.get(pi.pi.settings);
   if (Array.isArray(allowed) && allowed.length && !allowed.includes("fastsh")) return false;
-  // "omp acp" sets parsed.mode without rewriting process.argv. OMP 19.x's
-  // public ExtensionMode omits ACP, so also guard the CLI spelling (including
-  // global flags before the subcommand). Unknown explicit modes fail closed.
-  const args = process.argv.slice(2);
-  for (const [i, arg] of args.entries()) {
-    if (arg === "acp" || arg === "--no-mcp" || arg === "--acp") return false;
-    if (arg === "--mode" || arg.startsWith("--mode=")) {
-      const mode = arg === "--mode" ? args[i + 1] : arg.slice(7);
-      if (!["text", "json", "rpc", "rpc-ui"].includes(mode)) return false;
-    }
-  }
+  // OMP 19.x's public ExtensionMode omits ACP; also guard the CLI spelling.
+  if (!permitsLaunch(process.argv.slice(2))) return false;
   try {
     const file = new URL("../mcp.json", import.meta.url);
     const cfg = JSON.parse(readFileSync(file, "utf8"));
@@ -46,12 +73,14 @@ function connect() {
   let closed = false;
   let nextId = 0;
   let buffer = "";
-  const kill = () => { if (child.exitCode === null && !child.signalCode) child.kill(); };
+  const running = () => child.exitCode === null && !child.signalCode;
+  const kill = () => { if (running()) child.kill(); };
   function stop(error = new Error("fastsh mcp closed")) {
     if (closed) return;
     closed = true;
     for (const call of pending.values()) call.finish(error);
     child.stdin.end();
+    if (!running()) return;
     const timer = setTimeout(kill, 900);
     timer.unref();
     child.once("close", () => clearTimeout(timer));
@@ -118,10 +147,15 @@ function connect() {
   }
 
   const timer = setTimeout(() => stop(new Error("fastsh initialization timed out")), 10000);
+  timer.unref();
+  let initialized = false;
   const ready = request("initialize", {
     protocolVersion: "2024-11-05", capabilities: {},
     clientInfo: { name: "oh-my-pi", version: "1" },
-  }).then(() => send({ method: "notifications/initialized" }))
+  }).then(() => {
+    send({ method: "notifications/initialized" });
+    initialized = true;
+  })
     .catch(error => { stop(error); throw error; })
     .finally(() => clearTimeout(timer));
 
@@ -129,7 +163,19 @@ function connect() {
     get closed() { return closed; },
     stop,
     async call(name: string, args: object, signal?: AbortSignal) {
-      await ready;
+      if (!initialized && signal) {
+        // Initialization belongs to the session, not its first caller. A
+        // cancelled waiter sends no request and never cancels a sibling.
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => reject(new Error("Cancelled"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+          // Observe failure even if all callers have already cancelled.
+          ready.finally(() => signal.removeEventListener("abort", abort)).then(resolve, reject);
+        });
+      } else {
+        await ready;
+      }
       return request("tools/call", { name, arguments: args }, signal);
     },
   };
