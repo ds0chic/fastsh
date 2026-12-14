@@ -4303,15 +4303,7 @@ impl ExternalWinCommand {
                 let forward = |out: ShellPipeWriter| {
                     let ctx = ctx.clone();
                     ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
-                        if ctx.stats.abort_flag.load(Ordering::Acquire) {
-                            return true;
-                        }
-                        // The child can exit before a downstream write stalls.
-                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                            ctx.request_abort(AbortReason::Timeout);
-                            return true;
-                        }
-                        false
+                        ctx.abort_before_start(None, deadline)
                     })
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.
@@ -4354,7 +4346,9 @@ impl ExternalWinCommand {
                 match res {
                     Ok(ext) => {
                         ctx.record_child(ext.reaped_helpers, ext.timed_out);
-                        let written = out_sink.finish().and(err_sink.finish());
+                        let written = ctx.finish_external_output(out_sink.finish(), deadline, || {
+                            err_sink.finish()
+                        });
                         if ctx.stats.abort_flag.load(Ordering::Acquire) {
                             return 124;
                         }
@@ -4619,6 +4613,23 @@ impl ExecCtx {
         };
         self.request_abort(reason);
         true
+    }
+
+    fn finish_external_output(
+        &self,
+        stdout: std::io::Result<()>,
+        deadline: Option<Instant>,
+        finish_stderr: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        // Don't start another write after abandoning a stalled stdout on stop.
+        // Ordinary errors still drain stderr; retain the first write failure.
+        if stdout.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+            && self.abort_before_start(None, deadline)
+        {
+            return stdout;
+        }
+        let stderr = finish_stderr();
+        stdout.and(stderr)
     }
 
     fn request_abort(&self, reason: AbortReason) {
@@ -5616,6 +5627,38 @@ pub(crate) fn dispatch_subcommand(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn stderr_only_skips_an_interrupted_stdout_with_a_real_stop() {
+        use std::io::ErrorKind::{Interrupted, StorageFull, WriteZero};
+
+        for (error, cancelled, expired, drain) in [
+            (None, false, false, true),
+            (Some(StorageFull), false, false, true),
+            (Some(Interrupted), false, false, true),
+            (Some(Interrupted), true, false, false),
+            (Some(Interrupted), false, true, false),
+        ] {
+            let ctx = ExecCtx {
+                stats: Arc::new(ExecStats::default()),
+                root: None,
+                abort_event: None,
+                allowed_read_files: Arc::new(Vec::new()),
+            };
+            if cancelled {
+                ctx.request_abort(AbortReason::Cancelled);
+            }
+            let stdout = error.map_or(Ok(()), |kind| Err(kind.into()));
+            let mut drained = false;
+            let result = ctx.finish_external_output(stdout, expired.then(Instant::now), || {
+                drained = true;
+                Err(WriteZero.into())
+            });
+            assert_eq!(drained, drain);
+            assert_eq!(result.unwrap_err().kind(), error.unwrap_or(WriteZero));
+            assert_eq!(ctx.stats.timed_out.load(Ordering::Acquire), expired);
+        }
+    }
 
     #[test]
     fn cancellation_drain_never_extends_the_original_watchdog() {
