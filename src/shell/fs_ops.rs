@@ -2604,31 +2604,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            let copy_res = copy_file_with_force(&src, &target, force, ctx);
-            if copy_res.is_ok() && preserve {
-                if let Ok(src_meta) = fs::metadata(&src) {
-                    if let Ok(mtime) = src_meta.modified() {
-                        #[cfg(windows)]
-                        if let Ok(tmeta) = fs::metadata(&target) {
-                            let tperms = tmeta.permissions();
-                            if tperms.readonly() {
-                                let _ = clear_readonly(&target, tperms);
-                            }
-                        }
-                        let file = File::options().write(true).open(&target);
-                        // An owner can set timestamps through a read-only file
-                        // descriptor on Unix. Do not chmod a shared inode.
-                        #[cfg(unix)]
-                        let file = file.or_else(|_| File::open(&target));
-                        if let Ok(f) = file {
-                            let _ = f.set_modified(mtime);
-                        }
-                    }
-                    #[cfg(windows)]
-                    let _ = fs::set_permissions(&target, src_meta.permissions());
-                }
-            }
-            copy_res
+            copy_file_with_force(&src, &target, force, preserve, ctx)
         };
         if res.is_ok() || recursive || !src_is_dir {
             workspace_cache::global().invalidate_file_mutation(&target, true);
@@ -2903,7 +2879,7 @@ fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Re
 }
 
 #[cfg(unix)]
-fn stage_unix_copy(src: &Path, target: &Path, ctx: &ExecCtx) -> io::Result<()> {
+fn stage_unix_copy(src: &Path, target: &Path, preserve: bool, ctx: &ExecCtx) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     check_transfer(ctx)?;
     let mut input = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(src)?;
@@ -2917,21 +2893,29 @@ fn stage_unix_copy(src: &Path, target: &Path, ctx: &ExecCtx) -> io::Result<()> {
     }
     staged.flush()?;
     check_transfer(ctx)?;
+    let file = staged.writer_mut()?.get_ref();
+    // A group-readable source can grant its new owner no read or write
+    // access. Apply -p via the existing handle before publishing that mode.
+    if preserve {
+        file.set_modified(meta.modified()?)?;
+    }
     let mode = meta.permissions().mode() & 0o777;
-    staged.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
     check_transfer(ctx)?;
     staged.commit()?;
     Ok(())
 }
 
-fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+fn copy_file_with_force(
+    src: &Path, target: &Path, force: bool, preserve: bool, ctx: &ExecCtx,
+) -> io::Result<()> {
     if let Some(meta) = check_copy_target(target)? {
         check_distinct_copy(src, target, &meta)?;
         // Even a privileged caller that can open a read-only file for writing
         // must replace that name instead of changing the other links.
         #[cfg(unix)]
         if force && meta.is_file() && meta.permissions().readonly() {
-            return stage_unix_copy(src, target, ctx);
+            return stage_unix_copy(src, target, preserve, ctx);
         }
     }
     check_transfer(ctx)?;
@@ -2944,11 +2928,40 @@ fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -
             }
             #[cfg(unix)]
             {
-                retry_replacement(target, e, || stage_unix_copy(src, target, ctx))
+                return retry_replacement(target, e, || stage_unix_copy(src, target, preserve, ctx));
             }
         }
         Err(e) => Err(e),
+    }?;
+    if preserve {
+        preserve_copy_metadata(src, target);
     }
+    Ok(())
+}
+
+// Best-effort -p on ordinary copies and Windows replacements. Unix staged
+// replacements have already applied this metadata before their rename.
+fn preserve_copy_metadata(src: &Path, target: &Path) {
+    let Ok(src_meta) = fs::metadata(src) else { return };
+    if let Ok(mtime) = src_meta.modified() {
+        #[cfg(windows)]
+        if let Ok(tmeta) = fs::metadata(target) {
+            let tperms = tmeta.permissions();
+            if tperms.readonly() {
+                let _ = clear_readonly(target, tperms);
+            }
+        }
+        let file = File::options().write(true).open(target);
+        // An owner can set timestamps through a read-only file descriptor
+        // on Unix. Do not chmod a shared inode.
+        #[cfg(unix)]
+        let file = file.or_else(|_| File::open(target));
+        if let Ok(f) = file {
+            let _ = f.set_modified(mtime);
+        }
+    }
+    #[cfg(windows)]
+    let _ = fs::set_permissions(target, src_meta.permissions());
 }
 
 impl ShellCommand for GuardedCpCommand {
@@ -2994,7 +3007,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io:
             copy_dir_recursive(&entry_path, &out_path, force, ctx)?;
         } else {
             check_recursive_roots(&entry_path, &out_path, root)?;
-            copy_file_with_force(&entry_path, &out_path, force, ctx)?;
+            copy_file_with_force(&entry_path, &out_path, force, false, ctx)?;
         }
     }
     Ok(())
