@@ -541,7 +541,7 @@ fn redirect_operator_end(bytes: &[u8], start: usize) -> usize {
 // simple command. None keeps the old native rewrite on uncertain input.
 fn has_explicit_search_mode(tail: &str, rg: bool) -> Option<bool> {
     const MAX_SCAN_BYTES: usize = 8192;
-    let end = tail.floor_char_boundary(tail.len().min(MAX_SCAN_BYTES));
+    let end = crate::output::floor_char_boundary(tail, MAX_SCAN_BYTES);
     let cmd = &tail[..end];
     let bytes = cmd.as_bytes();
     // The first operand can end with an unquoted Windows directory slash.
