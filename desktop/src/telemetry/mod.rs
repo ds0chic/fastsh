@@ -337,9 +337,16 @@ pub fn default_ledger_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_default_ledger_path;
+    use super::{latency_percentiles, windows_default_ledger_path};
     use std::env::VarError;
     use std::path::PathBuf;
+
+    #[test]
+    fn two_events_use_the_cli_latency_percentile_convention() {
+        let mut latencies = [100, 12];
+        assert_eq!(latency_percentiles(&mut latencies), (100, 100));
+        assert_eq!(latency_percentiles(&mut []), (0, 0));
+    }
 
     #[test]
     fn windows_default_ledger_keeps_nonblank_local_app_data_verbatim() {
@@ -456,6 +463,19 @@ fn client_default_preset(id: &str) -> Option<&'static str> {
 }
 
 /// Aggregates ledger events into a complete `DashboardSnapshot` using local time boundaries.
+fn latency_percentiles(latencies: &mut [u64]) -> (u64, u64) {
+    if latencies.is_empty() {
+        return (0, 0);
+    }
+    latencies.sort_unstable();
+    let median = latencies[latencies.len() / 2];
+    let p95_idx = (latencies.len() * 95)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(latencies.len() - 1);
+    (median, latencies[p95_idx].max(median))
+}
+
 pub fn aggregate_snapshot(
     all_events: &[MetricEvent],
     filter: &FilterSpec,
@@ -621,12 +641,7 @@ pub fn aggregate_snapshot(
     } else {
         1.0
     };
-    if !latencies.is_empty() {
-        latencies.sort_unstable();
-        totals.median_ms = latencies[latencies.len() / 2];
-        let p95_idx = ((latencies.len() - 1) * 95) / 100;
-        totals.p95_ms = latencies[p95_idx];
-    }
+    (totals.median_ms, totals.p95_ms) = latency_percentiles(&mut latencies);
 
     let mut by_client: Vec<ClientRow> = client_map
         .into_iter()
