@@ -1,0 +1,280 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::telemetry::{MetricEvent, now_unix_ms};
+
+/// Result of polling `metrics.jsonl` for changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollOutcome {
+    Unchanged,
+    Appended(usize),
+    Reloaded,
+}
+
+/// Incremental byte-offset tailer for `metrics.jsonl` with safe reset on truncation/rewrite.
+pub struct LedgerReader {
+    path: PathBuf,
+    last_offset: u64,
+    last_len: Option<u64>,
+    last_mod: Option<SystemTime>,
+    cached: Vec<MetricEvent>,
+}
+
+impl LedgerReader {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_offset: 0,
+            last_len: None,
+            last_mod: None,
+            cached: Vec::new(),
+        }
+    }
+
+    pub fn events(&self) -> &[MetricEvent] {
+        &self.cached
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("metrics.jsonl")
+            .to_owned()
+    }
+
+    /// Reads newly appended complete JSONL lines since `last_offset`, resetting if truncated/rewritten.
+    pub fn poll(&mut self) -> PollOutcome {
+        let Ok(mut file) = File::open(&self.path) else {
+            return PollOutcome::Unchanged;
+        };
+        let Ok(meta) = file.metadata() else {
+            return PollOutcome::Unchanged;
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if self.last_len == Some(len) && self.last_mod == modified && self.last_offset == len {
+            return PollOutcome::Unchanged;
+        }
+
+        let same_len_rewritten = self.last_len == Some(len) && self.last_mod != modified;
+        let reset = len < self.last_offset || same_len_rewritten;
+        if reset {
+            self.cached.clear();
+            self.last_offset = 0;
+        }
+
+        if file.seek(SeekFrom::Start(self.last_offset)).is_err() {
+            return PollOutcome::Unchanged;
+        }
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::with_capacity(512);
+        let mut added = 0usize;
+
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let has_newline = buf.ends_with(b"\n");
+            let mut slice = buf.as_slice();
+            if self.last_offset == 0 && slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                slice = &slice[3..];
+            }
+            let trimmed = trim_ascii_bytes(slice);
+            if has_newline {
+                self.last_offset += n as u64;
+                if !trimmed.is_empty()
+                    && let Ok(ev) = serde_json::from_slice::<MetricEvent>(trimmed)
+                {
+                    self.cached.push(ev);
+                    added += 1;
+                }
+            } else if !trimmed.is_empty()
+                && let Ok(ev) = serde_json::from_slice::<MetricEvent>(trimmed)
+            {
+                self.cached.push(ev);
+                added += 1;
+                self.last_offset += n as u64;
+            } else {
+                // Incomplete trailing line (or split UTF-8 bytes) — hold offset until `\n` flushes.
+                break;
+            }
+        }
+
+        self.last_len = Some(len);
+        self.last_mod = modified;
+
+        if reset {
+            PollOutcome::Reloaded
+        } else if added > 0 {
+            PollOutcome::Appended(added)
+        } else {
+            PollOutcome::Unchanged
+        }
+    }
+
+    /// Clears cache and forces a full re-read from byte 0.
+    pub fn force_reload(&mut self) -> PollOutcome {
+        self.cached.clear();
+        self.last_offset = 0;
+        self.last_len = None;
+        self.last_mod = None;
+        self.poll();
+        PollOutcome::Reloaded
+    }
+
+    /// Same marker file fastsh writes: `<ledger>.alerts-cleared`.
+    pub fn alerts_cleared_path(&self) -> PathBuf {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("metrics.jsonl");
+        self.path.with_file_name(format!("{name}.alerts-cleared"))
+    }
+
+    pub fn read_alerts_cleared_ms(&self) -> u64 {
+        fs::read_to_string(self.alerts_cleared_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn clear_alerts_now(&self) -> std::io::Result<u64> {
+        let ts = now_unix_ms();
+        let path = self.alerts_cleared_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = fs::File::create(path)?;
+        writeln!(f, "{ts}")?;
+        Ok(ts)
+    }
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+
+    use super::*;
+    use crate::telemetry::ExternalSummary;
+
+    fn mk_line(ts: u64, proj: &str) -> String {
+        let ev = MetricEvent {
+            v: 1,
+            ts,
+            client: "antigravity".to_owned(),
+            project: proj.to_owned(),
+            tool: "run".to_owned(),
+            ops: vec!["rg".to_owned()],
+            op_sig: "deadbeef".to_owned(),
+            jobs: 1,
+            builtin: 1,
+            external: 0,
+            failed: 0,
+            timed_out: 0,
+            reaped: 0,
+            dag: false,
+            web_hits: 0,
+            web_cached: 0,
+            effective_raw_b: 1000,
+            web_raw_b: 0,
+            sent_b: 200,
+            spilled: false,
+            host_spill_risk: false,
+            ms: 10,
+            slowest_ms: 10,
+            slowest_op: None,
+            ext: ExternalSummary::default(),
+        };
+        serde_json::to_string(&ev).unwrap()
+    }
+
+    #[test]
+    #[ignore = "uses a synthetic ledger emitted by the packaged CLI in CI"]
+    fn reads_packaged_cli_ledger() {
+        let path = std::env::var_os("FASTSH_DESKTOP_CLI_FIXTURE")
+            .expect("CI must provide the packaged CLI's temporary ledger");
+        let mut reader = LedgerReader::new(PathBuf::from(path));
+        assert_eq!(reader.poll(), PollOutcome::Appended(1));
+        let [event] = reader.events() else {
+            panic!("expected exactly one event from the synthetic CLI command");
+        };
+        assert_eq!(event.v, 1);
+        assert_eq!(event.tool, "cli");
+        assert_eq!(event.client, "cli");
+        assert_eq!(event.jobs, 1);
+        assert_eq!(event.failed, 0);
+        assert!(!event.spilled);
+        assert!(event.sent_b > 0);
+        assert_eq!(reader.poll(), PollOutcome::Unchanged);
+    }
+
+    #[test]
+    fn incremental_tail_holds_partial_line_and_resets_on_truncate() {
+        let dir = std::env::temp_dir().join(format!("fastsh_tail_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let l1 = mk_line(1000, "项目A");
+        let l2 = mk_line(2000, "项目B");
+        // UTF-8 BOM + CRLF + incomplete trailing line
+        let mut initial = vec![0xEF, 0xBB, 0xBF];
+        initial.extend_from_slice(format!("{l1}\r\n{{\"v\":1,\"ts\":2").as_bytes());
+        fs::write(&path, &initial).unwrap();
+
+        let mut reader = LedgerReader::new(path.clone());
+        assert_eq!(reader.poll(), PollOutcome::Appended(1));
+        assert_eq!(reader.events().len(), 1);
+        assert_eq!(reader.events()[0].project, "项目A");
+
+        // Append rest of line 2 after truncating partial bytes? Rewrite cleanly as append:
+        let rest_start = format!("{l1}\r\n{l2}\r\n").into_bytes();
+        let mut full = vec![0xEF, 0xBB, 0xBF];
+        full.extend_from_slice(&rest_start);
+        fs::write(&path, &full).unwrap();
+        assert_eq!(reader.poll(), PollOutcome::Appended(1));
+        assert_eq!(reader.events().len(), 2);
+        assert_eq!(reader.events()[1].project, "项目B");
+
+        // Truncate/shrink resets cached events
+        fs::write(&path, format!("{}\n", mk_line(3000, "新项目"))).unwrap();
+        assert_eq!(reader.poll(), PollOutcome::Reloaded);
+        assert_eq!(reader.events().len(), 1);
+        assert_eq!(reader.events()[0].project, "新项目");
+
+        // Force reload preserves events
+        let _ = OpenOptions::new().read(true).open(&path);
+        assert_eq!(reader.force_reload(), PollOutcome::Reloaded);
+        assert_eq!(reader.events().len(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

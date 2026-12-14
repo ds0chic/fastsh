@@ -5,6 +5,7 @@ on:
     branches: [main, port/fastsh-unix-next, release/fastsh-1.5.0]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

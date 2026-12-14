@@ -1,6 +1,8 @@
 # fastsh
 
-**[Download fastsh v1.5.5](https://github.com/ds0chic/fastsh/releases/tag/v1.5.5)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
+**[Download fastsh v1.5.6](https://github.com/ds0chic/fastsh/releases/tag/v1.5.6)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
+
+**Windows x86_64 desktop dashboard:** The same release includes a separate portable telemetry viewer, not a replacement for the CLI or MCP server. See the [desktop guide](desktop/README.md).
 
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 

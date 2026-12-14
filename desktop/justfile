@@ -1,0 +1,19 @@
+set shell := ["powershell.exe", "-NoProfile", "-Command"]
+
+check:
+    cargo check --all-targets
+
+clippy:
+    cargo clippy --all-targets -- -D warnings
+
+test:
+    cargo nextest run
+
+audit:
+    ohmyrust audit --cwd .
+
+release:
+    cargo build --release
+
+run:
+    cargo run --release

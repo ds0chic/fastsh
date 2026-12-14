@@ -1,0 +1,110 @@
+name: Native Windows CLI packages
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows ${{ matrix.name }} Standalone
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: amd64
+            asset: fastsh-windows-x86_64.exe
+          - name: ARM64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+            asset: fastsh-windows-arm64.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Run Clippy (zero warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release asset, THIRD_PARTY_LICENSES & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $asset = '${{ matrix.asset }}'
+          $target = '${{ matrix.target }}'
+          Copy-Item target\release\fastsh.exe "dist\$asset"
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Get-Location).Path "dist\SHA256SUMS-${{ matrix.arch }}.txt"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $asset`n", $utf8NoBom)
+          Get-Content $shaPath
+
+          $meta = cargo metadata --filter-platform $target --format-version 1 --locked | ConvertFrom-Json
+          $deps = $meta.packages | Where-Object { $_.name -ne 'fastsh' } | Sort-Object name
+          $licLines = @()
+          foreach ($p in $deps) {
+            $lic = if ($p.license) { $p.license } elseif ($p.license_file) { "see $($p.license_file)" } else { "unspecified" }
+            $repo = if ($p.repository) { " - $($p.repository)" } else { "" }
+            $licLines += "$($p.name) $($p.version) | $lic$repo"
+          }
+          $licPath = Join-Path (Get-Location).Path "dist\THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt"
+          [System.IO.File]::WriteAllText($licPath, (($licLines -join "`n") + "`n"), $utf8NoBom)
+
+      - name: Verify release binary, SHA256SUMS, tag & live MCP
+        shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $argsList = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', 'scripts/verify-release.ps1',
+            '-ExePath', 'dist\${{ matrix.asset }}',
+            '-ShaSumsPath', 'dist\SHA256SUMS-${{ matrix.arch }}.txt',
+            '-ExpectedArch', '${{ matrix.arch }}'
+          )
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
+          } elseif ($env:GITHUB_REF -eq 'refs/heads/release/fastsh-1.5.0') {
+            $argsList += @('-CheckTag', 'v1.5.0')
+          } elseif ($env:GITHUB_REF -eq 'refs/heads/release/fastsh-1.5.6') {
+            $argsList += @('-CheckTag', 'v1.5.6')
+          }
+          & pwsh @argsList
+          if ($LASTEXITCODE -ne 0) { throw "verify-release.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastsh-windows-${{ matrix.arch }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+            dist/THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt
+          if-no-files-found: error
