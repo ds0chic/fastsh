@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::ChartKind;
 use crate::i18n::Lang;
-use crate::telemetry::{SavingsParams, TimeWindow, default_ledger_path};
+use crate::telemetry::{SavingsParams, TimeWindow, desktop_data_dir};
 use crate::theme::ThemeVariant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ impl Default for UserPrefs {
 }
 
 pub fn default_prefs_path() -> PathBuf {
-    default_ledger_path().with_file_name("desktop-prefs.json")
+    desktop_data_dir().join("desktop-prefs.json")
 }
 
 fn clean_clamp(v: f64, default: f64, min: f64, max: f64) -> f64 {

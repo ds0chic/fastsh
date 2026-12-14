@@ -296,19 +296,81 @@ pub struct DashboardSnapshot {
     pub recent_failures: Vec<usize>,
 }
 
-/// Resolves the default `metrics.jsonl` path on Windows/Unix.
-pub fn default_ledger_path() -> PathBuf {
+/// Preserve the desktop's existing data directory for its own preferences.
+pub(crate) fn desktop_data_dir() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("fastsh").join("metrics.jsonl");
+        return PathBuf::from(local).join("fastsh");
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
+            .join("fastsh");
+    }
+    PathBuf::new()
+}
+
+#[cfg(any(windows, test))]
+fn windows_default_ledger_path(
+    local_app_data: Result<String, std::env::VarError>,
+    temp_dir: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    local_app_data
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(temp_dir)
+        .join("fastsh")
+        .join("metrics.jsonl")
+}
+
+/// On Windows, use the same default ledger as the CLI.
+pub fn default_ledger_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_default_ledger_path(std::env::var("LOCALAPPDATA"), std::env::temp_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        desktop_data_dir().join("metrics.jsonl")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_default_ledger_path;
+    use std::env::VarError;
+    use std::path::PathBuf;
+
+    #[test]
+    fn windows_default_ledger_keeps_nonblank_local_app_data_verbatim() {
+        let home = "  nonblank profile  ";
+        let path = windows_default_ledger_path(Ok(home.into()), || {
+            panic!("a nonblank local app directory should not use the temp directory")
+        });
+        assert_eq!(
+            path,
+            PathBuf::from(home).join("fastsh").join("metrics.jsonl")
+        );
+    }
+
+    #[test]
+    fn windows_default_ledger_uses_temp_without_valid_local_app_data() {
+        let expected = PathBuf::from("fixture-temp")
             .join("fastsh")
             .join("metrics.jsonl");
+        for value in [
+            Ok(String::new()),
+            Ok(" \t ".into()),
+            Err(VarError::NotPresent),
+            Err(VarError::NotUnicode("fixture".into())),
+        ] {
+            assert_eq!(
+                windows_default_ledger_path(value, || PathBuf::from("fixture-temp")),
+                expected
+            );
+        }
     }
-    PathBuf::from("metrics.jsonl")
 }
 
 /// Returns current Unix epoch time in milliseconds.
