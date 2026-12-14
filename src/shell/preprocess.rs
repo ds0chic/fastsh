@@ -6,7 +6,7 @@ use deno_task_shell::parser::{
     self, CommandInner, IoFile, PipelineInner, Sequence, SequentialList, WordPart,
 };
 
-use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::args::{ArgType, FlagSpec, ParseOptions, PosixArgParser};
 
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
@@ -14,6 +14,7 @@ use super::fence::{
     normalize_windows_path, resolve_arg_path, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
+use super::search::{GREP_FLAGS, RG_FLAGS};
 
 pub(super) type FetchPipeSpec = (Vec<String>, bool, Option<usize>);
 pub(super) const DYN_EXEC_INTERNAL: &str = "__fastsh_dyn_exec";
@@ -159,8 +160,7 @@ enum PathRewrite {
 }
 
 fn grep_value_flag(rg: bool, ch: char) -> bool {
-    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd')
-        || (rg && matches!(ch, 'E' | 'M'))
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'M' | 'd') || (rg && ch == 'E')
 }
 
 // Find an attached pattern/program after a short flag, distinguishing it
@@ -456,13 +456,43 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
     }
 }
 
-fn scan_word_preview(cmd: &str, start: usize) -> &str {
+fn native_word_prefix(bytes: &[u8]) -> bool {
+    matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        || match_unc_start(bytes, 0, false)
+}
+
+fn may_be_path(word: &str) -> bool {
+    let bytes = word.trim_start_matches('"').as_bytes();
+    native_word_prefix(bytes)
+        || matches!(bytes, [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic())
+        || bytes.starts_with(b"/dev/null")
+}
+
+fn scan_word_preview(cmd: &str, start: usize, lookahead: bool) -> Option<&str> {
     let bytes = cmd.as_bytes();
+    let bare_native = lookahead && native_word_prefix(&bytes[start..]);
     let mut i = start;
     let mut in_sq = false;
     let mut in_dq = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if lookahead && !in_sq {
+            if bytes[i..].starts_with(b"$((") {
+                i = find_arith_close(cmd, i)?;
+                continue;
+            }
+            if bytes[i..].starts_with(b"$(") {
+                i = find_cmd_subst_close(cmd, i + 1)?;
+                continue;
+            }
+            if bytes[i..].starts_with(b"${") {
+                i = find_param_close(cmd, i, in_dq)?;
+                continue;
+            }
+            if b == b'`' {
+                return None;
+            }
+        }
         if in_sq {
             if b == b'\'' {
                 in_sq = false;
@@ -483,7 +513,7 @@ fn scan_word_preview(cmd: &str, start: usize) -> &str {
         } else if b == b'"' {
             in_dq = true;
             i += 1;
-        } else if b == b'\\' && i + 1 < bytes.len() {
+        } else if b == b'\\' && !bare_native && i + 1 < bytes.len() {
             i += 2;
         } else if is_shell_op_byte(b) {
             break;
@@ -491,7 +521,81 @@ fn scan_word_preview(cmd: &str, start: usize) -> &str {
             i += 1;
         }
     }
-    &cmd[start..i]
+    if lookahead && (in_sq || in_dq) { None } else { Some(&cmd[start..i]) }
+}
+
+fn redirect_operator_end(bytes: &[u8], start: usize) -> usize {
+    let b = bytes[start];
+    let mut end = start + 1;
+    if bytes.get(end).is_some_and(|&next| next == b || next == b'&') {
+        end += 1;
+        if b == b'<' && bytes.get(end) == Some(&b'<') {
+            end += 1;
+        }
+    }
+    end
+}
+
+// Search flags can follow an otherwise ambiguous first positional. Use the
+// existing word scanner and option definitions, and only look ahead in this
+// simple command. None keeps the old native rewrite on uncertain input.
+fn has_explicit_search_mode(tail: &str, rg: bool) -> Option<bool> {
+    const MAX_SCAN_BYTES: usize = 8192;
+    let end = tail.floor_char_boundary(tail.len().min(MAX_SCAN_BYTES));
+    let cmd = &tail[..end];
+    let bytes = cmd.as_bytes();
+    // The first operand can end with an unquoted Windows directory slash.
+    let mut pos = scan_word_preview(cmd, 0, true)?.len();
+    let flags = if rg { RG_FLAGS } else { GREP_FLAGS };
+    let takes_value = |spec: &FlagSpec| !matches!(spec.arg_type, ArgType::Flag | ArgType::OptStr);
+    let mut option_value = false;
+    let mut redirect_target = false;
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b' ' | b'\t' | b'\r' => { pos += 1; continue; }
+            b'\n' | b'|' | b'&' | b';' | b'(' | b')' | b'#' => return Some(false),
+            b'>' | b'<' => {
+                pos = redirect_operator_end(bytes, pos);
+                redirect_target = true;
+                continue;
+            }
+            _ => {}
+        }
+        let raw = scan_word_preview(cmd, pos, true)?;
+        pos += raw.len();
+        if redirect_target {
+            redirect_target = false;
+            continue;
+        }
+        if option_value {
+            option_value = false;
+            continue;
+        }
+        let word = unquote_simple_word(raw);
+        if word == "--" {
+            return Some(false);
+        }
+        if let Some(body) = word.strip_prefix("--") {
+            let (name, attached) = body.split_once('=').map_or((body, false), |(name, _)| (name, true));
+            if matches!(name, "regexp" | "file" | "files") {
+                return Some(true);
+            }
+            let spec = flags.iter().find(|s| s.long == Some(name) || s.long_aliases.contains(&name))?;
+            option_value = !attached && takes_value(spec);
+        } else if let Some(group) = word.strip_prefix('-') {
+            for (i, flag) in group.char_indices() {
+                if matches!(flag, 'e' | 'f') {
+                    return Some(true);
+                }
+                let spec = flags.iter().find(|s| s.short == Some(flag))?;
+                if takes_value(spec) {
+                    option_value = i + flag.len_utf8() == group.len();
+                    break;
+                }
+            }
+        }
+    }
+    (end == tail.len()).then_some(false)
 }
 
 fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut String) -> usize {
@@ -615,22 +719,30 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                 continue;
             }
             if matches!(b, b'>' | b'<') {
-                out.push(b as char);
-                i += 1;
-                if i < bytes.len() && (bytes[i] == b || bytes[i] == b'&') {
-                    out.push(bytes[i] as char);
-                    i += 1;
-                    if b == b'<' && i < bytes.len() && bytes[i] == b'<' {
-                        out.push('<');
-                        i += 1;
-                    }
-                }
+                let end = redirect_operator_end(bytes, i);
+                out.push_str(&cmd[i..end]);
+                i = end;
                 state.expect_redirect_target = true;
                 continue;
             }
 
-            let preview = scan_word_preview(cmd, i);
+            let preview = scan_word_preview(cmd, i, false).unwrap_or_default();
             path_policy = path_rewrite(&state, preview);
+            if cfg!(windows) && path_policy == PathRewrite::Literal && may_be_path(preview) {
+                if let CmdRole::Grep {
+                    rg,
+                    need_pat: true,
+                    next_arg: GrepNextArg::None,
+                    end_of_opts: false,
+                } = state.role
+                {
+                    path_policy = match has_explicit_search_mode(&cmd[i..], rg) {
+                        Some(true) => PathRewrite::Normal,
+                        Some(false) => PathRewrite::Literal,
+                        None => PathRewrite::NativeOnly,
+                    };
+                }
+            }
             word_start = Some(i);
         }
 

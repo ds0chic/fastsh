@@ -291,20 +291,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn late_search_modes_and_grouped_flags_do_not_hide_native_file_operands() {
+        for (input, windows) in [
+            (r"rg c:\work\ --files", "rg C:/work/ --files"),
+            (r"rg c:\work\ -e same", "rg C:/work/ -e same"),
+            (r"grep c:\work\ -Ee same", "grep C:/work/ -Ee same"),
+            (r#"grep -M 128 "s:\d+" c:\work\data.txt"#, r#"grep -M 128 "s:\d+" C:/work/data.txt"#),
+            (r#"rg "c:\work\data.txt" --regexp=same"#, r#"rg "C:/work/data.txt" --regexp=same"#),
+            (r#"rg "c:\work\data.txt" -g "*.txt" -ne same > c:\out.txt"#,
+             r#"rg "C:/work/data.txt" -g "*.txt" -ne same > C:/out.txt"#),
+            (r#"rg "s:\d+" -g --files c:\work"#, r#"rg "s:\d+" -g --files C:/work"#),
+            (r#"rg "s:\d+" -- -e c:\work"#, r#"rg "s:\d+" -- -e C:/work"#),
+            (r#"rg "s:\d+" > --files c:\work"#, r#"rg "s:\d+" > --files C:/work"#),
+            (r#"rg "s:\d+" c:\work | echo --files"#, r#"rg "s:\d+" C:/work | echo --files"#),
+            (r#"rg "s:\d+" "$(printf -- '--files').txt""#,
+             r#"rg "s:\d+" "$(printf -- '--files').txt""#),
+        ] {
+            assert_path_preprocessing(input, windows);
+        }
+    }
+
     #[tokio::test]
     async fn rg_preserves_named_literal_backslashes_through_run() {
         let dir = std::env::temp_dir().join(format!("fastsh_rg_literal_{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("data file.txt");
         fs::write(&path, "s:42\ns:apple\n").unwrap();
-        let cmd = format!(r#"rg --regexp="s:\d+" "{}""#, path.display());
+        let cmd = format!(r#"rg -N --regexp="s:\d+" "{}""#, path.display());
         let result = run_command(&cmd, None, None).await;
+        let display = dir.to_string_lossy();
+        let root_arg = if cfg!(windows) && !display.chars().any(char::is_whitespace) {
+            format!(r"{display}\")
+        } else {
+            format!(r#""{display}""#)
+        };
+        let mut late = Vec::new();
+        for (verb, flags, expected) in [
+            ("rg", "--files", "data file.txt"),
+            ("rg", "-e s:42", "s:42"),
+            ("grep", "-Ee s:42", "s:42"),
+        ] {
+            late.push((
+                run_command(&format!("{verb} {root_arg} {flags}"), Some(&display), None).await,
+                expected,
+            ));
+        }
         workspace_cache::global().unwatch_root(&dir);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
         let out = result.unwrap();
         assert_eq!(out.exit_code, 0, "{}", out.stderr);
         assert_eq!(out.stdout.trim_end(), "s:42");
+        for (result, expected) in late {
+            let out = result.unwrap();
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert!(out.stdout.contains(expected), "{}", out.stdout);
+        }
     }
 
     #[test]
