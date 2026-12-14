@@ -10,10 +10,11 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
       RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Check out the exact upstream v1.4.3 source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -27,7 +28,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ds0chic/fastsh
-          ref: bcbd14ae49fbe7a44e2d721e0abb33888d59417f
+          ref: b2e0864e1a56506b6e284d768280441d6ab018f3
           path: B
           persist-credentials: false
 
@@ -47,14 +48,14 @@ jobs:
           Write-Host $rustc; Write-Host $cargo
           $pair = @(
             @{ name = 'A'; repo = 'QwinkleTee/fastsh'; sha = '768c27c4c48845333852ad8a34e519568f15d468'; binary = 'A-upstream.exe' },
-            @{ name = 'B'; repo = 'ds0chic/fastsh'; sha = 'bcbd14ae49fbe7a44e2d721e0abb33888d59417f'; binary = 'B-pr132.exe' }
+            @{ name = 'B'; repo = 'ds0chic/fastsh'; sha = 'b2e0864e1a56506b6e284d768280441d6ab018f3'; binary = 'B-pr132.exe' }
           )
           $out = Join-Path $env:RUNNER_TEMP 'fastsh-pr132-pair'
           New-Item -Path $out -ItemType Directory | Out-Null
+          $targetDir = Join-Path $env:RUNNER_TEMP 'fastsh-benchmark-cargo-target'
           $rows = @()
           foreach ($source in $pair) {
             $root = Join-Path $env:GITHUB_WORKSPACE $source.name
-            $targetDir = Join-Path $env:RUNNER_TEMP ('fastsh-target-' + $source.name)
             Push-Location -LiteralPath $root
             try {
               if ((git rev-parse HEAD) -ne $source.sha -or $LASTEXITCODE) { throw 'Source SHA mismatch' }
@@ -84,8 +85,21 @@ jobs:
               size_bytes = $bytes.Length; version = $version; pe_machine = 'AMD64'
               cargo_lock_sha256 = $lock; cargo_config_sha256 = $cfg
             }
+            if ($source.name -eq 'A') {
+              # Release incremental is off. Clean the app package before changing
+              # checkouts; retain only reusable Cargo dependency artifacts.
+              Push-Location -LiteralPath $root
+              try {
+                rustup run $toolchain cargo clean --package fastsh --release --locked --target $target --target-dir $targetDir
+                if ($LASTEXITCODE) { throw 'Could not separate the A and B package outputs' }
+              } finally { Pop-Location }
+              if (Test-Path -LiteralPath (Join-Path $targetDir "$target/release/fastsh.exe")) {
+                throw 'Upstream executable must be absent before building B'
+              }
+            }
           }
           if ($rows[0].cargo_config_sha256 -ne $rows[1].cargo_config_sha256) { throw 'Windows target flags differ' }
+          if ($rows[0].sha256 -eq $rows[1].sha256) { throw 'A and B executables unexpectedly have the same digest' }
           $manifest = [ordered]@{
             format = 1; github_run_id = $env:GITHUB_RUN_ID; github_run_attempt = $env:GITHUB_RUN_ATTEMPT
             workflow_sha = $env:GITHUB_SHA; runner_image = $env:ImageOS; runner_image_version = $env:ImageVersion
@@ -105,3 +119,13 @@ jobs:
           path: ${{ runner.temp }}/fastsh-pr132-pair/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Verify the Windows installer/updater compatibility bridge
+        shell: pwsh
+        working-directory: B
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne 'b2e0864e1a56506b6e284d768280441d6ab018f3' -or $LASTEXITCODE) { throw 'Wrong compatibility-test checkout' }
+          $targetDir = Join-Path $env:RUNNER_TEMP 'fastsh-benchmark-cargo-target'
+          rustup run $env:RUST_TOOLCHAIN cargo test --release --locked --target $env:RUST_TARGET --target-dir $targetDir --bin fastsh update::tests::
+          if ($LASTEXITCODE) { throw 'Focused Windows installer/updater tests failed' }
