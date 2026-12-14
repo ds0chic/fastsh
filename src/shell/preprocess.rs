@@ -56,7 +56,7 @@ enum CmdRole {
     ExpectCmd { env_wrapper: bool },
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
-    Grep { need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    Grep { rg: bool, need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
     LiteralArgs,
     Other,
 }
@@ -150,40 +150,72 @@ fn unquote_simple_word(token: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bool {
-    if state.expect_redirect_target {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PathRewrite {
+    #[default]
+    Normal,
+    NativeOnly,
+    Literal,
+}
+
+fn grep_value_flag(rg: bool, ch: char) -> bool {
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd')
+        || (rg && matches!(ch, 'E' | 'M'))
+}
+
+// Find an attached pattern/program after a short flag, distinguishing it
+// from a value consumed by an earlier option in the same short-flag group.
+fn has_attached_program(word: &str, program_flag: char, takes_value: impl Fn(char) -> bool) -> bool {
+    let Some(flags) = word.strip_prefix('-').filter(|w| !w.starts_with('-')) else {
         return false;
+    };
+    for (i, flag) in flags.char_indices() {
+        if flag == program_flag {
+            return i + flag.len_utf8() < flags.len();
+        }
+        if takes_value(flag) {
+            break;
+        }
     }
-    let is_opt = word_preview.is_some_and(|w| w.starts_with('-') && w != "-" && w != "--");
-    match state.role {
+    false
+}
+
+fn path_rewrite(state: &LexState, word: &str) -> PathRewrite {
+    if state.expect_redirect_target {
+        return PathRewrite::Normal;
+    }
+    let is_opt = word.starts_with('-') && word != "-" && word != "--";
+    let literal = match state.role {
         CmdRole::Sed { need_script, next_arg, end_of_opts, .. } => {
-            if next_arg == SedNextArg::Script {
-                true
-            } else if next_arg == SedNextArg::File {
-                false
-            } else {
-                need_script && (end_of_opts || !is_opt)
+            match next_arg {
+                SedNextArg::Script => true,
+                SedNextArg::File => false,
+                SedNextArg::None => {
+                    (need_script && (end_of_opts || !is_opt))
+                        || (!end_of_opts && (word.starts_with("--expression=")
+                            || has_attached_program(word, 'e', |ch| matches!(ch, 'f' | 'i'))))
+                }
             }
         }
         CmdRole::Awk { need_prog, next_arg, end_of_opts } => {
-            if next_arg != AwkNextArg::None {
-                false
-            } else {
-                need_prog && (end_of_opts || !is_opt)
+            next_arg == AwkNextArg::None && need_prog && (end_of_opts || !is_opt)
+        }
+        CmdRole::Grep { rg, need_pat, next_arg, end_of_opts } => {
+            match next_arg {
+                GrepNextArg::Pattern => true,
+                GrepNextArg::OtherArg => false,
+                GrepNextArg::None => {
+                    (need_pat && (end_of_opts || !is_opt))
+                        || (!end_of_opts && (word.starts_with("--regexp=")
+                            || has_attached_program(word, 'e', |ch| ch == 'f' || grep_value_flag(rg, ch))))
+                }
             }
         }
-        CmdRole::Grep { need_pat, next_arg, end_of_opts } => {
-            if next_arg == GrepNextArg::Pattern {
-                true
-            } else if next_arg == GrepNextArg::OtherArg {
-                false
-            } else {
-                need_pat && (end_of_opts || !is_opt)
-            }
-        }
-        CmdRole::LiteralArgs => true,
+        // Preserve how these commands have always handled native paths.
+        CmdRole::LiteralArgs => return PathRewrite::NativeOnly,
         _ => false,
-    }
+    };
+    if literal { PathRewrite::Literal } else { PathRewrite::Normal }
 }
 
 fn advance_lex_state(state: &mut LexState, raw_word: &str) {
@@ -228,6 +260,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     end_of_opts: false,
                 },
                 "rg" | "grep" => CmdRole::Grep {
+                    rg: base == "rg",
                     need_pat: true,
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
@@ -357,6 +390,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             *need_prog = false;
         }
         CmdRole::Grep {
+            rg,
             need_pat,
             next_arg,
             end_of_opts,
@@ -386,7 +420,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                 } else if matches!(
                     word,
                     "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
-                        | "--before-context" | "--context" | "--max-count" | "--max-depth"
+                        | "--before-context" | "--context" | "--max-count" | "--max-depth" | "--max-columns"
                 ) {
                     *next_arg = GrepNextArg::OtherArg;
                 }
@@ -407,7 +441,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                         }
                         *need_pat = false;
                         break;
-                    } else if matches!(ch, 'g' | 't' | 'T' | 'E' | 'A' | 'B' | 'C' | 'm' | 'd') {
+                    } else if grep_value_flag(*rg, ch) {
                         if idx + 1 == rest.len() {
                             *next_arg = GrepNextArg::OtherArg;
                         }
@@ -529,9 +563,9 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(cmd.len() + 8);
     let mut i = 0usize;
     let mut state = LexState::default();
-    let mut state_stack: Vec<LexState> = Vec::new();
+    let mut state_stack = Vec::new();
     let mut word_start: Option<usize> = None;
-    let mut suppress_msys = false;
+    let mut path_policy = PathRewrite::Normal;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -570,14 +604,14 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
             if b == b'(' {
                 out.push('(');
                 i += 1;
-                state_stack.push(state);
+                state_stack.push((state, None, PathRewrite::Normal));
                 state = LexState::default();
                 continue;
             }
             if b == b')' {
                 out.push(')');
                 i += 1;
-                state = state_stack.pop().unwrap_or_default();
+                (state, word_start, path_policy) = state_stack.pop().unwrap_or_default();
                 continue;
             }
             if matches!(b, b'>' | b'<') {
@@ -596,7 +630,7 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
             }
 
             let preview = scan_word_preview(cmd, i);
-            suppress_msys = should_suppress_msys_path(&state, Some(preview));
+            path_policy = path_rewrite(&state, preview);
             word_start = Some(i);
         }
 
@@ -605,7 +639,7 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
             if let Some(ws) = word_start.take() {
                 advance_lex_state(&mut state, &cmd[ws..i]);
             }
-            suppress_msys = false;
+            path_policy = PathRewrite::Normal;
             continue;
         }
 
@@ -631,12 +665,9 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
         if bytes[i..].starts_with(b"$(") {
             out.push_str("$(");
             i += 2;
-            if let Some(ws) = word_start.take() {
-                let _ = ws;
-            }
-            state_stack.push(state);
+            state_stack.push((state, word_start.take(), path_policy));
             state = LexState::default();
-            suppress_msys = false;
+            path_policy = PathRewrite::Normal;
             continue;
         }
 
@@ -692,13 +723,13 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                 let at_dq_boundary = bytes[i - 1] == b'"'
                     || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
 
-                if cfg!(windows) && at_dq_boundary && match_unc_start(bytes, i, true) {
+                if cfg!(windows) && path_policy != PathRewrite::Literal && at_dq_boundary && match_unc_start(bytes, i, true) {
                     out.push_str("//");
                     i = rewrite_windows_path_segment(cmd, i + 2, true, &mut out);
                     continue;
                 }
 
-                if cfg!(windows) && at_dq_boundary
+                if cfg!(windows) && path_policy != PathRewrite::Literal && at_dq_boundary
                     && bytes[i].is_ascii_alphabetic()
                     && i + 2 < bytes.len()
                     && bytes[i + 1] == b':'
@@ -712,7 +743,7 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                     continue;
                 }
 
-                if cfg!(windows) && matches!(bytes[i - 1], b'"' | b'=') && !suppress_msys {
+                if cfg!(windows) && matches!(bytes[i - 1], b'"' | b'=') && path_policy == PathRewrite::Normal {
                     if bytes[i..].starts_with(b"/dev/null") {
                         let after = bytes.get(i + 9).copied();
                         if matches!(after, None | Some(b'"' | b' ' | b'\t' | b'\n' | b'\r')) {
@@ -769,13 +800,13 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                 b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'>' | b'<' | b'(' | b';' | b',' | b'|' | b'&'
             );
 
-        if cfg!(windows) && at_boundary && match_unc_start(bytes, i, false) {
+        if cfg!(windows) && path_policy != PathRewrite::Literal && at_boundary && match_unc_start(bytes, i, false) {
             out.push_str("//");
             i = rewrite_windows_path_segment(cmd, i + 2, false, &mut out);
             continue;
         }
 
-        if cfg!(windows) && at_boundary && !suppress_msys && bytes[i..].starts_with(b"/dev/null") {
+        if cfg!(windows) && at_boundary && path_policy == PathRewrite::Normal && bytes[i..].starts_with(b"/dev/null") {
             let after = bytes.get(i + 9).copied();
             if after.is_none()
                 || matches!(
@@ -790,7 +821,7 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
         }
 
         if cfg!(windows) && at_boundary
-            && !suppress_msys
+            && path_policy == PathRewrite::Normal
             && b == b'/'
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_alphabetic()
@@ -805,7 +836,7 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
             continue;
         }
 
-        if cfg!(windows) && at_boundary
+        if cfg!(windows) && path_policy != PathRewrite::Literal && at_boundary
             && b.is_ascii_alphabetic()
             && i + 2 < bytes.len()
             && bytes[i + 1] == b':'

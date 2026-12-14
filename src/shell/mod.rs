@@ -253,6 +253,61 @@ mod tests {
     }
 
     #[test]
+    fn regex_and_script_slots_preserve_patterns_without_suppressing_file_paths() {
+        for (input, windows) in [
+            (r#"rg "s:\d+" c:\work\data.txt"#, r#"rg "s:\d+" C:/work/data.txt"#),
+            (r#"rg -ne "s:\d+" c:\work\data.txt"#, r#"rg -ne "s:\d+" C:/work/data.txt"#),
+            (r#"rg --regexp="s:\d+" c:\work\data.txt"#, r#"rg --regexp="s:\d+" C:/work/data.txt"#),
+            (r#"rg -ne"s:\d+" c:\work\data.txt"#, r#"rg -ne"s:\d+" C:/work/data.txt"#),
+            (r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" c:\work\data.txt"#,
+             r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" C:/work/data.txt"#),
+            (r#"grep -E "s:\d+" c:\work\data.txt"#, r#"grep -E "s:\d+" C:/work/data.txt"#),
+            (r#"rg -- "s:\d+" c:\work\data.txt > c:\out.txt"#,
+             r#"rg -- "s:\d+" C:/work/data.txt > C:/out.txt"#),
+            (r#"rg -f c:\work\pat.txt c:\work\data.txt"#, "rg -f C:/work/pat.txt C:/work/data.txt"),
+            (r#"rg --files c:\work\root"#, "rg --files C:/work/root"),
+            (r#"sed -e "s:\d+:n:" c:\work\data.txt"#, r#"sed -e "s:\d+:n:" C:/work/data.txt"#),
+            (r#"sed --expression="s:\d+:n:" c:\work\data.txt"#,
+             r#"sed --expression="s:\d+:n:" C:/work/data.txt"#),
+            (r#"sed -f c:\work\rule.sed c:\work\data.txt"#, "sed -f C:/work/rule.sed C:/work/data.txt"),
+            (r#"awk "BEGIN {print \"s:\d\"}" c:\work\data.txt"#,
+             r#"awk "BEGIN {print \"s:\d\"}" C:/work/data.txt"#),
+            (r#"awk -f c:\work\rule.awk c:\work\data.txt"#, "awk -f C:/work/rule.awk C:/work/data.txt"),
+            (r#"rg $(printf %s $(cat c:\words.txt))"s:\d+" c:\work\data.txt"#,
+             r#"rg $(printf %s $(cat C:/words.txt))"s:\d+" C:/work/data.txt"#),
+            (r#"rg -e $(printf same) c:\work\data.txt"#,
+             r#"rg -e $(printf same) C:/work/data.txt"#),
+        ] {
+            assert_path_preprocessing(input, windows);
+        }
+        #[cfg(windows)]
+        {
+            let unc = r#"rg "\\server\share" c:\work\data.txt"#;
+            assert_eq!(preprocess_command(unc), r#"rg "\\server\share" C:/work/data.txt"#);
+            assert_eq!(
+                preprocess_command(r#"rg -F "same" "\\server\share\data.txt""#),
+                r#"rg -F "same" "//server/share/data.txt""#
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rg_preserves_named_literal_backslashes_through_run() {
+        let dir = std::env::temp_dir().join(format!("fastsh_rg_literal_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("data file.txt");
+        fs::write(&path, "s:42\ns:apple\n").unwrap();
+        let cmd = format!(r#"rg --regexp="s:\d+" "{}""#, path.display());
+        let result = run_command(&cmd, None, None).await;
+        workspace_cache::global().unwatch_root(&dir);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        let out = result.unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.trim_end(), "s:42");
+    }
+
+    #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {
         assert_path_preprocessing(
             r#"ls "C:\Profiles\Jane Doe\.cargo\bin\fastsh.exe""#,
