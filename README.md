@@ -1,6 +1,6 @@
 # fastsh
 
-**[Download fastsh v1.5.4](https://github.com/ds0chic/fastsh/releases/tag/v1.5.4)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
+**[Download fastsh v1.5.5](https://github.com/ds0chic/fastsh/releases/tag/v1.5.5)** for Windows, macOS or Linux on x86_64 or ARM64. See the [macOS and Linux guide](docs/UNIX.md) for requirements, checksums and opt-in MCP configuration. The installation and performance notes below describe Windows.
 
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 
@@ -122,7 +122,7 @@ Changing the managed server (for example, its `--root` or `env`) stops the exten
 
 ### Client-specific discovery
 
-- **Antigravity:** New server entries request eager loading for `run` only. Use `mcp_fastsh_run` when advertised; `run_batch` and `session` remain on demand via `call_mcp_tool`. Existing entries retain their tool-loading settings. Reinstalling refreshes the command and arguments; pass the same `--root` option to keep an existing scope. To opt in manually, merge `"tools": {"run": {"eager": true}}` under `mcpServers.fastsh` in `~/.gemini/config/mcp_config.json`, preserving other tool settings, and reload MCP. Set `eager` to `false` to opt out. Availability is subject to [client limits and settings](https://antigravity.google/docs/mcp/#configure-eager-tools).
+- **Antigravity:** Fresh App, CLI and IDE setups use the shared `~/.gemini/config/mcp_config.json`; existing legacy configs are not migrated. New server entries request eager loading for `run` only. Use `mcp_fastsh_run` when advertised; `run_batch` and `session` remain on demand via `call_mcp_tool`. Existing entries retain their tool-loading settings. Reinstalling refreshes the command and arguments; pass the same `--root` option to keep an existing scope. To opt in manually, merge `"tools": {"run": {"eager": true}}` under `mcpServers.fastsh` in `~/.gemini/config/mcp_config.json`, preserving other tool settings, and reload MCP. Set `eager` to `false` to opt out. Availability is subject to [client limits and settings](https://antigravity.google/docs/mcp/#configure-eager-tools).
 - **Claude Code:** Each MCP tool advertises `_meta["anthropic/alwaysLoad"] = true`. Claude Code can override this preference.
 - **Codex:** `fastsh install --only codex --with-rules` adds discovery guidance to `$CODEX_HOME/AGENTS.md` (default `~/.codex`); `AGENTS.override.md` takes precedence.
 - **Cursor:** `fastsh install --only cursor --with-rules` prints a copy-ready `.cursor/rules/fastsh.mdc` template, also in dry-run. No project file or global User Rule is written. Remove manually copied rules yourself.
