@@ -418,7 +418,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "One command (POSIX subset). Windows/Unix built-ins include rg, fd, jq, outline, slice, fetch, websearch. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a script.")]
+    #[tool(description = "One command (POSIX subset). Windows/Unix built-ins include rg, fd, jq, awk, sed, outline, slice, fetch, websearch. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a script.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -1267,7 +1267,7 @@ mod tests {
         let run = &parsed[0];
         let description = run["description"].as_str().unwrap();
         for key in [
-            "POSIX subset", "outline", "slice", "fetch", "websearch", "if/for",
+            "POSIX subset", "awk", "sed", "outline", "slice", "fetch", "websearch", "if/for",
             "process substitution", "PowerShell cmdlets", "run_batch", "script",
         ] {
             assert!(description.contains(key), "missing {key}: {description}");
