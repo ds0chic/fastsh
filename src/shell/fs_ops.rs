@@ -2508,17 +2508,10 @@ const CP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("preserve", Some('p'), None),
 ];
 
+#[cfg(windows)]
 fn clear_readonly(path: &Path, mut perms: fs::Permissions) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(perms.mode() | 0o200);
-    }
-    #[cfg(not(unix))]
-    {
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
     fs::set_permissions(path, perms)
 }
 
@@ -2615,16 +2608,23 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             if copy_res.is_ok() && preserve {
                 if let Ok(src_meta) = fs::metadata(&src) {
                     if let Ok(mtime) = src_meta.modified() {
+                        #[cfg(windows)]
                         if let Ok(tmeta) = fs::metadata(&target) {
                             let tperms = tmeta.permissions();
                             if tperms.readonly() {
                                 let _ = clear_readonly(&target, tperms);
                             }
                         }
-                        if let Ok(f) = fs::File::options().write(true).open(&target) {
+                        let file = File::options().write(true).open(&target);
+                        // An owner can set timestamps through a read-only file
+                        // descriptor on Unix. Do not chmod a shared inode.
+                        #[cfg(unix)]
+                        let file = file.or_else(|_| File::open(&target));
+                        if let Ok(f) = file {
                             let _ = f.set_modified(mtime);
                         }
                     }
+                    #[cfg(windows)]
                     let _ = fs::set_permissions(&target, src_meta.permissions());
                 }
             }
@@ -2682,10 +2682,7 @@ fn check_copy_target(target: &Path) -> io::Result<Option<fs::Metadata>> {
 
 // Both top-level and recursive copies reach this guard before opening the
 // destination for writing. Distinct canonical paths may be hard links.
-fn check_distinct_copy(src: &Path, target: &Path) -> io::Result<()> {
-    let Some(meta) = check_copy_target(target)? else {
-        return Ok(());
-    };
+fn check_distinct_copy(src: &Path, target: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if !meta.is_file() {
         return Ok(());
     }
@@ -2713,27 +2710,29 @@ fn check_distinct_copy(src: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Never unlink the old destination to make a retry possible. Only a regular
-// file may be replaced; restore its permissions if the operation fails.
+// Never unlink the old destination to make a retry possible. Windows may
+// require clearing the read-only attribute; Unix rename only needs directory
+// permissions, and chmod would modify every hard link to the original inode.
 fn retry_replacement(target: &Path, initial: io::Error, retry: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(target) {
-        Ok(m) if m.is_file() && !is_reparse_or_symlink(&m) => m,
-        _ => return Err(initial),
-    };
-    let perms = meta.permissions();
-    if !perms.readonly() {
-        return retry();
+    let Ok(meta) = fs::symlink_metadata(target) else { return Err(initial) };
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(initial);
     }
-    clear_readonly(target, perms.clone())?;
-    if let Err(e) = retry() {
-        if let Err(restore) = fs::set_permissions(target, perms) {
-            return Err(io::Error::other(format!(
-                "{e}; could not restore permissions on '{}': {restore}", target.display()
-            )));
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        let perms = meta.permissions();
+        clear_readonly(target, perms.clone())?;
+        if let Err(e) = retry() {
+            if let Err(restore) = fs::set_permissions(target, perms) {
+                return Err(io::Error::other(format!(
+                    "{e}; could not restore permissions on '{}': {restore}", target.display()
+                )));
+            }
+            return Err(e);
         }
-        return Err(e);
+        return Ok(());
     }
-    Ok(())
+    retry()
 }
 
 fn check_transfer(ctx: &ExecCtx) -> io::Result<()> {
@@ -2769,7 +2768,7 @@ fn rename_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::
         fs::rename(src, dst)
     };
     match rename() {
-        Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if cfg!(windows) && force && e.kind() == io::ErrorKind::PermissionDenied => {
             retry_replacement(dst, e, rename)
         }
         result => result,
@@ -2903,8 +2902,38 @@ fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Re
     result
 }
 
+#[cfg(unix)]
+fn stage_unix_copy(src: &Path, target: &Path, ctx: &ExecCtx) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    check_transfer(ctx)?;
+    let mut input = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected a regular source file"));
+    }
+    let mut staged = crate::atomic_fs::SafeAtomicFile::stage_forced_copy(target, ctx.root.as_deref())?;
+    if io::copy(&mut input, &mut staged)? != meta.len() {
+        return Err(io::Error::other("source size changed during copy"));
+    }
+    staged.flush()?;
+    check_transfer(ctx)?;
+    let mode = meta.permissions().mode() & 0o777;
+    staged.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
+    check_transfer(ctx)?;
+    staged.commit()?;
+    Ok(())
+}
+
 fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
-    check_distinct_copy(src, target)?;
+    if let Some(meta) = check_copy_target(target)? {
+        check_distinct_copy(src, target, &meta)?;
+        // Even a privileged caller that can open a read-only file for writing
+        // must replace that name instead of changing the other links.
+        #[cfg(unix)]
+        if force && meta.is_file() && meta.permissions().readonly() {
+            return stage_unix_copy(src, target, ctx);
+        }
+    }
     check_transfer(ctx)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
@@ -2915,26 +2944,7 @@ fn copy_file_with_force(src: &Path, target: &Path, force: bool, ctx: &ExecCtx) -
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let mut input = File::open(src)?;
-                let meta = input.metadata()?;
-                if !meta.is_file() {
-                    return Err(e);
-                }
-                retry_replacement(target, e, || {
-                    let mut staged = crate::atomic_fs::SafeAtomicFile::create(
-                        target, ctx.root.as_deref(), false,
-                    )?;
-                    if io::copy(&mut input, &mut staged)? != meta.len() {
-                        return Err(io::Error::other("source size changed during copy"));
-                    }
-                    staged.flush()?;
-                    let mode = meta.permissions().mode() & 0o777;
-                    staged.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
-                    check_transfer(ctx)?;
-                    staged.commit()?;
-                    Ok(())
-                })
+                retry_replacement(target, e, || stage_unix_copy(src, target, ctx))
             }
         }
         Err(e) => Err(e),
@@ -3223,6 +3233,43 @@ mod transfer_tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn force_copy_and_move_leave_other_readonly_links_untouched() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = fixture("readonly_alias");
+        let ctx = transfer_context(&base);
+        let source = base.join("source");
+        let target = base.join("dest");
+        fs::write(&source, b"new").unwrap();
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&source).unwrap().set_modified(timestamp).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o440)).unwrap();
+        for cmd in ["cp", "mv"] {
+            let alias = base.join(cmd);
+            fs::write(&alias, b"old").unwrap();
+            fs::hard_link(&alias, &target).unwrap();
+            fs::set_permissions(&alias, fs::Permissions::from_mode(0o444)).unwrap();
+            let result = if cmd == "cp" {
+                run_cp_sync(&["-fp".into(), "source".into(), "dest".into()], &base, &ctx)
+            } else {
+                run_mv_sync(&["-f".into(), "source".into(), "dest".into()], &base, &ctx)
+            };
+            assert_eq!(result.0, 0, "{cmd}: {}", result.2);
+            let old = fs::metadata(&alias).unwrap();
+            let new = fs::metadata(&target).unwrap();
+            assert_ne!(old.ino(), new.ino());
+            assert_eq!(fs::read(&alias).unwrap(), b"old");
+            assert_eq!(old.mode() & 0o777, 0o444);
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert_eq!(new.mode() & 0o777, 0o440);
+            assert_eq!(new.modified().unwrap(), timestamp);
+            fs::remove_file(&target).unwrap();
+        }
+        assert!(!source.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[tokio::test]
     async fn recursive_force_copy_replaces_nested_readonly_files_without_changing_source() {
         let base = fixture("recursive_force");
@@ -3238,6 +3285,8 @@ mod transfer_tests {
             perms.set_readonly(true);
             fs::set_permissions(path, perms).unwrap();
         }
+        #[cfg(unix)]
+        fs::hard_link(&dst, base.join("old-link")).unwrap();
         let cwd = base.to_string_lossy();
         for command in ["cp -rf source out", "cp -f source/sub/file.txt flat.txt"] {
             let result = crate::shell::run_command_with_root(command, Some(&cwd), None, Some(&base))
@@ -3246,6 +3295,12 @@ mod transfer_tests {
         }
         for path in [&src, &dst, &flat] {
             assert_eq!(fs::read(path).unwrap(), b"new");
+        }
+        #[cfg(unix)]
+        {
+            let link = base.join("old-link");
+            assert_eq!(fs::read(&link).unwrap(), b"old");
+            assert!(fs::metadata(link).unwrap().permissions().readonly());
         }
         workspace_cache::global().unwatch_root(&base);
         fs::remove_dir_all(base).unwrap();
@@ -3409,12 +3464,15 @@ mod transfer_tests {
         fs::set_permissions(&dst, perms).unwrap();
         let result = retry_replacement(&dst, io::ErrorKind::PermissionDenied.into(), || {
             assert_eq!(fs::read(&dst)?, b"original");
+            #[cfg(unix)]
+            assert!(fs::metadata(&dst)?.permissions().readonly());
             Err(io::Error::other("interrupted write"))
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
         let restored = fs::metadata(&dst).unwrap().permissions();
         assert!(restored.readonly());
         assert_eq!(fs::read(&dst).unwrap(), b"original");
+        #[cfg(windows)]
         clear_readonly(&dst, restored).unwrap();
         fs::remove_dir_all(base).unwrap();
     }

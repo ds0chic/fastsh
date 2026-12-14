@@ -37,6 +37,25 @@ impl SafeAtomicFile {
         invalidate_cache: bool,
         buf_cap: usize,
     ) -> io::Result<Self> {
+        Self::stage(dst, root, invalidate_cache, buf_cap, false)
+    }
+
+    /// Only cp -f may replace an existing read-only regular file. Never
+    /// borrow the old inode's permissions while copying data into the sibling.
+    #[cfg(unix)]
+    pub(crate) fn stage_forced_copy(dst: &Path, root: Option<&Path>) -> io::Result<Self> {
+        Self::stage(dst, root, false, DEFAULT_BUF_CAP, true)
+    }
+
+    fn stage(
+        dst: &Path,
+        root: Option<&Path>,
+        invalidate_cache: bool,
+        buf_cap: usize,
+        forced_copy: bool,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        debug_assert!(!forced_copy);
         if dst.as_os_str().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -112,6 +131,7 @@ impl SafeAtomicFile {
                     "refusing an atomic write to a symlink or non-regular file",
                 ));
             }
+            Ok(_) if forced_copy => None,
             Ok(meta) if meta.permissions().readonly() => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "target is read-only"));
             }
@@ -371,6 +391,8 @@ mod tests {
         std::os::unix::fs::symlink(&original, &link).unwrap();
         let err = SafeAtomicFile::create(&link, None, false).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = SafeAtomicFile::stage_forced_copy(&link, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(count_tmp_files(&dir.path), 0);
         assert_eq!(fs::read(&original).unwrap(), b"unchanged");
     }
@@ -422,6 +444,29 @@ mod tests {
         assert!(!dir.path.join("new_sub").exists());
 
         assert_eq!(count_tmp_files(&dir.path), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_copy_is_private_until_publication_and_does_not_change_old_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempTestDir::new("copy_readonly");
+        let dst = dir.path.join("dst");
+        let alias = dir.path.join("other");
+        fs::write(&dst, b"old").unwrap();
+        fs::hard_link(&dst, &alias).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = SafeAtomicFile::create(&dst, None, false).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        {
+            let mut staged = SafeAtomicFile::stage_forced_copy(&dst, Some(&dir.path)).unwrap();
+            staged.write_all(b"uncommitted").unwrap();
+            assert_eq!(fs::metadata(&staged.tmp_path).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(fs::metadata(&alias).unwrap().permissions().mode() & 0o777, 0o444);
+        }
+        assert_eq!(count_tmp_files(&dir.path), 0);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read(&alias).unwrap(), b"old");
     }
 
     #[test]
