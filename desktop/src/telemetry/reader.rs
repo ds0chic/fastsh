@@ -3,6 +3,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use same_file::Handle;
+
 use crate::telemetry::{MetricEvent, now_unix_ms};
 
 /// Result of polling `metrics.jsonl` for changes.
@@ -13,12 +15,13 @@ pub enum PollOutcome {
     Reloaded,
 }
 
-/// Incremental byte-offset tailer for `metrics.jsonl` with safe reset on truncation/rewrite.
+/// Incremental byte-offset tailer for `metrics.jsonl` with reset on replacement, truncation or detectable rewrite.
 pub struct LedgerReader {
     path: PathBuf,
     last_offset: u64,
     last_len: Option<u64>,
     last_mod: Option<SystemTime>,
+    last_file: Option<Handle>,
     cached: Vec<MetricEvent>,
 }
 
@@ -29,6 +32,7 @@ impl LedgerReader {
             last_offset: 0,
             last_len: None,
             last_mod: None,
+            last_file: None,
             cached: Vec::new(),
         }
     }
@@ -59,19 +63,38 @@ impl LedgerReader {
         };
         let len = meta.len();
         let modified = meta.modified().ok();
-        if self.last_len == Some(len) && self.last_mod == modified && self.last_offset == len {
+        // Compare the file we actually opened, not path metadata that can race a rename.
+        // If this filesystem cannot provide identity, keep the existing size/time checks.
+        let opened = file.try_clone().and_then(Handle::from_file).ok();
+        let replaced = self
+            .last_file
+            .as_ref()
+            .zip(opened.as_ref())
+            .is_some_and(|(last, current)| last != current);
+        if !replaced
+            && self.last_len == Some(len)
+            && self.last_mod == modified
+            && self.last_offset == len
+        {
+            if let Some(opened) = opened {
+                self.last_file = Some(opened);
+            }
             return PollOutcome::Unchanged;
         }
 
         let same_len_rewritten = self.last_len == Some(len) && self.last_mod != modified;
-        let reset = len < self.last_offset || same_len_rewritten;
+        let reset = replaced || len < self.last_offset || same_len_rewritten;
+        let offset = if reset { 0 } else { self.last_offset };
+
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return PollOutcome::Unchanged;
+        }
         if reset {
             self.cached.clear();
             self.last_offset = 0;
         }
-
-        if file.seek(SeekFrom::Start(self.last_offset)).is_err() {
-            return PollOutcome::Unchanged;
+        if let Some(opened) = opened {
+            self.last_file = Some(opened);
         }
         let mut reader = BufReader::new(file);
         let mut buf = Vec::with_capacity(512);
@@ -129,6 +152,7 @@ impl LedgerReader {
         self.last_offset = 0;
         self.last_len = None;
         self.last_mod = None;
+        self.last_file = None;
         self.poll();
         PollOutcome::Reloaded
     }
@@ -236,6 +260,50 @@ mod tests {
         assert!(!event.spilled);
         assert!(event.sent_b > 0);
         assert_eq!(reader.poll(), PollOutcome::Unchanged);
+    }
+
+    #[test]
+    fn atomic_replacement_reloads_larger_ledger_and_still_tails_an_append() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-tail-replacement-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let replacement_path = dir.join("replacement.jsonl");
+        let old = format!("{}\n", mk_line(1000, "old-project"));
+        fs::write(&path, &old).unwrap();
+        let mut reader = LedgerReader::new(path.clone());
+        assert_eq!(reader.poll(), PollOutcome::Appended(1));
+        assert_eq!(reader.events()[0].project, "old-project");
+        assert_eq!(reader.poll(), PollOutcome::Unchanged);
+
+        let replacement = format!(
+            "{}\n{}\n",
+            mk_line(2000, "new-one"),
+            mk_line(3000, "new-two")
+        );
+        assert!(replacement.len() > old.len());
+        fs::write(&replacement_path, replacement).unwrap();
+        fs::rename(replacement_path, &path).unwrap();
+        assert_eq!(reader.poll(), PollOutcome::Reloaded);
+        assert_eq!(
+            reader.events().iter().map(|e| e.project.as_str()).collect::<Vec<_>>(),
+            ["new-one", "new-two"]
+        );
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", mk_line(4000, "after-append")).unwrap();
+        drop(file);
+        assert_eq!(reader.poll(), PollOutcome::Appended(1));
+        assert_eq!(
+            reader.events().iter().map(|e| e.project.as_str()).collect::<Vec<_>>(),
+            ["new-one", "new-two", "after-append"]
+        );
+        assert_eq!(reader.poll(), PollOutcome::Unchanged);
+        drop(reader);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
