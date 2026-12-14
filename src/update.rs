@@ -4,15 +4,16 @@
 //! - Strictly opt-in via `fastsh update [--check]` (zero background network calls).
 //! - Enforces `SsrfPolicy::Strict` + live env/WinINET proxy support via `web::client_for_strict_url`.
 //! - Pins HTTPS downloads strictly to official GitHub release hosts on every hop/redirect.
-//! - Verifies downloaded binary SHA-256 against `SHA256SUMS.txt` via Windows CNG (`hash_ops`)
-//!   BEFORE swapping the live executable.
+//! - Follows only stable ds0chic/fastsh releases. Check both GitHub asset digests and
+//!   the published checksum before replacing the executable (integrity, not a signature).
 //! - Refuses to overwrite dev build trees (`target\debug`, `target\release`) or package-manager
 //!   managed paths (`scoop`, `winget`, `WindowsApps`).
 //! - Performs Windows rename-while-running atomic swap (`exe -> exe.old.<pid>`, `tmp -> exe`)
 //!   with automatic rollback on failure, and sweeps leftover `.old.*`/`.tmp.*` files.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Seek, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,7 +23,12 @@ use serde::Deserialize;
 
 use crate::{hash_ops, web};
 
-const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/QwinkleTee/fastsh/releases/latest";
+const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/ds0chic/fastsh/releases/latest";
+const RELEASES_BASE: &str = "https://github.com/ds0chic/fastsh/releases";
+const SUMS: &str = "SHA256SUMS.txt";
+// Earlier fork packages still point at upstream. In particular the version
+// embedded on main can lag public tags: never install the old channel back.
+const LAST_LEGACY_UPDATER: (u64, u64, u64) = (1, 5, 3);
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -31,8 +37,8 @@ const UPDATE_TIMEOUT_SECS: u64 = 60;
 #[derive(Deserialize)]
 struct GithubRelease {
     tag_name: String,
-    #[serde(default)]
-    html_url: String,
+    draft: bool,
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -41,6 +47,53 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    state: String,
+    digest: Option<String>,
+}
+
+impl GithubRelease {
+    fn newer_than(&self, current: (u64, u64, u64)) -> Result<bool, String> {
+        let invalid = "expected a stable ds0chic/fastsh release tagged vMAJOR.MINOR.PATCH";
+        let (major, minor, patch) = parse_semver(&self.tag_name).ok_or(invalid)?;
+        if self.draft || self.prerelease || self.tag_name != format!("v{major}.{minor}.{patch}") {
+            return Err(invalid.into());
+        }
+        Ok((major, minor, patch) > current.max(LAST_LEGACY_UPDATER))
+    }
+
+    fn asset(&self, name: &str) -> Result<&GithubAsset, String> {
+        let mut matches = self.assets.iter().filter(|a| a.name.eq_ignore_ascii_case(name));
+        let Some(asset) = matches.next() else {
+            return Err(format!("release {} is missing {name}", self.tag_name));
+        };
+        let url = format!("{RELEASES_BASE}/download/{}/{name}", self.tag_name);
+        if matches.next().is_some() || asset.state != "uploaded" || asset.name != name
+            || asset.browser_download_url != url
+        {
+            return Err(format!("ambiguous or invalid ds0chic/fastsh asset '{name}'"));
+        }
+        if asset.sha256().is_none() {
+            return Err(format!("missing or invalid GitHub SHA-256 for '{name}'"));
+        }
+        Ok(asset)
+    }
+}
+
+fn valid_sha256(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl GithubAsset {
+    fn sha256(&self) -> Option<&str> {
+        self.digest.as_deref()?.strip_prefix("sha256:").filter(|hex| valid_sha256(hex))
+    }
+
+    fn check_digest(&self, actual: &str) -> Result<(), String> {
+        if self.sha256().is_some_and(|sha| sha.eq_ignore_ascii_case(actual)) {
+            return Ok(());
+        }
+        Err(format!("mismatched GitHub SHA-256 for '{}'", self.name))
+    }
 }
 
 fn current_asset_name() -> Result<&'static str, String> {
@@ -57,7 +110,7 @@ fn current_asset_name() -> Result<&'static str, String> {
 }
 
 fn is_pinned_github_url(url: &Url) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -93,6 +146,7 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 
 fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, String> {
     let sums_text = sums_text.strip_prefix('\u{FEFF}').unwrap_or(sums_text);
+    let mut found = None;
     for raw_line in sums_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -103,17 +157,15 @@ fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, S
         let Some(name_raw) = parts.next() else { continue };
         let name = name_raw.trim_start_matches('*');
         if name.eq_ignore_ascii_case(asset_name) {
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if found.is_some() || parts.next().is_some() || !valid_sha256(hex) {
                 return Err(format!(
                     "invalid SHA-256 entry for '{asset_name}' in SHA256SUMS.txt"
                 ));
             }
-            return Ok(hex.to_ascii_lowercase());
+            found = Some(hex.to_ascii_lowercase());
         }
     }
-    Err(format!(
-        "SHA256SUMS.txt does not contain a checksum entry for '{asset_name}'"
-    ))
+    found.ok_or_else(|| format!("SHA256SUMS.txt does not contain a checksum entry for '{asset_name}'"))
 }
 
 fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
@@ -149,7 +201,6 @@ fn regular_binary(path: &Path) -> bool {
 }
 
 fn remove_unlocked_artifact(path: &Path) {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
@@ -228,8 +279,9 @@ fn owner_exited(pid: u32) -> bool {
     false
 }
 
-async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqwest::Response, String> {
-    let token = if send_auth {
+async fn pinned_get(url_str: &str, accept: &str) -> Result<reqwest::Response, String> {
+    let metadata = url_str == RELEASES_LATEST_URL;
+    let token = if metadata {
         std::env::var("GITHUB_TOKEN")
             .ok()
             .or_else(|| std::env::var("GH_TOKEN").ok())
@@ -253,19 +305,14 @@ async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqw
             .get(cur_url.clone())
             .header(ACCEPT, accept)
             .timeout(timeout);
-        // Only send GitHub auth token to api.github.com / github.com, never to redirected blob storage.
+        // Only the fixed API endpoint accepts credentials, never signed asset URLs.
         if let Some(ref tok) = token {
-            if matches!(
-                cur_url.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
-                Some("api.github.com" | "github.com")
-            ) {
-                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-            }
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         }
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("request to {} failed: {e}", cur_url.as_str()))?;
+            .map_err(|e| format!("GitHub update request failed: {}", e.without_url()))?;
         if resp.status().is_redirection() && resp.status() != StatusCode::NOT_MODIFIED {
             if hops >= MAX_REDIRECTS {
                 return Err("too many redirects while fetching update".to_string());
@@ -273,16 +320,20 @@ async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqw
             let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Err("redirect missing Location header".to_string());
             };
-            cur_url = cur_url
-                .join(loc)
-                .map_err(|e| format!("invalid redirect '{loc}': {e}"))?;
+            // Repository renames/transfers must not silently change our channel.
+            if metadata {
+                return Err("refusing a redirected ds0chic/fastsh release feed".into());
+            }
+            cur_url = cur_url.join(loc).map_err(|e| format!("invalid redirect: {e}"))?;
+            if !matches!(cur_url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
+                return Err("refusing non-release download redirect".into());
+            }
             continue;
         }
         if !resp.status().is_success() {
             return Err(format!(
-                "GitHub returned HTTP {} for {}",
-                resp.status().as_u16(),
-                cur_url.as_str()
+                "GitHub returned HTTP {} for the fastsh update",
+                resp.status().as_u16()
             ));
         }
         return Ok(resp);
@@ -295,7 +346,7 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("download read error: {e}"))?
+        .map_err(|e| format!("download read error: {}", e.without_url()))?
     {
         if buf.len() + chunk.len() > max_bytes {
             return Err(format!("download exceeded safety cap ({max_bytes} bytes)"));
@@ -305,41 +356,40 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
     Ok(buf)
 }
 
+// Never unlink or truncate a pre-existing sibling, including a reused PID's
+// temporary file. Keep this handle exclusive until verification is complete.
+fn create_download(dst: &Path) -> io::Result<File> {
+    File::options().read(true).write(true).create_new(true).share_mode(0).open(dst)
+}
+
+fn verify_download(file: &mut File, expected: &str) -> Result<(), String> {
+    file.sync_all().map_err(|e| format!("failed flushing temp file: {e}"))?;
+    file.rewind().map_err(|e| format!("failed to rewind temp file: {e}"))?;
+    let actual = hash_ops::sha256_reader(file)
+        .map_err(|e| format!("failed to hash downloaded binary: {e}"))?;
+    if actual != expected {
+        return Err(format!("SHA-256 verification failed (expected {expected}, got {actual})"));
+    }
+    Ok(())
+}
+
 async fn stream_download_to_file(
     mut resp: reqwest::Response,
-    dst: &Path,
-    max_bytes: usize,
+    file: &mut File,
+    expected: &str,
 ) -> Result<usize, String> {
-    let mut file = File::create(dst)
-        .map_err(|e| format!("failed to create temp file '{}': {e}", dst.display()))?;
     let mut total = 0usize;
-    loop {
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => {
-                drop(file);
-                let _ = fs::remove_file(dst);
-                return Err(format!("download read error: {e}"));
-            }
-        };
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download read error: {}", e.without_url()))? {
         total += chunk.len();
-        if total > max_bytes {
-            drop(file);
-            let _ = fs::remove_file(dst);
-            return Err(format!("download exceeded safety cap ({max_bytes} bytes)"));
+        if total > MAX_BINARY_BYTES {
+            return Err(format!("download exceeded safety cap ({MAX_BINARY_BYTES} bytes)"));
         }
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = fs::remove_file(dst);
-            return Err(format!("failed writing temp file '{}': {e}", dst.display()));
-        }
+        file.write_all(&chunk).map_err(|e| format!("failed writing temp file: {e}"))?;
     }
-    if let Err(e) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(dst);
-        return Err(format!("failed flushing temp file '{}': {e}", dst.display()));
+    if total == 0 {
+        return Err("empty fastsh binary".into());
     }
+    verify_download(file, expected)?;
     Ok(total)
 }
 
@@ -390,110 +440,56 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
     let current_str = env!("CARGO_PKG_VERSION");
     let current_ver = parse_semver(current_str)
         .ok_or_else(|| format!("invalid current package version '{current_str}'"))?;
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("failed to locate current fastsh executable: {e}"))?;
-    cleanup_stale_exe_artifacts(&exe_path);
-
     let asset_name = current_asset_name()?;
-
-    let rel_resp = pinned_get(
-        RELEASES_LATEST_URL,
-        "application/vnd.github+json",
-        true,
-    )
-    .await?;
+    let rel_resp = pinned_get(RELEASES_LATEST_URL, "application/vnd.github+json").await?;
     let rel_bytes = read_bounded_bytes(rel_resp, MAX_METADATA_BYTES).await?;
     let release: GithubRelease = serde_json::from_slice(&rel_bytes)
         .map_err(|e| format!("failed to parse GitHub release metadata: {e}"))?;
 
-    let latest_ver = parse_semver(&release.tag_name).ok_or_else(|| {
-        format!(
-            "latest release tag '{}' is not a stable semver version",
-            release.tag_name
-        )
-    })?;
-    let latest_clean = release.tag_name.trim().trim_start_matches('v');
-
-    if latest_ver <= current_ver {
+    let latest_clean = release.tag_name.trim_start_matches('v');
+    if !release.newer_than(current_ver)? {
         return Ok(format!(
-            "fastsh v{current_str} is already up to date (latest: v{latest_clean}).\n"
+            "No eligible ds0chic/fastsh update (current: v{current_str}, latest: v{latest_clean}; requires a newer release after v1.5.3).\n"
         ));
     }
 
+    let sums_asset = release.asset(SUMS)?;
+    let bin_asset = release.asset(asset_name)?;
     if check_only {
-        let link = if release.html_url.is_empty() {
-            format!("https://github.com/QwinkleTee/fastsh/releases/tag/{}", release.tag_name)
-        } else {
-            release.html_url
-        };
+        let link = format!("{RELEASES_BASE}/tag/{}", release.tag_name);
         return Ok(format!(
             "Update available: fastsh v{current_str} -> v{latest_clean}\nRelease: {link}\nRun `fastsh update` to download, verify SHA-256, and replace the binary.\n"
         ));
     }
 
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("failed to locate current fastsh executable: {e}"))?;
     check_updatable_exe_path(&exe_path)?;
-
-    let sums_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-        .ok_or_else(|| {
-            format!(
-                "release {} is missing required SHA256SUMS.txt — refusing unverified update",
-                release.tag_name
-            )
-        })?;
-    let bin_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(asset_name))
-        .ok_or_else(|| {
-            format!(
-                "release {} does not include asset '{asset_name}'",
-                release.tag_name
-            )
-        })?;
-
-    let sums_resp = pinned_get(&sums_asset.browser_download_url, "text/plain", false).await?;
+    let sums_resp = pinned_get(&sums_asset.browser_download_url, "text/plain").await?;
     let sums_bytes = read_bounded_bytes(sums_resp, MAX_METADATA_BYTES).await?;
-    let sums_text = String::from_utf8(sums_bytes)
+    let sums_sha = hash_ops::sha256_bytes(&sums_bytes)
+        .map_err(|e| format!("failed to hash {SUMS}: {e}"))?;
+    sums_asset.check_digest(&sums_sha)?;
+    let sums_text = std::str::from_utf8(&sums_bytes)
         .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
-    let expected_sha = parse_sha256_for_asset(&sums_text, asset_name)?;
+    let expected_sha = parse_sha256_for_asset(sums_text, asset_name)?;
+    bin_asset.check_digest(&expected_sha)?;
 
+    let bin_resp = pinned_get(&bin_asset.browser_download_url, "application/octet-stream").await?;
     let tmp_exe: PathBuf = exe_path.with_extension(format!("exe.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_exe);
-
-    let bin_resp = pinned_get(
-        &bin_asset.browser_download_url,
-        "application/octet-stream",
-        false,
-    )
-    .await?;
-    let dl_bytes = stream_download_to_file(bin_resp, &tmp_exe, MAX_BINARY_BYTES).await?;
-
-    let actual_sha = match hash_ops::sha256_file(&tmp_exe) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to hash downloaded binary: {e}"));
-        }
-    };
-    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-        let _ = fs::remove_file(&tmp_exe);
-        return Err(format!(
-            "SHA-256 verification failed for {asset_name} (expected {expected_sha}, got {actual_sha}) — aborted without modifying {}",
-            exe_path.display()
-        ));
-    }
-
+    let mut file = create_download(&tmp_exe)
+        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_exe.display()))?;
+    let downloaded = stream_download_to_file(bin_resp, &mut file, &expected_sha).await;
+    drop(file);
+    let dl_bytes = downloaded.inspect_err(|_| remove_unlocked_artifact(&tmp_exe))?;
     if let Err(e) = replace_exe_atomic(&tmp_exe, &exe_path) {
-        let _ = fs::remove_file(&tmp_exe);
+        remove_unlocked_artifact(&tmp_exe);
         return Err(e);
     }
     cleanup_stale_exe_artifacts(&exe_path);
 
     Ok(format!(
-        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
+        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {expected_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
         exe_path.display()
     ))
 }
@@ -514,7 +510,7 @@ mod tests {
             &Url::parse("https://release-assets.githubusercontent.com/fastsh.exe").unwrap()
         ));
         assert!(!is_pinned_github_url(
-            &Url::parse("http://api.github.com/repos/QwinkleTee/fastsh/releases/latest").unwrap()
+            &Url::parse("http://api.github.com/repos/ds0chic/fastsh/releases/latest").unwrap()
         ));
         assert!(!is_pinned_github_url(
             &Url::parse("https://evil.example.com/fastsh.exe").unwrap()
@@ -535,6 +531,79 @@ mod tests {
         assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\scoop\apps\fastsh\fastsh.exe")).is_err());
         assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\fastsh.exe")).is_err());
         assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\fastsh\fastsh.exe")).is_ok());
+    }
+
+    #[test]
+    fn fork_updates_only_follow_strictly_newer_stable_channel_tags() {
+        let mut release: GithubRelease = serde_json::from_str(
+            r#"{"tag_name":"v1.5.4","draft":false,"prerelease":false}"#,
+        ).unwrap();
+        assert_eq!(RELEASES_LATEST_URL, "https://api.github.com/repos/ds0chic/fastsh/releases/latest");
+        assert!(release.newer_than((1, 5, 3)).unwrap());
+        assert!(!release.newer_than((1, 5, 4)).unwrap());
+        assert!(!release.newer_than((1, 5, 5)).unwrap());
+        release.draft = true;
+        assert!(release.newer_than((1, 5, 0)).is_err());
+        release.draft = false;
+        release.prerelease = true;
+        assert!(release.newer_than((1, 5, 0)).is_err());
+        release.prerelease = false;
+        release.tag_name = "v1.5.3".into();
+        assert!(!release.newer_than((1, 5, 0)).unwrap());
+        for tag in ["v1.5.4-rc.1", "v01.5.4", "v1.5.4+build", "1.5.4", "preview"] {
+            release.tag_name = tag.into();
+            assert!(release.newer_than((1, 5, 0)).is_err(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn fork_release_binds_both_digests_to_the_named_assets_and_tag() {
+        let name = current_asset_name().unwrap();
+        let hex = hash_ops::sha256_bytes(b"sample").unwrap();
+        let manifest = format!("{hex}  {name}\n");
+        let manifest_digest = hash_ops::sha256_bytes(manifest.as_bytes()).unwrap();
+        let make_asset = |name: &str, sha: &str| GithubAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/ds0chic/fastsh/releases/download/v1.5.4/{name}"),
+            digest: Some(format!("sha256:{sha}")),
+            state: "uploaded".into(),
+        };
+        let mut release = GithubRelease {
+            tag_name: "v1.5.4".into(), draft: false, prerelease: false,
+            assets: vec![make_asset(name, &hex), make_asset(SUMS, &manifest_digest)],
+        };
+        let checksum = parse_sha256_for_asset(&manifest, name).unwrap();
+        release.asset(SUMS).unwrap().check_digest(&manifest_digest).unwrap();
+        release.asset(name).unwrap().check_digest(&checksum).unwrap();
+        assert!(release.asset(name).unwrap().check_digest(&manifest_digest).is_err());
+        assert!(parse_sha256_for_asset(&manifest.repeat(2), name).is_err());
+        release.assets.push(make_asset(name, &hex));
+        assert!(release.asset(name).is_err());
+        let _ = release.assets.pop();
+        release.tag_name = "v1.5.5".into();
+        assert!(release.asset(name).is_err());
+        release.tag_name = "v1.5.4".into();
+        release.assets[0].browser_download_url = format!("https://github.com/another/fastsh/releases/download/v1.5.4/{name}");
+        assert!(release.asset(name).is_err());
+        release.assets[1].digest = None;
+        assert!(release.asset(SUMS).is_err());
+    }
+
+    #[test]
+    fn staging_is_exclusive_and_verifies_the_open_file_without_truncating_a_collision() {
+        let dir = std::env::temp_dir().join(format!("fastsh_update_exclusive_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let tmp = dir.join("fastsh.exe.tmp.123");
+        {
+            let mut file = create_download(&tmp).unwrap();
+            file.write_all(b"kept").unwrap();
+            assert!(File::open(&tmp).is_err());
+            assert!(verify_download(&mut file, &"0".repeat(64)).is_err());
+            verify_download(&mut file, &hash_ops::sha256_bytes(b"kept").unwrap()).unwrap();
+        }
+        assert!(create_download(&tmp).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"kept");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

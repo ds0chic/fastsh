@@ -156,7 +156,7 @@ enum Commands {
         #[arg(long, value_name = "YYYY-MM-DD")]
         to: Option<String>,
     },
-    #[cfg_attr(windows, doc = "Check for or install an upstream QwinkleTee/fastsh release")]
+    #[cfg_attr(windows, doc = "Check for or install a stable ds0chic/fastsh release")]
     #[cfg_attr(unix, doc = "Self-update is not available on macOS or Linux")]
     Update {
         /// Only check whether a newer release is available without modifying the binary

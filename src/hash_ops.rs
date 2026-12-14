@@ -370,11 +370,11 @@ fn hash_file_with_alg(
     hash_reader(alg, algo, file, abort_flag)
 }
 
-/// Computes lowercase hex SHA-256 of a file using the native digest provider.
-#[allow(dead_code)]
-pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+/// Hash a staged Windows update through its still-exclusive handle.
+#[cfg(windows)]
+pub(crate) fn sha256_reader(reader: impl Read) -> io::Result<String> {
     let alg = AlgHandle::open(HashAlgo::Sha256)?;
-    match hash_file_with_alg(&alg, HashAlgo::Sha256, path, None) {
+    match hash_reader(&alg, HashAlgo::Sha256, reader, None) {
         Ok(hex) => Ok(hex),
         Err(StreamHashErr::Io(e)) => Err(e),
         Err(StreamHashErr::Aborted) => Err(io::Error::new(io::ErrorKind::Interrupted, "aborted")),
