@@ -5227,12 +5227,24 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     None
                 };
                 let kill_signal = KillSignal::default();
-                let state = ShellState::new(
+                let mut state = ShellState::new(
                     env_vars,
                     resolved_cwd,
                     custom_commands,
                     kill_signal.clone(),
                 );
+                // Seed once after request overrides and Windows key normalization.
+                // Bare and braced expansions share this non-exported shell variable;
+                // an explicit empty HOME wins and a later `unset HOME` stays unset.
+                if cfg!(windows) && !state.env_vars().contains_key(OsStr::new("HOME")) {
+                    if let Some(profile) = state
+                        .env_vars()
+                        .get(OsStr::new("USERPROFILE"))
+                        .filter(|value| !value.is_empty())
+                    {
+                        state.apply_change(&EnvChange::SetShellVar("HOME".into(), profile.clone()));
+                    }
+                }
 
                 let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
                     Ok(f) => ShellPipeReader::from_std(f),
