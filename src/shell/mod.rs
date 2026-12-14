@@ -297,6 +297,13 @@ mod tests {
             (r"rg c:\work\ --files", "rg C:/work/ --files"),
             (r"rg c:\work\ -e same", "rg C:/work/ -e same"),
             (r"grep c:\work\ -Ee same", "grep C:/work/ -Ee same"),
+            (r#"sed c:\work\~draft.txt -e 'p'"#, r#"sed C:/work/~draft.txt -e 'p'"#),
+            (r#"sed c:\work\~draft.txt --expression="s:\d+:n:""#,
+             r#"sed C:/work/~draft.txt --expression="s:\d+:n:""#),
+            (r#"rg c:\work\ &>c:\out.txt --regexp="s:\d+""#,
+             r#"rg C:/work/ &>C:/out.txt --regexp="s:\d+""#),
+            (r#"rg c:\work\ &>>c:\out.txt --files"#, "rg C:/work/ &>>C:/out.txt --files"),
+            (r#"rg "s:\d+" &> --files c:\work"#, r#"rg "s:\d+" &> --files C:/work"#),
             (r#"grep -M 128 "s:\d+" c:\work\data.txt"#, r#"grep -M 128 "s:\d+" C:/work/data.txt"#),
             (r#"rg "c:\work\data.txt" --regexp=same"#, r#"rg "C:/work/data.txt" --regexp=same"#),
             (r#"rg "c:\work\data.txt" -g "*.txt" -ne same > c:\out.txt"#,
@@ -337,8 +344,13 @@ mod tests {
                 expected,
             ));
         }
+        let draft = dir.join("~draft.txt");
+        fs::write(&draft, "SED_LATE_OPTION\n").unwrap();
+        let sed = format!(r#"sed "{}" -ne 'p'"#, draft.display());
+        late.push((run_command(&sed, Some(&display), None).await, "SED_LATE_OPTION"));
         workspace_cache::global().unwatch_root(&dir);
         fs::remove_file(path).unwrap();
+        fs::remove_file(draft).unwrap();
         fs::remove_dir(dir).unwrap();
         let out = result.unwrap();
         assert_eq!(out.exit_code, 0, "{}", out.stderr);

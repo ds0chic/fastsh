@@ -15,6 +15,7 @@ use super::fence::{
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 use super::search::{GREP_FLAGS, RG_FLAGS};
+use super::text_ops::SED_FLAGS;
 
 pub(super) type FetchPipeSpec = (Vec<String>, bool, Option<usize>);
 pub(super) const DYN_EXEC_INTERNAL: &str = "__fastsh_dyn_exec";
@@ -524,8 +525,14 @@ fn scan_word_preview(cmd: &str, start: usize, lookahead: bool) -> Option<&str> {
     if lookahead && (in_sq || in_dq) { None } else { Some(&cmd[start..i]) }
 }
 
-fn redirect_operator_end(bytes: &[u8], start: usize) -> usize {
+fn redirect_operator_end(bytes: &[u8], start: usize) -> Option<usize> {
     let b = bytes[start];
+    if b == b'&' && bytes.get(start + 1) == Some(&b'>') {
+        return Some(start + 2 + usize::from(bytes.get(start + 2) == Some(&b'>')));
+    }
+    if !matches!(b, b'<' | b'>') {
+        return None;
+    }
     let mut end = start + 1;
     if bytes.get(end).is_some_and(|&next| next == b || next == b'&') {
         end += 1;
@@ -533,32 +540,50 @@ fn redirect_operator_end(bytes: &[u8], start: usize) -> usize {
             end += 1;
         }
     }
-    end
+    Some(end)
 }
 
-// Search flags can follow an otherwise ambiguous first positional. Use the
-// existing word scanner and option definitions, and only look ahead in this
-// simple command. None keeps the old native rewrite on uncertain input.
-fn has_explicit_search_mode(tail: &str, rg: bool) -> Option<bool> {
+// Search/script flags can follow an otherwise ambiguous first positional.
+// Look only in this simple command, using the existing option definitions.
+// None keeps the old native rewriting behavior on uncertain input.
+fn has_explicit_program_mode(tail: &str, role: CmdRole) -> Option<bool> {
+    let (flags, long_modes, short_modes): (&[FlagSpec], &[&str], &[char]) = match role {
+        CmdRole::Grep {
+            rg,
+            need_pat: true,
+            next_arg: GrepNextArg::None,
+            end_of_opts: false,
+        } => (
+            if rg { RG_FLAGS } else { GREP_FLAGS },
+            &["regexp", "file", "files"],
+            &['e', 'f'],
+        ),
+        CmdRole::Sed {
+            need_script: true,
+            next_arg: SedNextArg::None,
+            end_of_opts: false,
+            ..
+        } => (SED_FLAGS, &["expression", "file"], &['e', 'f']),
+        _ => return Some(false),
+    };
     const MAX_SCAN_BYTES: usize = 8192;
     let end = crate::output::floor_char_boundary(tail, MAX_SCAN_BYTES);
     let cmd = &tail[..end];
     let bytes = cmd.as_bytes();
     // The first operand can end with an unquoted Windows directory slash.
     let mut pos = scan_word_preview(cmd, 0, true)?.len();
-    let flags = if rg { RG_FLAGS } else { GREP_FLAGS };
     let takes_value = |spec: &FlagSpec| !matches!(spec.arg_type, ArgType::Flag | ArgType::OptStr);
     let mut option_value = false;
     let mut redirect_target = false;
     while let Some(&b) = bytes.get(pos) {
+        if let Some(end) = redirect_operator_end(bytes, pos) {
+            pos = end;
+            redirect_target = true;
+            continue;
+        }
         match b {
             b' ' | b'\t' | b'\r' => { pos += 1; continue; }
             b'\n' | b'|' | b'&' | b';' | b'(' | b')' | b'#' => return Some(false),
-            b'>' | b'<' => {
-                pos = redirect_operator_end(bytes, pos);
-                redirect_target = true;
-                continue;
-            }
             _ => {}
         }
         let raw = scan_word_preview(cmd, pos, true)?;
@@ -577,14 +602,14 @@ fn has_explicit_search_mode(tail: &str, rg: bool) -> Option<bool> {
         }
         if let Some(body) = word.strip_prefix("--") {
             let (name, attached) = body.split_once('=').map_or((body, false), |(name, _)| (name, true));
-            if matches!(name, "regexp" | "file" | "files") {
+            if long_modes.contains(&name) {
                 return Some(true);
             }
             let spec = flags.iter().find(|s| s.long == Some(name) || s.long_aliases.contains(&name))?;
             option_value = !attached && takes_value(spec);
         } else if let Some(group) = word.strip_prefix('-') {
             for (i, flag) in group.char_indices() {
-                if matches!(flag, 'e' | 'f') {
+                if short_modes.contains(&flag) {
                     return Some(true);
                 }
                 let spec = flags.iter().find(|s| s.short == Some(flag))?;
@@ -695,6 +720,12 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                 }
                 continue;
             }
+            if let Some(end) = redirect_operator_end(bytes, i) {
+                out.push_str(&cmd[i..end]);
+                i = end;
+                state.expect_redirect_target = true;
+                continue;
+            }
             if matches!(b, b';' | b'|' | b'&') {
                 out.push(b as char);
                 i += 1;
@@ -718,30 +749,15 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                 (state, word_start, path_policy) = state_stack.pop().unwrap_or_default();
                 continue;
             }
-            if matches!(b, b'>' | b'<') {
-                let end = redirect_operator_end(bytes, i);
-                out.push_str(&cmd[i..end]);
-                i = end;
-                state.expect_redirect_target = true;
-                continue;
-            }
 
             let preview = scan_word_preview(cmd, i, false).unwrap_or_default();
             path_policy = path_rewrite(&state, preview);
             if cfg!(windows) && path_policy == PathRewrite::Literal && may_be_path(preview) {
-                if let CmdRole::Grep {
-                    rg,
-                    need_pat: true,
-                    next_arg: GrepNextArg::None,
-                    end_of_opts: false,
-                } = state.role
-                {
-                    path_policy = match has_explicit_search_mode(&cmd[i..], rg) {
-                        Some(true) => PathRewrite::Normal,
-                        Some(false) => PathRewrite::Literal,
-                        None => PathRewrite::NativeOnly,
-                    };
-                }
+                path_policy = match has_explicit_program_mode(&cmd[i..], state.role) {
+                    Some(true) => PathRewrite::Normal,
+                    Some(false) => PathRewrite::Literal,
+                    None => PathRewrite::NativeOnly,
+                };
             }
             word_start = Some(i);
         }
