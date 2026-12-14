@@ -418,7 +418,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "One command (POSIX subset): no if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a permitted script.")]
+    #[tool(description = "One command (POSIX subset). Windows/Unix built-ins include rg, fd, jq, outline, slice, fetch, websearch. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a script.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -506,7 +506,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Parallel cmds or dependency-ordered jobs; same syntax as run.")]
+    #[tool(description = "Pass one: cmds for parallel commands or jobs for dependencies; same syntax as run.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -726,7 +726,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "run: one command; run_batch: parallel or dependency-ordered jobs; session: persistent processes.",
+            "Use run for one command; prefer run_batch for multiple or dependent commands; use session for persistent processes.",
         )
     }
 
@@ -1266,9 +1266,14 @@ mod tests {
         // Some clients expose tool metadata without the server instructions.
         let run = &parsed[0];
         let description = run["description"].as_str().unwrap();
-        for key in ["POSIX subset", "if/for", "process substitution", "run_batch", "script"] {
+        for key in [
+            "POSIX subset", "outline", "slice", "fetch", "websearch", "if/for",
+            "process substitution", "PowerShell cmdlets", "run_batch", "script",
+        ] {
             assert!(description.contains(key), "missing {key}: {description}");
         }
+        let batch = parsed[1]["description"].as_str().unwrap();
+        assert!(batch.contains("Pass one") && batch.contains("cmds") && batch.contains("jobs"));
         // Compact UTF-8 projection measured on v1.5.3, not a client limit.
         assert!(run["inputSchema"]["properties"]["cmd"].is_object());
         let projection = serde_json::json!({
@@ -1352,7 +1357,7 @@ mod tests {
         let init = resps.iter().find(|v| v["id"] == 1).unwrap();
         let overview = init["result"]["instructions"].as_str().unwrap();
         assert!(!overview.contains(['\n', '`']));
-        for route in ["run:", "run_batch:", "session:"] {
+        for route in ["run for one", "prefer run_batch", "session for persistent"] {
             assert!(overview.contains(route), "missing {route} in {overview}");
         }
 
