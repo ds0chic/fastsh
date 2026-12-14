@@ -204,7 +204,7 @@ impl SessionOutputState {
 struct Session {
     pid: u32,
     job: Arc<OwnedHandle>,
-    stdin_write: Arc<Mutex<Option<OwnedHandle>>>,
+    stdin_write: Arc<parking_lot::Mutex<Option<OwnedHandle>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     abort_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
@@ -232,7 +232,7 @@ fn shutdown_session(mut sess: Session) {
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
     runner_win::signal_event(&sess.shutdown_event);
-    drop(lock_unpoisoned(&sess.stdin_write).take());
+    drop(sess.stdin_write.lock().take());
     if let Some(handle) = sess.pump_thread.take() {
         let _ = handle.join();
     }
@@ -560,7 +560,7 @@ impl SessionManager {
         let session = Session {
             pid,
             job,
-            stdin_write: Arc::new(Mutex::new(Some(stdin_h))),
+            stdin_write: Arc::new(parking_lot::Mutex::new(Some(stdin_h))),
             shared: shared.clone(),
             abort_flag,
             shutdown_event,
@@ -773,7 +773,7 @@ impl SessionManager {
         let start_cursor = {
             let stdin_guard = match deadline {
                 Some(deadline) => lock_stdin_until(&stdin_arc, deadline, once, cancel)?,
-                None => lock_unpoisoned(&stdin_arc),
+                None => stdin_arc.lock(),
             };
             let stdin_h = stdin_guard
                 .as_ref()
@@ -939,26 +939,30 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 const STDIN_NOT_SENT: &str = "session stdin is busy or its wait budget expired; input not sent";
 
 fn lock_stdin_until<'a, T>(
-    stdin: &'a Mutex<T>,
+    stdin: &'a parking_lot::Mutex<T>,
     deadline: Instant,
     once: bool,
     cancel: Option<&AtomicBool>,
-) -> Result<MutexGuard<'a, T>, String> {
+) -> Result<parking_lot::MutexGuard<'a, T>, String> {
     loop {
         check_session_cancel(cancel)?;
-        if !once && Instant::now() >= deadline {
+        if once {
+            return stdin.try_lock().ok_or_else(|| STDIN_NOT_SENT.into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
             return Err(STDIN_NOT_SENT.into());
         }
-        match stdin.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {}
+        // Wake on unlock, even for a sub-5ms budget. A cancellable caller
+        // checks between short wait intervals instead of delaying admission.
+        let attempt = if cancel.is_some() {
+            deadline.min(now + Duration::from_millis(5))
+        } else {
+            deadline
+        };
+        if let Some(guard) = stdin.try_lock_until(attempt) {
+            return Ok(guard);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if once || remaining.is_zero() {
-            return Err(STDIN_NOT_SENT.into());
-        }
-        thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -1879,7 +1883,7 @@ mod tests {
             (Some(50), None, None),
             (None, Some("MUST_NOT_SEND"), Some(50)),
         ] {
-            let held = lock_unpoisoned(&stdin);
+            let held = stdin.lock();
             let (tx, rx) = std::sync::mpsc::channel();
             let result = thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1893,7 +1897,7 @@ mod tests {
             assert_eq!(result.unwrap().unwrap_err(), STDIN_NOT_SENT);
         }
         let cancellation = AtomicBool::new(false);
-        let held = lock_unpoisoned(&stdin);
+        let held = stdin.lock();
         let (start_tx, start_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let cancelled = thread::scope(|scope| {
