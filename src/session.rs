@@ -763,33 +763,45 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
+        let wait_cap = if wait_spec.is_some() {
+            Some(timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000))
+        } else {
+            wait_ms.or(timeout_ms).map(|ms| ms.min(10_000))
+        };
+        let deadline = wait_cap.map(|ms| t0 + Duration::from_millis(ms));
+        let once = wait_cap == Some(0);
         let start_cursor = {
-            let stdin_guard = lock_unpoisoned(&stdin_arc);
+            let stdin_guard = match deadline {
+                Some(deadline) => lock_stdin_until(&stdin_arc, deadline, once, cancel)?,
+                None => lock_unpoisoned(&stdin_arc),
+            };
             let stdin_h = stdin_guard
                 .as_ref()
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
-            // An earlier writer may have held the pipe while this request was cancelled.
+            // Capture the cursor under the stdin lock. After admission to the
+            // native write, timeout/cancellation can no longer say "input not sent".
             let cursor = lock_unpoisoned(&shared.0).end_offset();
             check_session_cancel(cancel)?;
+            if !once && deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(STDIN_NOT_SENT.into());
+            }
             runner_win::write_all_handle(stdin_h, input.as_bytes())?;
             cursor
         };
 
-        if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
+        let Some(deadline) = deadline else {
             let ms = t0.elapsed().as_millis();
             return Ok(format!(
                 "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
                 input.len(),
                 input.len()
             ));
-        }
+        };
 
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, Some(start_cursor), cancel)
+            wait_for_session_condition_until(&shared, spec, deadline, Some(start_cursor), cancel)
         } else {
-            let wait_cap = wait_ms.or(timeout_ms).unwrap_or(200).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap, cancel)
+            wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
         }
         .ok_or(SESSION_CANCELLED)?;
 
@@ -924,6 +936,32 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+const STDIN_NOT_SENT: &str = "session stdin is busy or its wait budget expired; input not sent";
+
+fn lock_stdin_until<'a, T>(
+    stdin: &'a Mutex<T>,
+    deadline: Instant,
+    once: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<MutexGuard<'a, T>, String> {
+    loop {
+        check_session_cancel(cancel)?;
+        if !once && Instant::now() >= deadline {
+            return Err(STDIN_NOT_SENT.into());
+        }
+        match stdin.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => return Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if once || remaining.is_zero() {
+            return Err(STDIN_NOT_SENT.into());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
 fn check_session_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
     if is_cancelled(cancel) {
         return Err(SESSION_CANCELLED.into());
@@ -972,22 +1010,29 @@ fn wait_until_output_or_exit(
     cancel: Option<&AtomicBool>,
 ) -> Option<(String, bool, Option<i32>, bool)> {
     let (lock, cvar) = &**shared;
-    let mut guard = lock_unpoisoned(lock);
-    if wait_cap_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
-        while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step = if cancel.is_some() {
-                deadline.duration_since(now).min(Duration::from_millis(25))
-            } else {
-                deadline.duration_since(now)
-            };
-            let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
-            guard = ng;
+    let guard = lock_unpoisoned(lock);
+    let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
+    wait_for_output_until(guard, cvar, deadline, cancel)
+}
+
+fn wait_for_output_until(
+    mut guard: MutexGuard<'_, SessionOutputState>,
+    cvar: &Condvar,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Option<(String, bool, Option<i32>, bool)> {
+    while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
+        let step = if cancel.is_some() {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining
+        };
+        let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
+        guard = ng;
     }
     finish_wait(drain_eof_grace(guard, cvar, cancel), cancel, true)
 }
@@ -1000,6 +1045,16 @@ fn wait_for_session_condition(
     cancel: Option<&AtomicBool>,
 ) -> Option<(String, bool, Option<i32>, bool)> {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
+    wait_for_session_condition_until(shared, spec, deadline, start_cursor, cancel)
+}
+
+fn wait_for_session_condition_until(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    spec: &WaitForSpec,
+    deadline: Instant,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> Option<(String, bool, Option<i32>, bool)> {
     let (lock, cvar) = &**shared;
 
     match spec {
@@ -1810,6 +1865,39 @@ mod tests {
 
         let killed = mgr.kill(&id).unwrap();
         assert!(killed.contains("killed"), "got: {killed:?}");
+    }
+
+    #[test]
+    fn session_waited_write_can_expire_before_sending_input() {
+        let mgr = SessionManager::new();
+        let started = mgr.start_with_root_opts(REPL, None, None, None, Some(50)).unwrap();
+        let id = started.split_whitespace().nth(1).unwrap();
+        let stdin = lock_unpoisoned(&mgr.sessions)[id].stdin_write.clone();
+        for timeout in [0, 50] {
+            let held = lock_unpoisoned(&stdin);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let refused = platform_cmd("echo MUST_NOT_SEND\r\n", "echo MUST_NOT_SEND\n");
+                    let _ = tx.send(mgr.write_opts(id, refused, Some(timeout), None, None));
+                });
+                let result = rx.recv_timeout(Duration::from_secs(3));
+                // Always release before joining, even if an implementation is blocking.
+                drop(held);
+                result
+            });
+            assert_eq!(result.unwrap().unwrap_err(), STDIN_NOT_SENT);
+        }
+        let okay = platform_cmd("echo ADMITTED\r\n", "echo ADMITTED\n");
+        let immediate = mgr.write_opts(id, okay, Some(0), None, None).unwrap();
+        let rest = if immediate.contains("ADMITTED") {
+            String::new()
+        } else {
+            mgr.read_opts(id, None, Some("ADMITTED"), Some(3_000)).unwrap()
+        };
+        assert!(!immediate.contains("MUST_NOT_SEND") && !rest.contains("MUST_NOT_SEND"));
+        assert!(immediate.contains("ADMITTED") || rest.contains("ADMITTED"));
+        mgr.kill(id).unwrap();
     }
 
     #[test]
