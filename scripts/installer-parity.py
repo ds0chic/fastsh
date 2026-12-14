@@ -460,6 +460,13 @@ def behavior(exe, root, env, side):
     (root/"input.json").write_bytes('{"flag":true,"x":"界"}\n"界"\n'.encode())
     check(cli("run","-q","jq -cr '.' input.json")=='{"flag":true,"x":"界"}\n界\n', "CLI compact and raw")
     print(side,"CLI: version, jq compact and raw",flush=True)
+    in_place=root/"sed-option-value.txt"
+    original=b"c\nother\n"
+    in_place.write_bytes(original)
+    cli("run","-q",f'sed "/c/p" -nie "{in_place}"')
+    check(in_place.read_bytes()==b"c\n" and in_place.with_name(in_place.name+"e").read_bytes()==original,
+          "sed -i optional suffix and line-selection preserved")
+    record(side+": sed optional backup suffix retains the original bytes")
     if side=="B":
         original=env.copy()
         profile=root/"Mock Profile"
@@ -597,12 +604,6 @@ def behavior(exe, root, env, side):
             check(cli("run","-q",sed)=="SED_LATE_OPTION_RESULT\n","late sed script")
             check(call("run",cmd=sed,compact=False).splitlines()[:-1]==["SED_LATE_OPTION_RESULT"],
                   "MCP late sed native file")
-            in_place=late/"sed-option-value.txt"
-            original=b"c\nunmatched\n"
-            in_place.write_bytes(original)
-            cli("run","-q",f'sed "/c/p" -nie "{in_place}"')
-            check(in_place.read_bytes()==b"c\n" and in_place.with_name(in_place.name+"e").read_bytes()==original,
-                  "sed -i optional suffix and line-selection preserved")
             file_out=root/"late-list.txt"
             call("run",cmd=f'rg {native_dir} &> "{file_out}" --files',compact=False)
             check(b"operand.txt" in file_out.read_bytes(),"late list with a combined redirect")
