@@ -206,16 +206,26 @@ impl SafeAtomicFile {
     /// with transient Windows sharing/AV lock backoff, and optionally invalidates
     /// `workspace_cache::global()`. Returns the resolved destination path.
     pub(crate) fn commit(self) -> io::Result<PathBuf> {
-        self.commit_inner(false)
+        self.commit_inner(false, |_| Ok(()))
     }
 
     /// Durable variant of `commit`: calls `File::sync_all()` (`FlushFileBuffers` on
     /// Windows) after flushing the `BufWriter` and before closing/renaming.
     pub(crate) fn commit_durable(self) -> io::Result<PathBuf> {
-        self.commit_inner(true)
+        self.commit_inner(true, |_| Ok(()))
     }
 
-    fn commit_inner(mut self, durable: bool) -> io::Result<PathBuf> {
+    /// Revalidate the resolved target immediately before *each* replacement
+    /// attempt, including after transient Windows sharing delays. Errors
+    /// from the check itself are final, not candidates for a rename retry.
+    pub(crate) fn commit_checked(
+        self,
+        check: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
+        self.commit_inner(false, check)
+    }
+
+    fn commit_inner(mut self, durable: bool, check: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
         if let Some(mut writer) = self.writer.take() {
             writer.flush()?;
             if durable {
@@ -225,7 +235,12 @@ impl SafeAtomicFile {
                 drop(writer);
             }
         }
-        rename_with_backoff(&self.tmp_path, &self.dst_path)?;
+        rename_with_backoff(
+            &self.dst_path,
+            check,
+            || fs::rename(&self.tmp_path, &self.dst_path),
+            is_transient_win_lock,
+        )?;
         self.committed = true;
         if self.invalidate_cache {
             crate::workspace_cache::global().invalidate_file_mutation(&self.dst_path, true);
@@ -301,7 +316,12 @@ fn is_readonly_file(path: &Path) -> bool {
         .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0)
 }
 
-fn rename_with_backoff(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
+fn rename_with_backoff(
+    dst_path: &Path,
+    check: impl Fn(&Path) -> io::Result<()>,
+    mut rename: impl FnMut() -> io::Result<()>,
+    transient: impl Fn(&io::Error) -> bool,
+) -> io::Result<()> {
     let mut attempt = 0usize;
     loop {
         if let Ok(meta) = fs::symlink_metadata(dst_path) {
@@ -315,9 +335,10 @@ fn rename_with_backoff(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
                 ));
             }
         }
-        match fs::rename(tmp_path, dst_path) {
+        check(dst_path)?;
+        match rename() {
             Ok(()) => return Ok(()),
-            Err(err) if is_transient_win_lock(&err) && attempt < RENAME_BACKOFF_MS.len() => {
+            Err(err) if transient(&err) && attempt < RENAME_BACKOFF_MS.len() => {
                 #[cfg(windows)]
                 if err.raw_os_error() == Some(5) && is_readonly_file(dst_path) {
                     return Err(err);
@@ -356,6 +377,35 @@ mod tests {
     impl Drop for TempTestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn a_retry_must_revalidate_and_may_not_retry_a_refusal() {
+        use std::cell::Cell;
+        let dir = TempTestDir::new("retry_check");
+        let target = dir.path.join("notes");
+        fs::write(&target, b"preserve").unwrap();
+        for kind in [io::ErrorKind::Interrupted, io::ErrorKind::InvalidData] {
+            let checks = Cell::new(0);
+            let mut attempts = 0;
+            let result = rename_with_backoff(
+                &target,
+                |path| {
+                    assert_eq!(path, target);
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 { Ok(()) } else { Err(kind.into()) }
+                },
+                || {
+                    attempts += 1;
+                    Err(io::ErrorKind::WouldBlock.into())
+                },
+                |_| true,
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(attempts, 1);
+            assert_eq!(checks.get(), 2);
+            assert_eq!(fs::read(&target).unwrap(), b"preserve");
         }
     }
 

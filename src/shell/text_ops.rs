@@ -526,8 +526,8 @@ impl ShellCommand for UniqCommand {
     }
 }
 
-/// Stage and flush before the final identity and cancellation checks. Once
-/// commit starts, the normal atomic rename (including platform retry) owns it.
+/// Recheck identity and cancellation just before each atomic replacement.
+/// This is not a compare-and-swap against an unrelated concurrent writer.
 fn commit_uniq(
     path: &Path,
     expected: Option<FileStamp>,
@@ -540,14 +540,15 @@ fn commit_uniq(
     }
     let mut staged = SafeAtomicFile::create(path, root, true)?;
     staged.write_all(bytes)?;
-    staged.flush()?;
-    if FileStamp::destination(path)? != expected {
-        return Err(std::io::Error::other("output changed during processing"));
-    }
-    if cancelled() {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    staged.commit().map(|_| ())
+    staged.commit_checked(|target| {
+        if FileStamp::destination(target)? != expected {
+            return Err(std::io::Error::other("output changed during processing"));
+        }
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }).map(|_| ())
 }
 
 pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
