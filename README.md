@@ -68,6 +68,10 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 Built-in `grep` uses basic-regexp operator escaping by default. Write `\(...\)` for groups, `grep -E` for extended patterns like `(a|b)+`, or `grep -F` for literal text. Unlike GNU `grep`, fastsh keeps `-s` as `--case-sensitive` for compatibility with its `rg` flags. For ordinary content searches, `--no-messages` silences file errors without changing the exit status. This does not apply to `--files`.
 
+Built-in `jq` supports `--arg`, `--argjson`, interpolation, dynamic keys, `tojson`, `fromjson`, `ltrimstr` and `rtrimstr`. Use `$name` for identifiers and `$ARGS.named` for arbitrary names; the first binding wins. Missing argument pairs or invalid JSON for `--argjson` return status 2 before the built-in reads stdin or considers external fallback. Known unsupported features may use external jq only without a root. Syntax errors stay local.
+
+For multi-range `slice`, follow the continuation after a clipped line. Very small response budgets can leave no room for a path or continuation. Batch jobs share the existing response budget.
+
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 
 | Target | Raw Size | Distilled Output | Compression | Warm Lookup & Recall |
@@ -122,6 +126,12 @@ The installer leaves custom entries, pre-existing enable/disable overrides and u
 
 Changing the managed server (for example, its `--root` or `env`) stops the extension from using the old launch settings. If `fastsh` is still in `disabledServers` when the server or policy no longer matches, uninstall leaves `mcp.json`, the extension and its receipt together for manual review. It does not re-enable native MCP. Check the intended server, root and disable policy before reconciling these files.
 
+### Session output
+
+`session` supports `start`, `list`, `read`, `write` and `kill`. Waiting reads and writes that request output share one FIFO per session (up to 64 consumers including the active one). A write with no wait parameters sends input without joining that queue.
+
+For reads and writes, the wait budget includes queuing, waiting to send and checking a regex or `port:<N>`. Native writes and brief end-of-stream cleanup are not hard real-time operations. Without `wait_for`, `wait_ms: 0` tries once rather than queuing. If the response says input was sent but output is busy, use `read`; do not resend the input.
+
 ### Client-specific discovery
 
 - **Antigravity:** Fresh App, CLI and IDE setups use the shared `~/.gemini/config/mcp_config.json`; existing legacy configs are not migrated. New server entries request eager loading for `run` only. Use `mcp_fastsh_run` when advertised; `run_batch` and `session` remain on demand via `call_mcp_tool`. Existing entries retain their tool-loading settings. Reinstalling refreshes the command and arguments; pass the same `--root` option to keep an existing scope. To opt in manually, merge `"tools": {"run": {"eager": true}}` under `mcpServers.fastsh` in `~/.gemini/config/mcp_config.json`, preserving other tool settings, and reload MCP. Set `eager` to `false` to opt out. Availability is subject to [client limits and settings](https://antigravity.google/docs/mcp/#configure-eager-tools).
@@ -134,9 +144,9 @@ These are discovery preferences and guidance, not permission changes or guarante
 
 ## Security Boundaries & Opt-Outs
 
-- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
-- **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
-- **`FASTSH_NO_BUILTIN` opt-out & safe external fallback:** When `--root` is not set, eligible read-only/POSIX built-ins (`rg`, `grep`, `fd`, `awk`, `jq`, `sed`, `diff`, `wc`, etc.) automatically fall back to the matching external `PATH` binary (with a stderr notice, while skipping Windows `System32` traps like MS-DOS `find.exe`/`sort.exe`) whenever an unsupported flag is passed. Set `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`) to bypass specific (or all) `fastsh` built-ins unconditionally. If `fastsh` returns `shell parse error`, fall back to the native shell.
+- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, shell-managed redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run with your normal user permissions. Use a VM, container, or Windows Sandbox for untrusted code.
+- **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Initial and redirect validation share the fetch deadline. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
+- **`FASTSH_NO_BUILTIN` and external fallback:** With `--root` or `FASTSH_ROOT`, registered built-ins take priority over opt-outs and do not fall back to external programs. Without a root, eligible built-ins may fall back to a matching `PATH` program for recognized unsupported options. To choose external tools explicitly, set `FASTSH_NO_BUILTIN=awk,jq` or use `1` / `*` for all eligible commands. Shell control built-ins stay internal.
 
 ---
 

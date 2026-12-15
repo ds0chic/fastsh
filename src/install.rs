@@ -801,10 +801,10 @@ fn render_rule_content(
         "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
     );
     out.push_str(&format!(
-        "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
+        "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`; `list` shows sessions.\n"
     ));
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, check the syntax first. Only without `--root` or `FASTSH_ROOT` can `FASTSH_NO_BUILTIN` select external tools.\n"
     ));
     if naming == RuleNaming::AntigravityCallMcp {
         #[cfg(unix)]
@@ -6857,6 +6857,7 @@ model:
             assert!(rule.contains("unsupported flag"), "{rule}");
             assert!(!rule.contains("$(("), "{rule}");
             assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
+            assert!(rule.contains("Only without `--root` or `FASTSH_ROOT`"), "{rule}");
             assert!(rule.contains("compact: true"), "{rule}");
             assert!(rule.contains("max_output_bytes"), "{rule}");
         }

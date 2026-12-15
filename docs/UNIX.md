@@ -50,7 +50,7 @@ No shell startup file or PATH is edited. The Unix default does **not** register 
 ## Runtime boundaries
 
 - The same three MCP tools are exposed: `run`, `run_batch`, and `session`. Commands use the existing POSIX-like subset, not an interactive bash/zsh or a TTY.
-- `--root` guards built-in filesystem operations and the working directory. It is **not** an OS sandbox for child processes or network access. Grant only the filesystem and OS permissions needed for the work.
+- `--root` or `FASTSH_ROOT` guards built-in filesystem operations and the working directory. When a root is set, registered built-ins ignore `FASTSH_NO_BUILTIN` and do not fall back to external programs. It is **not** an OS sandbox for child processes or network access. Grant only the filesystem and OS permissions needed for the work.
 - External programs run with native pipes and process groups. Cleanup covers the managed group, not a process that detaches into another group. Windows continues to use Job Objects.
 - Unix searches revalidate cached file contents against open descriptors and enumerate current directory contents. They do **not** reuse unchecked Windows-specific directory-watcher snapshots. Do not extrapolate Windows cache timings to Unix. Set `FASTSH_NO_CACHE=1` to disable caching.
 - Local usage metrics can be disabled with `FASTSH_NO_METRICS=1`. The default state directory is `~/Library/Application Support/fastsh` on macOS and `$XDG_STATE_HOME/fastsh` (default `~/.local/state/fastsh`) on Linux.

@@ -50,8 +50,8 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. If `fastsh` returns `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
+- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`; `list` shows sessions.
+- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, check the syntax first. Only without `--root` or `FASTSH_ROOT` can `FASTSH_NO_BUILTIN` select external tools.
 ```
 
 ---
@@ -197,12 +197,12 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
 
 ## 4. Environment Overrides
 
-Host attribution prefers the client's name or title. Inherited CLI settings alone do not identify a session. New unknown client IDs longer than 48 slug characters keep a short prefix and an eight-digit code. The code reduces collisions but is not unique. Historical truncated IDs remain separate rows: no old events are rewritten or reassigned. Stats count only valid ledger events, including for the historical total and client list; incomplete or malformed rows are excluded.
+Host attribution prefers the client's name or title. Inherited CLI settings alone do not identify a session. When an unknown client name produces a slug longer than 48 characters, the new ID uses a prefix and an eight-digit hexadecimal code within the same limit. The code reduces collisions but is not unique. Historical truncated IDs remain separate rows: no old events are rewritten or reassigned. Stats count only valid ledger events in the historical total and the selected window; malformed rows are excluded.
 
 | Env Var | Purpose | Example |
 | --- | --- | --- |
 | `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
-| `FASTSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
+| `FASTSH_NO_BUILTIN` | Select external `PATH` tools for eligible commands only without a root | `awk,jq` |
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
@@ -235,10 +235,10 @@ Host attribution prefers the client's name or title. Inherited CLI settings alon
 ## 5. Security Boundaries (`--root`, `fetch` SSRF Policy & Opt-Outs)
 
 1. **`--root` / `FASTSH_ROOT` is a built-in FS fence + `cwd` guardrail, NOT an OS sandbox:**
-   - Covers `fastsh` built-in reads, writes, unlinks, shell redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` (canonicalizing symlinks and NTFS junctions eagerly).
+   - Covers `fastsh` built-in reads, writes, unlinks, shell-managed redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` (canonicalizing symlinks and NTFS junctions eagerly).
    - External binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) still execute under your normal Windows user token with normal process and network access. Do not expose `fastsh mcp` to untrusted prompts or repositories without OS-level isolation (VM, container, or Windows Sandbox).
 2. **`fetch` SSRF policy (`LoopbackOnly` vs `Strict`):**
    - **Direct `fetch` (initial hop):** Uses route-first proxy/WinINET resolution (`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` + Windows WinINET system proxy) and enforces `LoopbackOnly` (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries while blocking cloud IMDS (`169.254.169.254`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), link-local, multicast/reserved IPv4 & IPv6 (`::ffff:0:0/96`, NAT64, Teredo, 6to4, ULA, site-local, `2001:2::/48`), `.local`/`.internal`/`metadata*` hostnames, and DNS failures (fail-closed in `SsrfSafeResolver`).
    - **Cross-origin redirects & `websearch --fetch`:** Enforce `Strict` mode, blocking loopback (`127.0.0.1`, `localhost`, `[::1]`) as well as all private/IMDS/reserved ranges above.
 3. **Built-in opt-outs (`FASTSH_NO_BUILTIN`):**
-   - Set `FASTSH_NO_BUILTIN=awk,jq` (comma-separated) or `FASTSH_NO_BUILTIN=1` / `*` to bypass built-in interception and run external `PATH` executables directly when a command requires full GNU/external behavior.
+   - With `--root` or `FASTSH_ROOT`, registered built-ins ignore opt-outs and do not fall back to external tools. Without a root, set `FASTSH_NO_BUILTIN=awk,jq` for selected tools or `1` / `*` for all eligible commands. Shell control built-ins stay internal.
