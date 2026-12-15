@@ -1844,6 +1844,10 @@ mod tests {
             (r"echo abbd | grep '^ab\{2\}c\?d$'", "abbd"),
             (r"echo '(a|+){}?' | grep '^(a|+){}?$'", "(a|+){}?"),
             (r"echo '+(' | grep '^[[:alpha:]+|]($'", "+("),
+            (r"echo '[' | grep '[[]'", "["),
+            (r"echo 'α[(' | grep '^[[:digit:]α][[]($'", "α[("),
+            (r"echo '5[' | grep '^[[:digit:][]\+$'", "5["),
+            (r"echo '][' | grep '^[]][][]$'", "]["),
             (r"echo ']+(' | grep '^[]][^]]($'", "]+("),
             (r"echo 'a\(' | grep '^a\\($'", r"a\("),
             (r"echo 'α(' | grep '^\p{Greek}($'", "α("),
@@ -1932,6 +1936,7 @@ mod tests {
         for (cmd, expected) in [
             (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
             (r"echo '^a+b$' | grep -F '^a+b$'", "^a+b$"),
+            (r"echo '[[]' | grep -F '[[]'", "[[]"),
             (r"echo cdcd | rg '^(ab|cd)+$'", "cdcd"),
         ] {
             let result = run_command(cmd, None, None).await.unwrap();

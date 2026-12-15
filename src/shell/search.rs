@@ -1801,7 +1801,8 @@ fn search_one_file(
 const BRE_OPERATORS: [char; 10] = ['(', ')', '{', '}', '+', '?', '|', '^', '$', '*'];
 
 /// In basic grep a quantifier at a branch start or after an anchor is a
-/// literal, and can itself be repeated. Leave classes and Rust escapes intact.
+/// literal, and can itself be repeated. Preserve Rust escapes; an inner
+/// opening bracket in a BRE class is literal except for POSIX subclasses.
 fn basic_regex_to_rust(pattern: &str) -> String {
     #[derive(PartialEq)]
     enum Prev {
@@ -1860,6 +1861,23 @@ fn basic_regex_to_rust(pattern: &str) -> String {
                         }
                     }
                 }
+            }
+            '[' if class_depth > 0 => {
+                // Scan only to the next bracket. A malformed subclass must
+                // not repeatedly search the remaining pattern for a closer.
+                let rest = chars.as_str();
+                if let Some(&delim @ (b':' | b'=' | b'.')) = rest.as_bytes().first() {
+                    if let Some(end) = rest.find(['[', ']']) {
+                        let bytes = rest.as_bytes();
+                        if end > 2 && bytes[end] == b']' && bytes[end - 1] == delim {
+                            out.push('[');
+                            out.push_str(&rest[..=end]);
+                            chars = rest[end + 1..].chars();
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(r"\[");
             }
             '[' => {
                 class_depth += 1;
@@ -2053,7 +2071,7 @@ pub(super) fn run_search_sync(
 
     // Keep original labels for --counts; plain patterns need no extra copies.
     let translated;
-    let matcher_patterns = if basic_regexp && patterns.iter().any(|p| p.contains(BRE_OPERATORS)) {
+    let matcher_patterns = if basic_regexp && patterns.iter().any(|p| p.contains(BRE_OPERATORS) || p.contains('[')) {
         translated = patterns
             .iter()
             .map(|p| basic_regex_to_rust(p))
