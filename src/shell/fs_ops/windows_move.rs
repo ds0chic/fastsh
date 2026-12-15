@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ,
 };
 
-fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(super) fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the file stays open and the class, buffer and size agree.
     let ok = unsafe {
@@ -39,12 +39,15 @@ fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
+pub(super) fn open_attributes(path: &Path) -> io::Result<File> {
+    File::options().access_mode(FILE_READ_ATTRIBUTES).open(path)
+}
+
 /// For ordinary copies only, identity can be unavailable on some providers.
 /// Compare two live handles; do not substitute size, timestamps or a 64-bit ID.
 pub(super) fn same_file(src: &Path, dst: &Path) -> io::Result<bool> {
-    let open = |path: &Path| File::options().access_mode(FILE_READ_ATTRIBUTES).open(path);
-    let input = open(src)?;
-    let output = open(dst)?;
+    let input = open_attributes(src)?;
+    let output = open_attributes(dst)?;
     Ok(identity(&input)? == identity(&output)?)
 }
 

@@ -2698,6 +2698,65 @@ fn check_copy_target(target: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Capture identity from an open file rather than consulting the input
+/// pathname again. Size and time detect ordinary edits during processing;
+/// neither is a substitute for native identity.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct FileStamp {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: (u64, [u8; 16]),
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    pub(super) fn from_file(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            identity: file_identity(&meta),
+            #[cfg(windows)]
+            identity: windows_move::identity(file)?,
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    pub(super) fn destination(path: &Path) -> io::Result<Option<Self>> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular output file"));
+        }
+        #[cfg(unix)]
+        let stamp = Self {
+            identity: file_identity(&meta),
+            len: meta.len(),
+            modified: meta.modified()?,
+        };
+        #[cfg(windows)]
+        let stamp = Self::from_file(&windows_move::open_attributes(path)?)?;
+        Ok(Some(stamp))
+    }
+
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
 // Both top-level and recursive copies reach this guard before opening the
 // destination for writing. Distinct canonical paths may be hard links.
 fn check_distinct_copy(src: &Path, target: &Path, meta: &fs::Metadata) -> io::Result<()> {
@@ -2705,11 +2764,7 @@ fn check_distinct_copy(src: &Path, target: &Path, meta: &fs::Metadata) -> io::Re
         return Ok(());
     }
     #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        let input = fs::metadata(src)?;
-        input.dev() == meta.dev() && input.ino() == meta.ino()
-    };
+    let same = file_identity(&fs::metadata(src)?) == file_identity(meta);
     #[cfg(windows)]
     let same = windows_move::same_file(src, target).unwrap_or_else(|_| {
         // Retain the name-based check for providers without FileIdInfo.

@@ -9,7 +9,7 @@ use grep_matcher::{Captures, Matcher};
 use grep_regex::RegexMatcherBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
-use crate::atomic_fs::{write_atomic_safe, SafeAtomicFile};
+use crate::atomic_fs::SafeAtomicFile;
 use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
@@ -17,7 +17,7 @@ use super::fence::{
     check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
     ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs, PipeReadAdapter};
+use super::fs_ops::{arg_strings, read_text_inputs, FileStamp, PipeReadAdapter};
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
 
 // ============================================================================
@@ -526,6 +526,30 @@ impl ShellCommand for UniqCommand {
     }
 }
 
+/// Stage and flush before the final identity and cancellation checks. Once
+/// commit starts, the normal atomic rename (including platform retry) owns it.
+fn commit_uniq(
+    path: &Path,
+    expected: Option<FileStamp>,
+    bytes: &[u8],
+    root: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut staged = SafeAtomicFile::create(path, root, true)?;
+    staged.write_all(bytes)?;
+    staged.flush()?;
+    if FileStamp::destination(path)? != expected {
+        return Err(std::io::Error::other("output changed during processing"));
+    }
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    staged.commit().map(|_| ())
+}
+
 pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
@@ -551,66 +575,166 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
         return 2;
     }
 
-    let input_files: Vec<String> = files.iter().take(1).cloned().collect();
-    let output_file = files.get(1).filter(|s| s.as_str() != "-").cloned();
-    let lines = match read_text_inputs(&input_files, cwd, ctx, stdin, "uniq", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
-
-    let mut groups: Vec<(String, usize)> = Vec::new();
-    for line in lines {
-        let same = groups.last().is_some_and(|(prev, _)| {
-            if ignore_case {
-                prev.eq_ignore_ascii_case(&line)
-            } else {
-                prev == &line
-            }
-        });
-        if same {
-            if let Some(last) = groups.last_mut() {
-                last.1 += 1;
-            }
-        } else {
-            groups.push((line, 1));
-        }
+    let input_files = &files[..files.len().min(1)];
+    let output = files.get(1).filter(|s| s.as_str() != "-");
+    let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
+    if aborted() {
+        return 124;
     }
-
-    let mut out = String::new();
-    for (line, count) in groups {
-        if only_dups && count < 2 {
-            continue;
-        }
-        if only_unique && count > 1 {
-            continue;
-        }
-        if show_count {
-            out.push_str(&format!("{count:>7} {line}\n"));
-        } else {
-            out.push_str(&format!("{line}\n"));
-        }
-    }
-    if let Some(out_raw) = output_file {
-        if raw_implies_dir_target(&out_raw) {
-            let _ = stderr.write_line(&format!("uniq: {out_raw}: Is a directory"));
+    let mut in_place = None;
+    let mut destination = None;
+    if let Some(raw) = output.filter(|raw| !super::fence::is_null_device(raw)) {
+        if raw_implies_dir_target(raw) {
+            let _ = stderr.write_line(&format!("uniq: {raw}: Is a directory"));
             return 2;
         }
-        let resolved = match ctx.resolve_path(cwd, &out_raw, PathAccess::Write) {
-            Ok(p) => p,
+        let path = match ctx.resolve_path(cwd, raw, PathAccess::Write) {
+            Ok(path) => path,
             Err(msg) => {
                 let _ = stderr.write_line(&msg);
                 return 1;
             }
         };
-        if let Err(e) = validate_safe_write_path_components(&resolved, false) {
-            let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
-            return 2;
+        let stamp = match validate_safe_write_path_components(&path, false)
+            .and_then(|_| FileStamp::destination(&path))
+        {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                let _ = stderr.write_line(&format!("uniq: {raw}: {e}"));
+                return 2;
+            }
+        };
+        if let (Some(target), Some(src)) = (stamp, input_files.first().filter(|s| {
+            s.as_str() != "-" && !super::fence::is_null_device(s)
+        })) {
+            let source = match ctx.resolve_path(cwd, src, PathAccess::Read) {
+                Ok(path) => path,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return 1;
+                }
+            };
+            // Hold the very input handle whose identity we checked. Never
+            // re-read an in-place operand through the cache or by pathname.
+            let snapshot = (|| -> std::io::Result<Option<Vec<u8>>> {
+                let mut file = std::fs::File::open(source)?;
+                let stamp = FileStamp::from_file(&file)?;
+                if !stamp.same_file(&target) {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                if target != stamp || FileStamp::from_file(&file)? != stamp {
+                    return Err(std::io::Error::other("input changed during processing"));
+                }
+                Ok(Some(bytes))
+            })();
+            match snapshot {
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("uniq: {src}: {e}"));
+                    return 2;
+                }
+                Ok(Some(bytes)) => {
+                    let (decoded, encoding) = crate::encoding::decode_bytes_smart_with_encoding(
+                        &bytes, ctx.fallback_preference(), true,
+                    );
+                    // Valid UTF-8 can still carry embedded binary data. Reject
+                    // decoded NULs without confusing UTF-16 code units for NULs.
+                    if decoded.text.contains('\0') {
+                        let _ = stderr.write_line("uniq: refusing to edit binary input in place");
+                        return 2;
+                    }
+                    if let Err(msg) = crate::encoding::verify_lossless_source_roundtrip(
+                        &bytes, &decoded, encoding,
+                    ) {
+                        let _ = stderr.write_line(&format!("uniq: {src}: {msg}"));
+                        return 2;
+                    }
+                    in_place = Some((decoded.text, encoding));
+                }
+                Ok(None) => {}
+            }
         }
-        if let Err(e) = write_atomic_safe(&resolved, out.as_bytes(), ctx.root.as_deref(), true) {
-            let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
+        destination = Some((path, stamp));
+    }
+
+    let mut out = String::new();
+    let mut group: Option<(&str, &str, usize)> = None;
+    let mut flush = |(line, ending, count): (&str, &str, usize)| {
+        if (only_dups && count < 2) || (only_unique && count > 1) {
+            return;
+        }
+        if show_count {
+            out.push_str(&format!("{count:>7} "));
+        }
+        out.push_str(line);
+        out.push_str(ending);
+    };
+    let normal;
+    let lines: Box<dyn Iterator<Item = (&str, &str)> + '_> = if let Some((text, encoding)) = &in_place {
+        let text = if *encoding == crate::encoding::SourceEncoding::Utf8 {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            text
+        };
+        Box::new(text.split_inclusive('\n').map(|line| {
+            if let Some(body) = line.strip_suffix("\r\n") {
+                (body, "\r\n")
+            } else if let Some(body) = line.strip_suffix('\n') {
+                (body, "\n")
+            } else {
+                (line, "")
+            }
+        }))
+    } else {
+        normal = match read_text_inputs(input_files, cwd, ctx, stdin, "uniq", stderr) {
+            Ok(lines) => lines,
+            Err(code) => return code,
+        };
+        Box::new(normal.iter().map(|line| (line.as_str(), "\n")))
+    };
+    for (line, ending) in lines {
+        if aborted() {
+            return 124;
+        }
+        if let Some((first, eol, count)) = group {
+            if (ignore_case && line.eq_ignore_ascii_case(first)) || line == first {
+                // Preserve the retained line's terminator without inventing a
+                // final newline for an unterminated last group.
+                group = Some((first, if ending.is_empty() { "" } else { eol }, count + 1));
+                continue;
+            }
+            flush((first, eol, count));
+        }
+        group = Some((line, ending, 1));
+    }
+    if let Some(group) = group {
+        flush(group);
+    }
+    if let Some((path, stamp)) = destination {
+        let bytes = match in_place {
+            Some((text, encoding)) => {
+                if encoding == crate::encoding::SourceEncoding::Utf8 && text.starts_with('\u{feff}') {
+                    out.insert(0, '\u{feff}');
+                }
+                match crate::encoding::encode_text_for_source(&out, encoding) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&format!("uniq: {msg}"));
+                        return 2;
+                    }
+                }
+            }
+            None => out.into_bytes(),
+        };
+        if let Err(e) = commit_uniq(&path, stamp, &bytes, ctx.root.as_deref(), aborted) {
+            if e.kind() == std::io::ErrorKind::Interrupted && aborted() {
+                return 124;
+            }
+            let _ = stderr.write_line(&format!("uniq: {}: {e}", path.display()));
             return if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
         }
-    } else if !out.is_empty() {
+    } else if output.is_none() && !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
     0
@@ -1808,6 +1932,57 @@ mod tests {
     use crate::shell::run_command;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn uniq_checks_identity_and_cancellation_before_commit() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fastsh_uniq_commit_{nonce}"));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.txt");
+        fs::write(&path, b"old\n").unwrap();
+        let stamp = super::FileStamp::destination(&path).unwrap();
+        let cancelled = super::commit_uniq(&path, stamp, b"new", None, || {
+            fs::read_dir(&dir).unwrap().count() == 2
+        });
+        assert_eq!(cancelled.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        assert!(super::commit_uniq(&path, None, b"new", None, || false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uniq_rewrites_only_lossless_snapshots_with_original_line_endings() {
+        use crate::encoding::{encode_text_for_source, SourceEncoding};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("fastsh_uniq_edit_{nonce}"));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        for encoding in [
+            SourceEncoding::Utf8,
+            SourceEncoding::Utf16Le { bom: true },
+            SourceEncoding::Utf16Be { bom: true },
+        ] {
+            let bom = if encoding == SourceEncoding::Utf8 { "\u{feff}" } else { "" };
+            let before = encode_text_for_source(&format!("{bom}甲\r\n甲\n乙\n丙\r\n丙"), encoding).unwrap();
+            let after = encode_text_for_source(&format!("{bom}甲\r\n乙\n丙"), encoding).unwrap();
+            fs::write(&file, before).unwrap();
+            let result = run_command("uniq notes.txt ./notes.txt", dir.to_str(), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            assert_eq!(fs::read(&file).unwrap(), after);
+        }
+        let alias = dir.join("linked.txt");
+        let binary = b"\0\0\0a\n\0\0\0a\n";
+        fs::write(&file, binary).unwrap();
+        if fs::hard_link(&file, &alias).is_ok() {
+            let result = run_command("uniq notes.txt linked.txt", dir.to_str(), None).await.unwrap();
+            assert_ne!(result.exit_code, 0);
+            assert_eq!(fs::read(&alias).unwrap(), binary);
+        }
+        assert_eq!(fs::read(&file).unwrap(), binary);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cancelled_sed_in_place_leaves_source_and_backup_untouched() {
