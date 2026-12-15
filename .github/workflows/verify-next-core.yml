@@ -57,7 +57,7 @@ jobs:
         env:
           FASTSH_NO_METRICS: "1"
         run: |
-          import hashlib, json, os, subprocess, tempfile
+          import hashlib, json, os, re, subprocess, tempfile
           from pathlib import Path
 
           def require(ok, detail):
@@ -105,7 +105,10 @@ jobs:
                   output = call(3, "run", cmd='REPORT_PATTERN=*.txt; echo "$REPORT_PATTERN"')
                   require("*.txt" in output.splitlines(), output)
                   batch = call(4, "run_batch", cmds=["echo first-ok", "echo second-ok"])
-                  require("first-ok" in batch and "second-ok" in batch, batch)
+                  lines = batch.splitlines()
+                  require(lines.count("first-ok") == 1 and lines.count("second-ok") == 1, batch)
+                  # A partly failed batch is not an MCP error. Require the success-only footer.
+                  require(re.fullmatch(r"\[\d+ms \u00b7 2 jobs \u00b7 2 built-in\]", lines[-1]), batch)
                   require("no active sessions" in call(5, "session", action="list"), "session list")
                   proc.stdin.close()
                   require(proc.wait(timeout=10) == 0, "MCP exit")
