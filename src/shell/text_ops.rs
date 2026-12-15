@@ -1492,6 +1492,11 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 code = 2;
                 continue;
             }
+            if super::fence::is_null_device(f) {
+                let _ = stderr.write_line(&format!("sed: couldn't edit {f}: not a regular file"));
+                code = 2;
+                continue;
+            }
             let clean = match ctx.resolve_path(cwd, f, PathAccess::Write) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -1862,6 +1867,9 @@ pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 return Err(2);
             }
             return Ok(split_diff_lines(&buf, ctx, strip_cr));
+        }
+        if super::fence::is_null_device(p) {
+            return Ok(split_diff_lines(&[], ctx, strip_cr));
         }
         let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
             Ok(resolved) => resolved,

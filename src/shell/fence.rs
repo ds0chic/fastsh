@@ -19,9 +19,12 @@ pub(crate) enum PathAccess {
 pub(crate) fn is_null_device(raw: &str) -> bool {
     raw == "/dev/null"
         || (cfg!(windows)
-            && (raw.eq_ignore_ascii_case("NUL")
+            && (raw.eq_ignore_ascii_case("/dev/null")
+                || raw.eq_ignore_ascii_case("NUL")
                 || raw.eq_ignore_ascii_case(r"\\.\NUL")
-                || raw.eq_ignore_ascii_case(r"\\?\NUL")))
+                || raw.eq_ignore_ascii_case(r"\\?\NUL")
+                || raw.eq_ignore_ascii_case("//./NUL")
+                || raw.eq_ignore_ascii_case("//?/NUL")))
 }
 
 #[derive(Clone)]

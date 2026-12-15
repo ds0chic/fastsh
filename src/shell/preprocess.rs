@@ -5746,6 +5746,9 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
         if word_needs_bash_eval(w) || word_needs_assign_eval(w) {
             return true;
         }
+        if literal_word_text(w).is_some_and(|raw| is_null_device(&raw)) {
+            return true;
+        }
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
             // Open every output ourselves, including explicit null sinks.
             return true;

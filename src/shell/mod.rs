@@ -453,6 +453,55 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn null_stream_names_are_platform_specific_and_exact() {
+        use super::fence::is_null_device;
+        assert!(is_null_device("/dev/null"));
+        for name in ["NUL", "nul", r"\\.\NUL", r"\\?\NUL", "//./NUL", "//?/NUL", "/DEV/NULL"] {
+            assert_eq!(is_null_device(name), cfg!(windows), "{name}");
+        }
+        for name in ["null", "nul.txt", "NUL/data", "/dev/nullx", "/dev/null/child"] {
+            assert!(!is_null_device(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_null_streams_never_consume_implicit_input() {
+        let dir = std::env::temp_dir().join(format!("fastsh_empty_streams_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "line\n").unwrap();
+        for command in [
+            "echo line | cat /dev/null",
+            "echo line | head /dev/null",
+            "echo line | tail /dev/null",
+            "echo line | sort /dev/null",
+            "echo line | uniq /dev/null",
+            "echo line | sed -n p /dev/null",
+            "echo line | cut -c 1 /dev/null",
+            "diff /dev/null /dev/null",
+            "cat < /dev/null",
+            "cat < '/dev/null'",
+            "uniq notes.txt /dev/null",
+        ] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
+            assert!(out.stdout.is_empty(), "{command}: {}", out.stdout);
+        }
+        for command in ["wc -l /dev/null", "wc -l /dev/null notes.txt"] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
+            assert_eq!(out.stdout.split_whitespace().next(), Some("0"));
+        }
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("NUL"), "ordinary file\n").unwrap();
+            let out = run_command_with_root("cat NUL", dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(out.stdout, "ordinary file\n");
+        }
+        workspace_cache::global().unwatch_root(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn rooted_assignments_keep_patterns_literal() {
         let dir = std::env::temp_dir().join(format!("fastsh_pattern_{}", std::process::id()));

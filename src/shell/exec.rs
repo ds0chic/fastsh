@@ -2526,6 +2526,13 @@ async fn open_input_redirect_async(
     raw_path: String,
     root: Option<PathBuf>,
 ) -> Result<ShellPipeReader, String> {
+    if super::fence::is_null_device(&raw_path) {
+        // Keep an explicit EOF stream distinguishable from a missing stdin.
+        // Search tools must not fall back to walking the working directory.
+        let (reader, writer) = pipe();
+        drop(writer);
+        return Ok(reader);
+    }
     tokio::task::spawn_blocking(move || {
         let resolved = resolve_arg_path(&cwd, &raw_path);
         if let Some(ref r) = root {

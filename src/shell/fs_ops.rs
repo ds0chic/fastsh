@@ -19,7 +19,7 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, canonicalize_with_missing_tail, check_path_within_clean_root,
     check_path_within_root,
-    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
+    is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
@@ -234,6 +234,9 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     };
     let mut lines = Vec::new();
     for f in targets {
+        if is_null_device(&f) {
+            continue;
+        }
         let data: Arc<Vec<u8>> = if f == "-" {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
@@ -405,6 +408,9 @@ where
     }
     let mut planned: Vec<Target> = Vec::with_capacity(targets.len());
     for f in &targets {
+        if is_null_device(f) {
+            continue;
+        }
         if f == "-" {
             planned.push(Target::Stdin);
             continue;
@@ -1036,6 +1042,9 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let mut lines_remaining = max_lines;
 
     for path_str in files {
+        if is_null_device(&path_str) {
+            continue;
+        }
         if lines_remaining == Some(0) {
             if path_str != "-" {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -1501,7 +1510,8 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
             return 124;
         }
         let mut wrote_header = false;
-        let full = if path_str == "-" {
+        let null = is_null_device(path_str);
+        let full = if null || path_str == "-" {
             None
         } else {
             match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
@@ -1533,7 +1543,9 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
         }
 
-        let mut reader: Box<dyn BufRead + '_> = if let Some(full) = full {
+        let mut reader: Box<dyn BufRead + '_> = if null {
+            Box::new(io::empty())
+        } else if let Some(full) = full {
             let mut f = match File::open(&full) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1827,6 +1839,9 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                 return Err("wc: aborted".to_string());
                             }
+                            if is_null_device(f) {
+                                return Ok(WcCounts::default());
+                            }
                             let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                             count_wc_file(
                                 &full,
@@ -1888,6 +1903,8 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         continue;
                     }
                 }
+            } else if is_null_device(f) {
+                WcCounts::default()
             } else {
                 let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
                     Ok(p) => p,
