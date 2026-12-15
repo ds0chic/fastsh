@@ -1012,22 +1012,31 @@ fn client_slug(low: &str) -> String {
     if low.contains('\\') || low.contains('/') || low.contains(':') || low.contains('@') {
         return "other".to_string();
     }
+    // A natural slug has only single separators. Reserve "--" for long
+    // names, so neither readers nor UI have to guess from a hex-looking word.
     let mut slug = String::new();
-    for ch in low.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-        } else if !slug.is_empty() && !slug.ends_with('-') {
+    let mut separate = false;
+    for ch in low.bytes() {
+        if !ch.is_ascii_alphanumeric() {
+            separate = !slug.is_empty();
+            continue;
+        }
+        if slug.len() + usize::from(separate) >= 48 {
+            let hash = low.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            return format!("{}--{:08x}", slug[..38].trim_end_matches('-'), hash as u32);
+        }
+        if separate {
             slug.push('-');
+            separate = false;
         }
-        if slug.len() >= 48 {
-            break;
-        }
+        slug.push(char::from(ch));
     }
-    let trimmed = slug.trim_end_matches('-');
-    if trimmed.is_empty() {
+    if slug.is_empty() {
         "other".to_string()
     } else {
-        trimmed.to_string()
+        slug
     }
 }
 
@@ -1484,6 +1493,21 @@ mod tests {
             find_agent("opencode").unwrap().config.preferred_alt_file_name,
             Some("opencode.jsonc")
         );
+    }
+
+    #[test]
+    fn unknown_client_slugs_hash_only_when_normalized_content_overflows() {
+        let exact = "a".repeat(48);
+        assert_eq!(normalize_client(&format!("{exact} ... ")), exact);
+        assert_eq!(normalize_client(&format!("{exact}@example.org")), "other");
+        assert_eq!(normalize_client(&format!("{exact}/report")), "other");
+        let edge = format!("{}-{}", "a".repeat(37), "b".repeat(11));
+        let id = normalize_client(&edge);
+        assert_eq!(id.len(), 47);
+        assert!(id.starts_with(&format!("{}--", "a".repeat(37))));
+        let natural = "garden-inventory-weekly-reporting-host-deadbeef";
+        assert_eq!(normalize_client(natural), natural);
+        assert_eq!(normalize_client("garden-inventory-weekly-reporting-host--deadbeef"), natural);
     }
 
     #[test]

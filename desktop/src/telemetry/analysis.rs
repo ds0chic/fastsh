@@ -673,6 +673,27 @@ mod tests {
     }
 
     #[test]
+    fn long_client_rows_keep_the_same_ids_and_visible_codes_as_cli() {
+        let a = "garden-inventory-weekly-reporting-host--ad2ea7c6";
+        let b = "garden-inventory-weekly-reporting-host--a349d826";
+        let old = "garden-inventory-weekly-reporting-host-team-west";
+        let events = [a, b, old].map(|name| sample_event(1_000_000, name, "demo", 0, "abc"));
+        let mut filter = FilterSpec {
+            window: TimeWindow::All, drill_date: None, client: None, project: None,
+        };
+        let all = aggregate_snapshot(&events, &filter, &SavingsParams::default(), 0, 1_010_000);
+        assert_eq!(all.by_client.len(), 3);
+        assert!(format_markdown_summary(&all).contains("Garden Inventory Weekly Reporting Host · ad2ea7c6"));
+        filter.client = Some(b.to_owned());
+        let one = aggregate_snapshot(&events, &filter, &SavingsParams::default(), 0, 1_010_000);
+        assert_eq!(one.by_client.len(), 1);
+        assert_eq!(one.by_client[0].id, b);
+        assert_eq!(one.by_client[0].name, "Garden Inventory Weekly Reporting Host · a349d826");
+        assert_eq!(super::client_display_name("garden-inventory-weekly-reporting-host-deadbeef"),
+            "Garden Inventory Weekly Reporting Host Deadbeef");
+    }
+
+    #[test]
     fn client_display_name_maps_official_agents_cli_and_slug_fallback() {
         assert_eq!(super::client_display_name("antigravity"), "Antigravity");
         assert_eq!(super::client_display_name("oh-my-pi"), "Oh-My-Pi");

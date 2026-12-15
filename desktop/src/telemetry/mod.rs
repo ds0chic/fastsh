@@ -355,6 +355,19 @@ pub(super) fn split_trimmed_bytes(ev: &MetricEvent) -> (u64, u64) {
     }
 }
 
+// Only this reserved shape is generated for long names. Ordinary IDs
+// (including natural hex words) keep their existing title-case presentation.
+fn long_client_parts(id: &str) -> Option<(&str, &str)> {
+    let (prefix, code) = id.split_once("--")?;
+    ((37..=38).contains(&prefix.len())
+        && prefix.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && code.len() == 8
+        && code.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        .then_some((prefix, code))
+}
+
 fn title_case_slug(id: &str) -> String {
     let mut parts = Vec::new();
     for seg in id.split(['-', '_']) {
@@ -405,7 +418,10 @@ pub fn client_display_name(id: &str) -> Cow<'static, str> {
         "vscode" => Cow::Borrowed("VS Code"),
         "cli" | "fastsh-cli" => Cow::Borrowed("CLI"),
         "" | "other" | "unknown" => Cow::Borrowed("Other"),
-        _ => Cow::Owned(title_case_slug(id)),
+        _ => Cow::Owned(match long_client_parts(id) {
+            Some((prefix, code)) => format!("{} · {code}", title_case_slug(prefix)),
+            None => title_case_slug(id),
+        }),
     }
 }
 

@@ -1566,11 +1566,42 @@ pub fn resolve_mcp_client(raw: &str) -> String {
     }))
 }
 
+// Only this reserved shape is generated for long names. Ordinary IDs
+// (including natural hex words) keep their existing title-case presentation.
+fn long_client_parts(id: &str) -> Option<(&str, &str)> {
+    let (prefix, code) = id.split_once("--")?;
+    ((37..=38).contains(&prefix.len())
+        && prefix.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && code.len() == 8
+        && code.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        .then_some((prefix, code))
+}
+
+// The MCP layer has already normalized the raw name. Preserve generated
+// IDs on the event and filter paths; the raw-name parser never reserves
+// user-supplied punctuation.
+fn metric_client_id(client: &str) -> String {
+    if long_client_parts(client).is_some() {
+        client.to_owned()
+    } else {
+        normalize_client(client)
+    }
+}
+
 fn client_display_name(id: &str) -> String {
     let known = crate::agents::display_name(id);
     if known != "Other" || id == "other" {
         return known.to_string();
     }
+    if let Some((prefix, code)) = long_client_parts(id) {
+        return format!("{} · {code}", title_case_client(prefix));
+    }
+    title_case_client(id)
+}
+
+fn title_case_client(id: &str) -> String {
     id.split('-')
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -1997,7 +2028,7 @@ pub fn build_run_event(
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
-        client: normalize_client(client),
+        client: metric_client_id(client),
         project,
         tool: tool.to_string(),
         ops,
@@ -2116,7 +2147,7 @@ pub fn build_batch_event(
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
-        client: normalize_client(client),
+        client: metric_client_id(client),
         project,
         tool: tool.to_string(),
         ops,
@@ -2163,7 +2194,7 @@ pub fn build_session_event(
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
-        client: normalize_client(client),
+        client: metric_client_id(client),
         project,
         tool: "session".to_string(),
         ops: vec![op.clone()],
@@ -2316,7 +2347,7 @@ fn aggregate_with_date_range_inner(
     let c_filter = client_filter
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(normalize_client);
+        .map(metric_client_id);
     let p_filter = project_filter
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
@@ -3922,6 +3953,49 @@ mod tests {
             ),
             "fastsh"
         );
+    }
+
+    #[test]
+    fn long_client_ids_survive_event_builders_history_and_dashboard_filters() {
+        let old = "garden-inventory-weekly-reporting-host-team-west";
+        let a = normalize_client(&format!("{old}-alpha"));
+        let b = normalize_client(&format!("{old}-bravo"));
+        assert_eq!(a, "garden-inventory-weekly-reporting-host--ad2ea7c6");
+        assert_eq!(b, "garden-inventory-weekly-reporting-host--a349d826");
+        let output = mk_run_out("ok", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let run = build_run_event(&a, "run", "echo ok", None, &output, &fmt);
+        let batch = build_batch_event(
+            &b, "batch",
+            &[BatchJob {
+                id: None, cmd: "echo ok".into(), cwd: None, timeout_ms: None,
+                after: vec![], after_any: vec![],
+            }],
+            &BatchOutput { results: vec![Ok(output)], total_elapsed_ms: 4 }, &fmt,
+        );
+        let session = build_session_event(&a, "list", None, 2, 4, false);
+        assert_eq!(run.client, a);
+        assert_eq!(batch.client, b);
+        assert_eq!(session.client, a);
+        let now = now_unix_ms();
+        let events = [run, batch, session, make_dated_event(now, old, "demo")];
+        let snap = aggregate(&events, TimeWindow::All, None, None, vec![], now);
+        assert_eq!(snap.by_client.len(), 3);
+        assert!(snap.available_clients.iter().any(|id| id == old));
+        let label = "Garden Inventory Weekly Reporting Host · ad2ea7c6";
+        assert!(format_stats_cli(&snap).contains(label));
+        let view = aggregate(&events, TimeWindow::All, Some(&a), None, vec![], now);
+        let web = serde_json::to_value(&view).unwrap();
+        assert_eq!(web["filtered_events"], 2);
+        assert_eq!(web["by_client"][0]["id"], a);
+        assert_eq!(web["by_client"][0]["name"], label);
+        assert_eq!(client_display_name("garden-inventory-weekly-reporting-host-deadbeef"),
+            "Garden Inventory Weekly Reporting Host Deadbeef");
     }
 
     #[test]
