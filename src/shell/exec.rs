@@ -20,7 +20,7 @@ use futures::FutureExt;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::builtins_code::{
-    run_jq_sync, run_outline_sync, run_slice_sync, JqCommand, OutlineCommand, SliceCommand,
+    run_jq_sync, run_outline_sync, run_prepared_jq, run_slice_sync, JqCommand, JqPlan, OutlineCommand, SliceCommand,
 };
 use crate::builtins_text::{
     run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
@@ -1132,12 +1132,27 @@ struct OptOutBuiltinCommand {
     deadline: Option<Instant>,
 }
 
+// A jq plan owns the validated bindings and AST. No caller needs to parse
+// twice, consume stdin to decide, or inspect a builtin's output to retry.
+fn choose_builtin(name: &str, args: &[String], ctx: &ExecCtx) -> Result<Option<JqPlan>, (i32, String)> {
+    if !is_unsupported_flag_fallback_allowed(name, ctx) {
+        return Ok(None);
+    }
+    if name == "jq" {
+        return match JqPlan::prepare(args) {
+            JqPlan::Unsupported(code, reason) => Err((code, reason)),
+            plan => Ok(Some(plan)),
+        };
+    }
+    if let Some(reason) = check_unsupported_flag_for_fallback(name, args) {
+        return Err((2, reason));
+    }
+    Ok(None)
+}
+
 fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
     if name == "find" {
         return super::search::check_find_unsupported_expr(args);
-    }
-    if name == "jq" {
-        return crate::builtins_code::check_jq_unsupported_expr(args);
     }
     let (specs, opts): (&[FlagSpec], ParseOptions) = match name {
         "rg" => (super::search::RG_FLAGS, ParseOptions::default()),
@@ -1271,8 +1286,10 @@ impl ShellCommand for OptOutBuiltinCommand {
             if !is_unsupported_flag_fallback_allowed(name, &self.ctx) {
                 return self.builtin.execute(context);
             }
-            let Some(reason) = check_unsupported_flag_for_fallback(name, &arg_strings(&context.args)) else {
-                return self.builtin.execute(context);
+            let (code, reason) = match choose_builtin(name, &arg_strings(&context.args), &self.ctx) {
+                Ok(None) => return self.builtin.execute(context),
+                Ok(Some(plan)) => return plan.execute(self.ctx.clone(), context),
+                Err(diagnostic) => diagnostic,
             };
             let builtin = self.builtin.clone();
             let ctx = self.ctx.clone();
@@ -1284,11 +1301,10 @@ impl ShellCommand for OptOutBuiltinCommand {
                 let env = context.state.env_vars().clone();
                 let lookup_ctx = ctx.clone();
                 let mut stderr = context.stderr.clone();
+                let notice = format!("[fastsh: {reason} — falling back to external '{name}']");
                 let lookup = tokio::task::spawn_blocking(move || {
                     let exe = resolve_safe_external_fallback(name, &cwd, &env, &lookup_ctx)?;
-                    let _ = stderr.write_line(&format!(
-                        "[fastsh: {reason} — falling back to external '{name}']"
-                    ));
+                    let _ = stderr.write_line(&notice);
                     Some(exe)
                 });
                 match lookup.await {
@@ -1299,6 +1315,9 @@ impl ShellCommand for OptOutBuiltinCommand {
                     }
                     .execute_resolved(context, Some(exe))
                     .await,
+                    Ok(None) if name == "jq" => {
+                        async_err_continue(context.stdout, context.stderr, reason, code, Vec::new()).await
+                    }
                     Ok(None) => builtin.execute(context).await,
                     Err(_) => ExecuteResult::from_exit_code(1),
                 }
@@ -4938,12 +4957,12 @@ fn run_direct_external(
     cwd: &Path,
     ctx: &ExecCtx,
     deadline: Option<Instant>,
-    fallback: Option<String>,
+    fallback: Option<(i32, String)>,
 ) -> (i32, String, String) {
     let env = runner_win::cached_process_env_ref();
-    let exe = if let Some(reason) = &fallback {
+    let exe = if let Some((code, reason)) = &fallback {
         let Some(exe) = resolve_safe_external_fallback(name, cwd, env, ctx) else {
-            return (2, String::new(), format!("{reason}\n"));
+            return (*code, String::new(), format!("{reason}\n"));
         };
         ctx.stats.used_builtin.store(false, Ordering::Relaxed);
         ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4975,7 +4994,7 @@ fn run_direct_external(
         Ok(ext) => {
             ctx.record_child(ext.reaped_helpers, ext.timed_out);
             ctx.stats.record_truncation(ext.truncated);
-            if let Some(reason) = fallback {
+            if let Some((_, reason)) = fallback {
                 let (code, out, err) = decode_external_text(ctx, ext, ctx.fallback_preference());
                 let stderr = format!("[fastsh: {reason} — falling back to external '{name}']\n{err}");
                 (code, out, stderr)
@@ -5148,13 +5167,9 @@ impl DirectRun<'_> {
         ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
         // Decide fallback from arguments, never from arbitrary output after a
         // builtin has run. Nested commands do their own check in dispatch_subcommand.
-        let fallback = if builtin.is_some() && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
-            check_unsupported_flag_for_fallback(&lower, &args)
-        } else {
-            None
-        };
-        let inline = fallback.is_none()
-            && builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
+        let instant = builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
+        let instant_choice = instant.then(|| choose_builtin(&lower, &args, &ctx));
+        let inline = matches!(instant_choice, Some(Ok(_)));
         let deadline = self.timeout_ms.map(|ms| self.start + Duration::from_millis(ms));
         let cancel = self.cancel.cloned();
         let execute = move |cwd: &Path, ctx: &ExecCtx| {
@@ -5163,8 +5178,12 @@ impl DirectRun<'_> {
                 return (124, String::new(), String::new());
             }
             if let Some((spec, dispatch)) = builtin {
-                if fallback.is_some() {
-                    return run_direct_external(&lower, &args, cwd, ctx, deadline, fallback);
+                match instant_choice.unwrap_or_else(|| choose_builtin(&lower, &args, ctx)) {
+                    Ok(None) => {}
+                    Ok(Some(plan)) => return run_captured_direct(ctx, None, |st, out, err| {
+                        run_prepared_jq(plan, cwd, ctx, st, out, err)
+                    }),
+                    Err(diagnostic) => return run_direct_external(&lower, &args, cwd, ctx, deadline, Some(diagnostic)),
                 }
                 let mut env = if spec.needs_process_env {
                     runner_win::cached_process_env()
@@ -5782,10 +5801,20 @@ pub(crate) fn dispatch_subcommand(
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
-            if is_unsupported_flag_fallback_allowed(&lower, ctx)
-                && check_unsupported_flag_for_fallback(&lower, args).is_some()
-            {
-                resolved = resolve_safe_external_fallback(&lower, cwd, env, ctx);
+            match choose_builtin(&lower, args, ctx) {
+                Ok(None) => {}
+                Ok(Some(plan)) => {
+                    let (code, out, err) = run_captured_direct(ctx, stdin_opt, |st, out, err| {
+                        run_prepared_jq(plan, cwd, ctx, st, out, err)
+                    });
+                    return (code, out, err, false);
+                }
+                Err((code, reason)) => {
+                    resolved = resolve_safe_external_fallback(&lower, cwd, env, ctx);
+                    if resolved.is_none() && lower == "jq" {
+                        return (code, String::new(), format!("{reason}\n"), false);
+                    }
+                }
             }
             if resolved.is_none() {
                 if let Some(dispatch) = spec.direct_dispatch {
