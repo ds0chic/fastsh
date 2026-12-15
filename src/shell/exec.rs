@@ -1803,18 +1803,19 @@ fn eval_param_sub_snippet<'a>(
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
         // Run the same checks on nested parameter snippets as on the outer
-        // command. The walk can touch the filesystem.
-        if let Some(r) = root {
+        // command. Windows also checks output paths outside a restricted
+        // root. The walk can touch the filesystem.
+        if cfg!(windows) || root.is_some() {
             let cwd = state.cwd().clone();
-            let root = r.to_path_buf();
+            let root = root.map(Path::to_path_buf);
             let table = table.clone();
             parsed = tokio::task::spawn_blocking(move || {
                 let mut info = AstWalkInfo::default();
-                collect_ast_commands(&parsed, &cwd, Some(&root), &table, &mut info)?;
+                collect_ast_commands(&parsed, &cwd, root.as_deref(), &table, &mut info)?;
                 Ok::<_, String>(parsed)
             })
             .await
-            .map_err(|e| format!("parameter expansion root check failed: {e}"))??;
+            .map_err(|e| format!("parameter expansion validation failed: {e}"))??;
         }
         let Some(first_item) = parsed.items.pop() else {
             return Ok(String::new());
