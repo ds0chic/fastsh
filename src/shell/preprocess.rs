@@ -851,6 +851,17 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
                         continue;
                     }
                 }
+                if cur == b'`' {
+                    // Deno parses a backtick body as a fresh, unquoted list.
+                    // Do not apply this outer word's quote or path role.
+                    if let Some(end) = find_backtick_close(bytes, i) {
+                        out.push('`');
+                        out.push_str(&preprocess_command(&cmd[i + 1..end]));
+                        out.push('`');
+                        i = end + 1;
+                        continue;
+                    }
+                }
                 let at_dq_boundary = bytes[i - 1] == b'"'
                     || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
 
@@ -900,9 +911,14 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
 
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if cfg!(unix) && next_ch == '\\' {
-                        // deno_task_shell otherwise treats the second slash as escaping
-                        // the following quote or dollar. Append one literal slash.
+                    if next_ch == '\\'
+                        && (cfg!(unix)
+                            || path_policy != PathRewrite::Literal
+                            || matches!(bytes.get(i + 2), Some(b'"' | b'$' | b'`')))
+                    {
+                        // Native paths were handled above. Protect a literal
+                        // slash from Deno's quote scanner, including at EOW.
+                        // Keep Windows regex/script escape pairs otherwise.
                         out.push_str(r#""'\'""#);
                     } else if matches!(next_ch, '\'' | '(' | ')' | '~') {
                         // `deno_task_shell` 0.33 mistakenly treats `\'`, `\(`, `\)`, `\~`
@@ -2119,17 +2135,20 @@ fn mr_skip_sq(s: &str, start: usize) -> usize {
 }
 
 fn mr_skip_backtick(s: &str, start: usize) -> usize {
-    let bytes = s.as_bytes();
+    find_backtick_close(s.as_bytes(), start).map_or(s.len(), |end| end + 1)
+}
+
+fn find_backtick_close(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut esc = false;
     while i < bytes.len() {
         if bytes[i] == b'`' && !esc {
-            return i + 1;
+            return Some(i);
         }
         esc = !esc && bytes[i] == b'\\';
         i += 1;
     }
-    s.len()
+    None
 }
 
 fn mr_skip_dq(s: &str, start: usize) -> usize {
@@ -3001,19 +3020,7 @@ fn scan_shell_syntax(
                 f.in_word = true;
             }
             let start = i + 1;
-            let mut j = start;
-            let mut was_escape = false;
-            let mut closed = None;
-            while j < bytes.len() {
-                let c = bytes[j];
-                if c == b'`' && !was_escape {
-                    closed = Some(j);
-                    break;
-                }
-                was_escape = !was_escape && c == b'\\';
-                j += 1;
-            }
-            if let Some(end) = closed {
+            if let Some(end) = find_backtick_close(bytes, i) {
                 let inner = unescape_backtick_body(&cmd[start..end], scope == ShellScanScope::DoubleQuote);
                 scan_shell_syntax(&inner, nest_depth + 1, total_bool, total_pipe, reject_heredocs)?;
                 i = end + 1;

@@ -1574,12 +1574,12 @@ mod tests {
         );
         assert_preprocessing(
             r#"echo "foo\\" > /dev/null"#,
-            r#"echo "foo\\" > NUL"#,
+            r#"echo "foo"'\'"" > NUL"#,
             r#"echo "foo"'\'"" > /dev/null"#,
         );
         assert_preprocessing(
             r#"echo "foo\\"; ls /f/bar"#,
-            r#"echo "foo\\"; ls F:/bar"#,
+            r#"echo "foo"'\'""; ls F:/bar"#,
             r#"echo "foo"'\'""; ls /f/bar"#,
         );
         let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
@@ -2792,6 +2792,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quoted_pairs_and_backticks_reach_the_intended_argv() {
+        for (cmd, expected) in [
+            (r#"printf '%s' "tail\\""#, r"tail\"),
+            (r#"printf '%s' "a\\b""#, r"a\b"),
+            (r#"printf '%s' "a\\\\b""#, r"a\\b"),
+            (r#"printf '%s' "a\\\(b""#, r"a\\(b"),
+            (r#"printf '%s' "`printf '%s' \(`""#, "("),
+            (r#"printf '%s' "x`printf '%s' "a\(b"`y""#, r"xa\(by"),
+            (r#"printf '%s' "a\`b""#, "a`b"),
+            (r#"echo 'drop(x)' | rg "drop\(""#, "drop(x)\n"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
     async fn escape_aware_preprocess_handles_trailing_backslash_unc_regex_and_quoted_msys() {
         assert_preprocessing(
             r#"ls "C:\dir\\""#,
@@ -2817,7 +2835,7 @@ mod tests {
             r#"ls "//server/share/""#,
             r#"ls ""'\'"server\share"'\'"""#,
         );
-        assert_preprocessing(r#"echo "\\""#, r#"echo "\\""#, r#"echo ""'\'"""#);
+        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo ""'\'"""#);
         assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_path_preprocessing(
