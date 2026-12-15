@@ -933,17 +933,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
             // Capture the cursor under the stdin lock. After admission to the
             // native write, timeout/cancellation can no longer say "input not sent".
-            let cursor = {
-                let state = if once {
-                    try_lock_unpoisoned(&shared.0).ok_or("session output is busy; input not sent")?
-                } else {
-                    lock_unpoisoned(&shared.0)
-                };
-                if state.closed != CloseReason::Open || state.exited {
-                    return Err(format!("session '{id}' is closed; input not sent"));
-                }
-                state.end_offset()
-            };
+            let cursor = locked_input_cursor(&stdin_guard, &shared, id, once)?;
             check_session_cancel(cancel)?;
             if !once && deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(STDIN_NOT_SENT.into());
@@ -1114,6 +1104,24 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 const STDIN_NOT_SENT: &str = "session stdin is busy or its wait budget expired; input not sent";
+
+// The guard argument makes it impossible to take a pre-lock output snapshot.
+fn locked_input_cursor<T>(
+    _stdin: &parking_lot::MutexGuard<'_, T>,
+    shared: &SharedOutput,
+    id: &str,
+    once: bool,
+) -> Result<u64, String> {
+    let state = if once {
+        try_lock_unpoisoned(&shared.0).ok_or("session output is busy; input not sent")?
+    } else {
+        lock_unpoisoned(&shared.0)
+    };
+    if state.closed != CloseReason::Open || state.exited {
+        return Err(format!("session '{id}' is closed; input not sent"));
+    }
+    Ok(state.end_offset())
+}
 
 fn lock_stdin_until<'a, T>(
     stdin: &'a parking_lot::Mutex<T>,
@@ -1466,6 +1474,11 @@ fn is_valid_env_key(key: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn starts_with_env_assignment(cmd: &str) -> bool {
+    cmd.trim_start().split_once('=').is_some_and(|(key, _)| is_valid_env_key(key))
+}
+
+#[cfg(windows)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
@@ -1575,6 +1588,11 @@ fn resolve_session_command(
         }
     }
 
+    // Raw cmd.exe does not understand a POSIX assignment prefix. Check the
+    // original spelling too in case the parser could not classify the input.
+    if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
+        return Err("session command combines KEY=VAL with unsupported shell operators; pass env vars directly without operators".into());
+    }
     Ok(SessionLaunch::CmdRaw(cmd.to_string()))
 }
 
@@ -2191,6 +2209,36 @@ mod tests {
     }
 
     #[test]
+    fn input_cursor_is_at_least_the_post_contention_boundary() {
+        let shared = SharedOutput::default();
+        let stdin = parking_lot::Mutex::new(());
+        let barrier = std::sync::Barrier::new(2);
+        let held = stdin.lock();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                barrier.wait();
+                let lock = stdin.lock();
+                let cursor = locked_input_cursor(&lock, &shared, "s1", false).unwrap();
+                lock_unpoisoned(&shared.0).push_bytes(b"after lock\n");
+                cursor
+            });
+            barrier.wait();
+            let (before, boundary) = {
+                let mut state = lock_unpoisoned(&shared.0);
+                let before = state.end_offset();
+                state.push_bytes(b"before lock\n");
+                (before, state.end_offset())
+            };
+            drop(held);
+            let cursor = worker.join().unwrap();
+            // A Windows prompt may arrive after boundary but before capture.
+            assert!(cursor >= boundary && boundary > before);
+            let text = lock_unpoisoned(&shared.0).drain_string();
+            assert!(text.contains("before lock") && text.contains("after lock"));
+        });
+    }
+
+    #[test]
     fn session_waited_write_can_expire_before_sending_input() {
         let mgr = SessionManager::new();
         let started = mgr.start_with_root_opts(REPL, None, None, None, Some(50)).unwrap();
@@ -2321,6 +2369,20 @@ mod tests {
             .unwrap();
         assert!(exited.contains("exited 2"), "got: {exited:?}");
         assert!(!exited.contains("session still running"), "got: {exited:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_does_not_send_inline_assignments_to_cmd() {
+        let cwd = std::env::temp_dir();
+        let env = runner_win::cached_process_env();
+        for cmd in ["  _MODE=demo echo first && echo second", "MODE=demo echo ok > report.txt"] {
+            assert!(matches!(resolve_session_command(cmd, &cwd, &env),
+                Err(message) if message.contains("KEY=VAL")));
+        }
+        assert!(!starts_with_env_assignment("echo a=b"));
+        assert!(!starts_with_env_assignment("1A=2 tool"));
+        assert!(starts_with_env_assignment("_A=2 tool"));
     }
 
     #[cfg(windows)]
