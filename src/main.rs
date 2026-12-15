@@ -93,7 +93,8 @@ enum Commands {
         #[cfg_attr(unix, doc = "Write usage rules for --only agents; no automatic enforcement hooks on Unix")]
         #[arg(long)]
         with_rules: bool,
-        /// Skip installing PreToolUse enforcement hooks when using --with-rules
+        /// Skip new enforcement hooks with --with-rules; existing hooks are not removed.
+        /// On Windows, use --no-hooks for a first install with Claude Code older than 2.1.139.
         #[arg(long)]
         no_hooks: bool,
         /// Only configure these agents (comma-separated ids, e.g. claude-code,zcode)

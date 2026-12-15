@@ -4,6 +4,10 @@ The automatic installation and enforcement hooks below describe **Windows**. On 
 
 `fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` enforcement hooks, and a Windows Start Menu shortcut in one step.
 
+**Claude Code on Windows.** New hooks use the [native executable and argument list](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form) supported since [Claude Code 2.1.139](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21139). No Git Bash is needed for this form. For a first install with an older client, add `--no-hooks`. This skips hook installation; it does **not** remove existing hooks.
+
+The installer does not run Claude Code to inspect its version. An existing managed shell-form hook stays in shell form and still needs Git Bash. To opt in on a supported client, change just that managed entry in `settings.json`: set `command` to the unquoted absolute executable path and `args` to `["hook", "claude-code"]`. Leave the matcher, timeout, and other hooks alone. Unix installation never enables enforcement hooks automatically.
+
 ---
 
 ## 1. Auto-Install & Uninstall
