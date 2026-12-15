@@ -3797,39 +3797,51 @@ fn reconcile_json_hooks(
         let fwd = target.to_string_lossy().replace('\\', "/");
         json!({"type": "command", "command": format!("\"{fwd}\" hook claude-code"), "timeout": 5})
     });
-    let mut found = false;
-    groups.retain_mut(|group| {
-        if group.as_object().is_none_or(|o| o.len() != 2) {
-            return true;
+    let owned = |item: &Value, bash: bool| {
+        // A legacy Claude Bash-only item had exactly two fields and no timeout.
+        let legacy = bash && item.as_object().is_some_and(|o| o.len() == 2)
+            && item["type"] == "command"
+            && item["command"].as_str().and_then(|s| s.strip_prefix('"'))
+                .and_then(|s| s.strip_suffix("\" hook claude-code"))
+                .is_some_and(old_hook_windows_path);
+        legacy || *item == current || previous.as_ref() == Some(item)
+    };
+    // Select the owner before removing duplicates. Full host coverage wins
+    // over a legacy Bash-only group, then prefer a dedicated group.
+    let rank = |group: &Value| {
+        if group.as_object()?.len() != 2 {
+            return None;
         }
         let bash = claude && group["matcher"] == "Bash";
         if !bash && group["matcher"] != matcher {
-            return true;
+            return None;
         }
-        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-            return true;
-        };
-        let was_empty = hooks.is_empty();
+        let hooks = group.get("hooks")?.as_array()?;
+        let n = hooks.iter().filter(|item| owned(item, bash)).count();
+        (n > 0).then_some((!bash, n == hooks.len()))
+    };
+    let best = groups.iter().filter_map(rank).max();
+    let found = best.is_some();
+    let mut updated = false;
+    groups.retain_mut(|group| {
+        let Some(score) = rank(group) else { return true };
+        let bash = !score.0;
+        let hooks = group["hooks"].as_array_mut().expect("ranked hook group");
         let mut updated_here = false;
         hooks.retain_mut(|item| {
-            // A legacy Claude Bash-only item had exactly two fields and no timeout.
-            let legacy = bash && item.as_object().is_some_and(|o| o.len() == 2)
-                && item["type"] == "command"
-                && item["command"].as_str().and_then(|s| s.strip_prefix('"'))
-                    .and_then(|s| s.strip_suffix("\" hook claude-code"))
-                    .is_some_and(old_hook_windows_path);
-            if !legacy && *item != current && previous.as_ref() != Some(&*item) {
+            if !owned(item, bash) {
                 return true;
             }
-            let keep = install && !found;
-            found = true;
-            if keep {
+            if install && Some(score) == best && !updated {
                 *item = current.clone();
+                updated = true;
                 updated_here = true;
+                true
+            } else {
+                false
             }
-            keep
         });
-        let keep = was_empty || !hooks.is_empty();
+        let keep = !hooks.is_empty();
         if updated_here && bash && hooks.len() == 1 {
             group["matcher"] = json!(matcher);
         }
@@ -5591,23 +5603,25 @@ mod tests {
         let item = json!({"type":"command", "command":claude_code_hook_command(&target), "timeout":5});
         let custom_item = json!({"type":"command", "command":"fastsh-team-style-check"});
         let custom_match = json!({"matcher":"Edit","hooks":[item]});
-        let data = json!({"hooks":{"PreToolUse":[
-            custom_match, {"matcher":"Bash","hooks":[custom_item, item, item]},
-            {"matcher":"Bash|PowerShell","hooks":[item]}
-        ]}});
-        fs::write(&path, data.to_string()).unwrap();
-        for _ in 0..2 {
-            upsert_json_hook(&path, claude, &target, false).unwrap();
+        let mixed = json!({"matcher":"Bash","hooks":[custom_item, item, item]});
+        let dedicated = json!({"matcher":"Bash|PowerShell","hooks":[item]});
+        let preserved = json!({"matcher":"Bash","hooks":[custom_item]});
+        for dedicated_first in [true, false] {
+            let (before, expected) = if dedicated_first {
+                (json!([custom_match, dedicated, mixed]), json!([custom_match, dedicated, preserved]))
+            } else {
+                (json!([custom_match, mixed, dedicated]), json!([custom_match, preserved, dedicated]))
+            };
+            fs::write(&path, json!({"hooks":{"PreToolUse":before}}).to_string()).unwrap();
+            for _ in 0..2 {
+                upsert_json_hook(&path, claude, &target, false).unwrap();
+                let installed = read_json_object_or_empty(&path).unwrap();
+                assert_eq!(installed["hooks"]["PreToolUse"], expected);
+            }
+            assert!(remove_json_hook(&path, claude, &target, false).unwrap());
+            let kept = read_json_object_or_empty(&path).unwrap();
+            assert_eq!(kept["hooks"]["PreToolUse"], json!([custom_match, preserved]));
         }
-        let installed = read_json_object_or_empty(&path).unwrap();
-        assert_eq!(installed["hooks"]["PreToolUse"], json!([
-            custom_match, {"matcher":"Bash","hooks":[custom_item, item]}
-        ]));
-        assert!(remove_json_hook(&path, claude, &target, false).unwrap());
-        let kept = read_json_object_or_empty(&path).unwrap();
-        assert_eq!(kept["hooks"]["PreToolUse"], json!([
-            custom_match, {"matcher":"Bash","hooks":[custom_item]}
-        ]));
         let disabled = json!({"hooks":{"enabled":false}});
         fs::write(&path, disabled.to_string()).unwrap();
         assert_eq!(upsert_json_hook(&path, JsonHookKind::Zcode, &target, false).unwrap(), None);
