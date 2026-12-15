@@ -2125,6 +2125,9 @@ pub fn run_install_filtered(
             for h in &hook_targets {
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
+                        if cfg!(windows) && *kind == JsonHookKind::ClaudeCode {
+                            out.push_str("  Claude Code: new hooks require v2.1.139+ (direct .exe); use --no-hooks on older versions. Existing shell hooks keep their Git Bash format.\n");
+                        }
                         match upsert_json_hook(path, *kind, &config_exe, dry_run) {
                             Ok(HookUpdate::Unchanged) => out.push_str(&format!("  - unchanged {}\n", path.display())),
                             Ok(HookUpdate::Skipped) => out.push_str(&format!(
@@ -3732,6 +3735,15 @@ fn antigravity_hook_command(target_exe: &Path) -> String {
     format!("\"{exe}\" hook antigravity")
 }
 
+// Claude Code v2.1.139+ can launch native executables with an argument
+// vector. Unlike shell hooks this works without Git Bash on Windows.
+fn claude_exec_hook(target_exe: &Path) -> Value {
+    json!({
+        "type": "command", "command": target_exe.to_string_lossy(),
+        "args": ["hook", "claude-code"], "timeout": 5
+    })
+}
+
 fn claude_code_hook_command(target_exe: &Path) -> String {
     // Claude invokes a shell command. Windows directory separators become
     // forward slashes; a backslash on Unix is part of the actual filename.
@@ -3807,6 +3819,7 @@ fn reconcile_json_hooks(
         })),
         JsonHookKind::Antigravity => unreachable!(),
     };
+    let direct = (cfg!(windows) && claude).then(|| claude_exec_hook(target));
     let previous = claude.then(|| {
         let fwd = target.to_string_lossy().replace('\\', "/");
         json!({"type": "command", "command": format!("\"{fwd}\" hook claude-code"), "timeout": 5})
@@ -3818,7 +3831,7 @@ fn reconcile_json_hooks(
             && item["command"].as_str().and_then(|s| s.strip_prefix('"'))
                 .and_then(|s| s.strip_suffix("\" hook claude-code"))
                 .is_some_and(old_hook_windows_path);
-        legacy || *item == current || previous.as_ref() == Some(item)
+        legacy || *item == current || previous.as_ref() == Some(item) || direct.as_ref() == Some(item)
     };
     // Select the owner before removing duplicates. Full host coverage wins
     // over a legacy Bash-only group, then prefer a dedicated group.
@@ -3836,6 +3849,13 @@ fn reconcile_json_hooks(
     };
     let best = groups.iter().filter_map(rank).max();
     let found = best.is_some();
+    // There is no reliable version on disk. Never switch an existing
+    // shell-only configuration to an argv field its host may not understand.
+    let replacement = direct.as_ref().filter(|exec| {
+        !found || groups.iter().any(|group| {
+            rank(group).is_some() && group["hooks"].as_array().is_some_and(|hooks| hooks.contains(exec))
+        })
+    }).unwrap_or(&current);
     let mut updated = false;
     groups.retain_mut(|group| {
         let Some(score) = rank(group) else { return true };
@@ -3847,7 +3867,7 @@ fn reconcile_json_hooks(
                 return true;
             }
             if install && Some(score) == best && !updated {
-                *item = current.clone();
+                *item = replacement.clone();
                 updated = true;
                 updated_here = true;
                 true
@@ -3862,7 +3882,7 @@ fn reconcile_json_hooks(
         keep
     });
     if install && !found {
-        groups.push(json!({"matcher": matcher, "hooks": [current]}));
+        groups.push(json!({"matcher": matcher, "hooks": [replacement]}));
     }
     found
 }
@@ -5680,6 +5700,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn claude_new_hooks_use_native_argv_while_existing_shell_forms_stay_compatible() {
+        let target = Path::new(r"C:\Project Files\中文 资料\fastsh.exe");
+        let kind = JsonHookKind::ClaudeCode;
+        let direct = claude_exec_hook(target);
+        let mut groups = Vec::new();
+        reconcile_json_hooks(&mut groups, kind, target, true);
+        assert_eq!(groups[0]["hooks"][0]["command"], r"C:\Project Files\中文 资料\fastsh.exe");
+        assert_eq!(groups[0]["hooks"][0]["args"], json!(["hook", "claude-code"]));
+        assert_eq!(groups[0]["hooks"][0], direct);
+        let custom = json!({
+            "type": "command", "command": target.to_string_lossy(), "timeout": 5,
+            "args": ["hook", "claude-code", "team"]
+        });
+        groups[0]["hooks"].as_array_mut().unwrap().push(custom.clone());
+        assert!(reconcile_json_hooks(&mut groups, kind, target, false));
+        assert_eq!(groups[0]["hooks"], json!([custom]));
+        let shell = json!({
+            "type":"command", "command":claude_code_hook_command(target), "timeout":5
+        });
+        groups = vec![json!({"matcher":"Bash|PowerShell", "hooks":[shell]})];
+        reconcile_json_hooks(&mut groups, kind, target, true);
+        assert_eq!(groups[0]["hooks"], json!([shell]));
+        assert!(reconcile_json_hooks(&mut groups, kind, target, false));
+        assert!(groups.is_empty());
+    }
+
+    #[test]
     fn claude_hook_quotes_the_native_executable_as_one_path() {
         let command = claude_code_hook_command(Path::new("Project Files/中文 $1/fastsh"));
         assert_eq!(command, r#""Project Files/中文 \$1/fastsh" hook claude-code"#);
@@ -7305,7 +7353,13 @@ model:
         let rule = custom.join("rules").join("fastsh.md");
         let settings = custom.join("settings.json");
         assert!(rule.is_file());
-        assert!(fs::read_to_string(&settings).unwrap().contains("hook claude-code"));
+        let installed_hook = read_json_object_or_empty(&settings).unwrap();
+        let item = &installed_hook["hooks"]["PreToolUse"][0]["hooks"][0];
+        if cfg!(windows) {
+            assert_eq!(item["args"], json!(["hook", "claude-code"]));
+        } else {
+            assert!(item["command"].as_str().unwrap().ends_with(" hook claude-code"));
+        }
 
         // Default locations stay completely untouched.
         assert_eq!(fs::read_to_string(&default_json).unwrap(), default_orig);
@@ -7320,7 +7374,8 @@ model:
         let uout = run_uninstall_with_paths(&homes, false).unwrap();
         assert!(uout.contains("removed"), "{uout}");
         assert!(!rule.exists());
-        assert!(!fs::read_to_string(&settings).unwrap().contains("hook claude-code"));
+        assert!(read_json_object_or_empty(&settings).unwrap()["hooks"]["PreToolUse"]
+            .as_array().unwrap().is_empty());
         let cj_after: Value =
             serde_json::from_str(strip_bom(&fs::read_to_string(&claude_json).unwrap())).unwrap();
         assert!(cj_after["mcpServers"].get("fastsh").is_none());
