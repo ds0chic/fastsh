@@ -1099,7 +1099,7 @@ fn has_runtime_marker(vars: &[(String, String)], prefix: &str) -> bool {
             || rest.starts_with("SESSION")
             || rest.starts_with("AGENT")
             || rest.starts_with("SANDBOX")
-            || rest.starts_with("CLI_")
+            || rest.starts_with("CLI_SESSION")
     })
 }
 
@@ -1484,12 +1484,32 @@ mod tests {
             find_agent("opencode").unwrap().config.preferred_alt_file_name,
             Some("opencode.jsonc")
         );
+    }
 
-        let vars = vec![(
-            "AGY_CLI_AUTO_COMPACT_OVERRIDE".to_string(),
-            "1".to_string(),
-        )];
-        assert_eq!(resolve_mcp_client_with_env("", vars), "antigravity");
+    #[test]
+    fn inherited_cli_settings_are_not_session_markers() {
+        let settings = [
+            ("AGY_CLI_AUTO_COMPACT_OVERRIDE".to_owned(), "1".to_owned()),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "1".to_owned()),
+            ("STRATA_CLI_VERBOSE".to_owned(), "true".to_owned()),
+        ];
+        for (name, expected) in [
+            ("", "other"),
+            ("studio-test", "studio-test"),
+            ("agy", "antigravity"),
+            ("dsh-mcp-client", "dsh"),
+        ] {
+            assert_eq!(resolve_mcp_client_with_env(name, settings.clone()), expected);
+        }
+        let active = [("AGY_CLI_SESSION_ID".to_owned(), "s1".to_owned())];
+        assert_eq!(resolve_mcp_client_with_env("", active.clone()), "antigravity");
+        assert_eq!(resolve_mcp_client_with_env("cursor", active), "cursor");
+        assert_eq!(
+            resolve_mcp_client_with_env("dsh-mcp-client", [
+                ("STRATA_SESSION_ID".to_owned(), "s2".to_owned())
+            ]),
+            "strata"
+        );
         assert_eq!(client_from_parent_exe_name("agy.exe"), Some("antigravity"));
         assert_eq!(client_from_parent_exe_name("antigravity.exe"), Some("antigravity"));
         assert_eq!(client_from_parent_exe_name("powershell.exe"), None);
