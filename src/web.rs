@@ -4096,6 +4096,7 @@ mod tests {
         assert!(out.stdout.contains("[skipped: blocked 403]"), "{}", out.stdout);
         assert!(out.stdout.contains("Snippet: first snippet text"), "{}", out.stdout);
         assert!(out.stdout.contains("page two body"), "{}", out.stdout);
+        assert!(!out.stdout.contains("Snippet: second snippet"), "{}", out.stdout);
 
         // All failed but snippets exist: degraded success instead of hard error.
         let out = assemble_websearch_outcome(
@@ -4108,7 +4109,7 @@ mod tests {
         assert_eq!(out.web_tag, "web · test · fetched 0/2 pages · 2 snippets");
         assert_eq!(out.fetched_pages, 0);
         assert!(out.stdout.contains("Snippet: alpha snippet"), "{}", out.stdout);
-        assert!(out.stdout.contains("Snippet: beta snippet"), "{}", out.stdout);
+        assert!(out.stdout.contains("[skipped: exit 2]\nSnippet: beta snippet"), "{}", out.stdout);
 
         // All failed without snippets: original hard failure preserved.
         let out = assemble_websearch_outcome(
@@ -4129,6 +4130,8 @@ mod tests {
         assert_eq!(out.exit_code, 1);
         assert!(!out.stdout.contains("Snippet:"), "{}", out.stdout);
         assert!(out.stdout.contains("prefix dup text suffix"), "{}", out.stdout);
+        assert_eq!(out.fetched_pages, 0);
+        assert_eq!(out.web_tag, "web · test · fetched 0/1 pages");
     }
 
     #[test]
@@ -5108,6 +5111,37 @@ mod tests {
     }
 
     #[test]
+    fn previous_index_version_keeps_body_and_display_and_recomputes_sections() {
+        let dir = std::env::temp_dir().join(format!("fastsh-index-upgrade-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let rt = test_cache(dir.clone());
+        let url = "https://manual.example/guide";
+        let source = "# Guide\n\n## Notes\nSee [tools](https://manual.example/tools).\n";
+        let rec = write_cache(&rt, url, url, false, 200, source.len(), "md", None,
+            None, false, Arc::new(source.to_owned()));
+        let path = rec.cache_path.unwrap();
+        let structure_file = path.with_extension("struct.json");
+        let mut index: Value = serde_json::from_str(&fs::read_to_string(&structure_file).unwrap()).unwrap();
+        index["version"] = Value::from(1);
+        index.as_object_mut().unwrap().remove("text_len");
+        index.as_object_mut().unwrap().remove("text_digest");
+        let bytes = serde_json::to_vec(&index).unwrap();
+        let mut meta = CacheMeta::read(&path).unwrap();
+        (meta.struct_bytes, meta.structure_digest) = write_sidecar(&structure_file, &bytes).unwrap();
+        meta.commit(&path).unwrap();
+        rt.mem_cache.lock().clear();
+        let CacheLookup::Fresh(hit) = read_cache_status(&rt, url, false) else {
+            panic!("old optional index must not discard valid cached text");
+        };
+        assert_eq!(hit.body.as_str(), source);
+        assert!(hit.structure.is_none());
+        let display = hit.display_body.unwrap();
+        assert_eq!(extract_section_md(&display, "Notes").as_deref(), Some("## Notes\nSee tools."));
+        assert!(compute_cache_extras(true, "md", url, false, source).1.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cache_sidecars_roundtrip_display_and_structure_through_disk() {
         let tmp = std::env::temp_dir().join(format!("fastsh_web_sidecar_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -6012,6 +6046,25 @@ mod tests {
         assert_eq!(mem.len(), MAX_MEM_CACHE_ENTRIES);
         assert!(!mem.contains_key("k0"), "oldest entry k0 should be evicted");
         assert!(mem.contains_key(&format!("k{}", MAX_MEM_CACHE_ENTRIES + 4)));
+    }
+
+    #[test]
+    fn explicit_proxy_values_are_case_insensitive_and_empty_can_shadow_defaults() {
+        // Only the supplied command environment is consulted for these keys.
+        let env = HashMap::from([
+            (OsString::from("Https_Proxy"), OsString::from(" http://proxy.example:8080 ")),
+            (OsString::from("Http_Proxy"), OsString::from(" ")),
+            (OsString::from("All_Proxy"), OsString::new()),
+        ]);
+        let keys = |key| env_lookup_ci(Some(&env), &[key]);
+        assert_eq!(keys("HTTPS_PROXY").as_deref(), Some("http://proxy.example:8080"));
+        assert!(keys("HTTP_PROXY").is_none());
+        assert!(keys("ALL_PROXY").is_none());
+        let routes = ProxyConfig { https_proxy: keys("HTTPS_PROXY"), ..Default::default() };
+        let guide = Url::parse("https://manual.example/guide").unwrap();
+        let next = guide.join("chapter").unwrap();
+        assert_eq!(routes.proxy_for_url(&guide), routes.proxy_for_url(&next));
+        assert_eq!(routes.proxy_for_url(&next), Some("http://proxy.example:8080"));
     }
 
     #[test]
