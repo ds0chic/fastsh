@@ -1500,6 +1500,19 @@ async fn validate_hop_and_route(
     Ok((parsed, HopRoute::Direct))
 }
 
+// The first and redirected validations share the same absolute deadline.
+// Tokio may poll a ready future even at expiry. Do not accept a late result.
+async fn validate_before<T>(
+    deadline: Instant,
+    validation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let result = tokio::time::timeout_at(deadline.into(), validation).await.ok()?;
+    (Instant::now() < deadline).then_some(result)
+}
+
 fn client_for_hop(
     rt: &WebRuntime,
     policy: SsrfPolicy,
@@ -1742,22 +1755,18 @@ async fn fetch_url_internal(
 
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
     let deadline = Instant::now() + timeout;
-    let (initial_url, mut cur_route) = {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(rem, validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg))
-            .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
-            Err(_) => {
-                return fail_fetch(
-                    start,
-                    format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis()),
-                    124,
-                    "web · timed out",
-                );
-            }
-        }
+    let timed_out = || fail_fetch(
+        start,
+        format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis()),
+        124,
+        "web · timed out",
+    );
+    let (initial_url, mut cur_route) = match validate_before(
+        deadline, validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg),
+    ).await {
+        Some(Ok(v)) => v,
+        Some(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
+        None => return timed_out(),
     };
     let initial_is_loopback = allow_local_initial && is_loopback_origin(&initial_url);
     let mut cur_url = initial_url.clone();
@@ -1766,12 +1775,7 @@ async fn fetch_url_internal(
     let mut resp = loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return fail_fetch(
-                start,
-                format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis()),
-                124,
-                "web · timed out",
-            );
+            return timed_out();
         }
         let client = match client_for_hop(rt, cur_policy, &cur_route, &proxy_cfg) {
             Ok(c) => c,
@@ -1844,9 +1848,13 @@ async fn fetch_url_internal(
                 if next_url.origin() == cur_url.origin() && next_policy == cur_policy {
                     (next_url, cur_route.clone())
                 } else {
-                    match validate_hop_and_route(next_url.as_str(), next_policy, &proxy_cfg).await {
-                        Ok(v) => v,
-                        Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
+                    match validate_before(
+                        deadline,
+                        validate_hop_and_route(next_url.as_str(), next_policy, &proxy_cfg),
+                    ).await {
+                        Some(Ok(v)) => v,
+                        Some(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
+                        None => return timed_out(),
                     }
                 };
             cur_url = validated_next;
@@ -5133,6 +5141,17 @@ mod tests {
         maybe_gc_web_cache(&dir, now + 301, None);
         assert!(!orphan.exists(), "stale stamp must allow the scan");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validation_waits_share_one_deadline_and_never_need_live_dns() {
+        use std::future::{pending, ready};
+
+        let plenty = Instant::now() + Duration::from_secs(60);
+        assert_eq!(validate_before(plenty, ready("route")).await, Some("route"));
+        let cutoff = Instant::now() + Duration::from_millis(1);
+        assert_eq!(validate_before(cutoff, pending::<u8>()).await, None);
+        assert_eq!(validate_before(cutoff, ready(7)).await, None);
     }
 
     #[tokio::test]
