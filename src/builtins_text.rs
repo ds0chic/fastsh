@@ -3901,6 +3901,10 @@ impl AwkVm {
                 if !line.is_empty() {
                     let mut last = 0usize;
                     let _ = rm.find_iter(line.as_bytes(), |m| {
+                        // Like split(), a zero-width match consumes no separator.
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
                         if let Some(seg) = line.get(last..m.start()) {
                             if limit.is_none_or(|lim| cursor <= lim) {
                                 Self::write_field_slot(&mut self.fields, &mut cursor, seg);
@@ -4011,10 +4015,14 @@ impl AwkVm {
         }
     }
 
-    fn set_var(&mut self, name: String, val: AwkVal) {
+    fn set_var(&mut self, name: String, val: AwkVal) -> Result<(), String> {
         if name == "NF" {
-            const MAX_AWK_NF: usize = 1_000_000;
-            let new_nf = awk_record_no_seed(&val).min(MAX_AWK_NF);
+            let new_nf = awk_record_no_seed(&val);
+            if new_nf > MAX_AWK_FIELD_IDX {
+                return Err(format!(
+                    "awk: NF value {new_nf} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+                ));
+            }
             let new_count = new_nf + 1;
             if self.fields.len() < new_count {
                 self.fields.resize(new_count, AwkVal::Str(String::new()));
@@ -4025,23 +4033,14 @@ impl AwkVm {
                 }
             }
             self.field_count = new_count;
-            let rebuilt = if self.field_count > 1 {
-                self.fields[1..self.field_count]
-                    .iter()
-                    .map(|v| v.to_awk_str())
-                    .collect::<Vec<_>>()
-                    .join(&self.ofs)
-            } else {
-                String::new()
-            };
-            if self.fields.is_empty() {
-                self.fields.push(AwkVal::from_input(rebuilt));
-            } else {
-                self.fields[0] = AwkVal::from_input(rebuilt);
-            }
+            let rebuilt = self.fields[1..new_count]
+                .iter()
+                .map(|v| v.to_awk_str())
+                .collect::<Vec<_>>()
+                .join(&self.ofs);
+            self.fields[0] = AwkVal::from_input(rebuilt);
             self.pinned &= !awk_pin("NF");
-            self.vars.insert(name, AwkVal::Num(new_nf as f64));
-            return;
+            return Ok(());
         }
         self.pinned |= awk_pin(&name);
         if name == "FS" {
@@ -4056,6 +4055,7 @@ impl AwkVm {
             self.fnr = awk_record_no_seed(&val);
         }
         self.vars.insert(name, val);
+        Ok(())
     }
 
     fn get_arr(&self, name: &str, key: &str) -> AwkVal {
@@ -4110,7 +4110,7 @@ impl AwkVm {
         val: AwkVal,
     ) -> Result<(), String> {
         match lv {
-            AwkLValue::Var(name) => self.set_var(name.clone(), val),
+            AwkLValue::Var(name) => self.set_var(name.clone(), val)?,
             AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val)?,
             AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
         }
@@ -4498,7 +4498,7 @@ impl AwkVm {
                 }
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
-                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
+                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res))?,
                     SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
                     SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
                     SubTarget::None => {}
@@ -4566,7 +4566,7 @@ impl AwkVm {
                         if self.aborted() {
                             break;
                         }
-                        self.set_var(var.clone(), AwkVal::from_input(k));
+                        self.set_var(var.clone(), AwkVal::from_input(k))?;
                         self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
@@ -5855,7 +5855,7 @@ pub(crate) const AWK_SPECS: &[FlagSpec] = &[
 /// Decides whether per-record field splitting can stop materializing fields past
 /// a bound. Returns `Some(max)` only when every field read in the program uses a
 /// constant index at or under the cap and no statement writes a field (field
-/// assignment, `++`/`--` on a field, or `sub`/`gsub` targeting a field all need
+/// assignment, writes to `NF`, `++`/`--` on a field, or `sub`/`gsub` targeting a field all need
 /// the full field list to rebuild `$0`). `NF` reads stay exact under a limit
 /// because `split_fields` still counts every field.
 fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
@@ -5879,7 +5879,11 @@ fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
                     walk_expr(k, acc);
                 }
             }
-            AwkLValue::Var(_) => {}
+            AwkLValue::Var(name) => {
+                if is_write && name == "NF" {
+                    acc.limited = false;
+                }
+            }
         }
     }
 
@@ -5927,7 +5931,8 @@ fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
             }
             AwkExpr::Call { name, args } => {
                 if (name == "gsub" || name == "sub")
-                    && matches!(args.get(2), Some(AwkExpr::Field(_)))
+                    && (matches!(args.get(2), Some(AwkExpr::Field(_)))
+                        || matches!(args.get(2), Some(AwkExpr::Var(v)) if v == "NF"))
                 {
                     acc.limited = false;
                 }
@@ -5965,7 +5970,10 @@ fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
                     walk_stmt(s, acc);
                 }
             }
-            AwkStmt::ForIn { body, .. } => {
+            AwkStmt::ForIn { var, body, .. } => {
+                if var == "NF" {
+                    acc.limited = false;
+                }
                 for s in body {
                     walk_stmt(s, acc);
                 }
@@ -6085,7 +6093,10 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             return 2;
         }
         let unesc = unescape_awk_string(raw_val);
-        vm.set_var(k.to_string(), AwkVal::from_input(unesc));
+        if let Err(e) = vm.set_var(k.to_string(), AwkVal::from_input(unesc)) {
+            let _ = stderr.write_line(&e);
+            return 2;
+        }
     }
 
     let progfiles: Vec<String> = parsed.strs("progfile").into_iter().map(str::to_string).collect();
@@ -6573,6 +6584,33 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn awk_field_writes_are_checked_and_skip_end_on_error() {
+        for cmd in [
+            "echo record | awk '{ NF = 1000001 } END { print \"done\" }'",
+            "echo record | awk '{ $1000001 = 1 } END { print \"done\" }'",
+            "awk -v NF=1000001 'BEGIN { print NF }'",
+            "echo record | awk '{ sub(/1/, \"1000001\", NF) } END { print \"done\" }'",
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.contains("exceeds maximum"), "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+        }
+    }
+
+    #[tokio::test]
+    async fn awk_fs_and_split_ignore_zero_width_regex_separators() {
+        for cmd in [
+            "echo 'a  b' | awk 'BEGIN {FS=\" *\"} {print NF, $1, $2}'",
+            "awk 'BEGIN {n = split(\"a  b\", arr, / */); print n, arr[1], arr[2]}'",
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, "2 a b\n", "{cmd}");
+        }
+    }
+
     #[test]
     fn awk_field_limit_parity() {
         let base = std::env::temp_dir().join(format!("fastsh_linetrunc_awk_{}", std::process::id()));
@@ -6625,6 +6663,22 @@ mod tests {
             (0, "b2\ng2\nj5\n".to_string())
         );
         // Dynamic indexes and field writes fall back to the full split.
+        for program in [
+            "{NF=3; print}",
+            "{NF-=2; print}",
+            "{sub(/5/,\"3\",NF); print}",
+            "{a[3]=1; for (NF in a) print}",
+        ] {
+            assert_eq!(
+                run(program, "data.txt"),
+                (0, "a1 b2 c3\nf1 g2 h3\n".to_string()),
+                "{program}"
+            );
+        }
+        assert_eq!(
+            run("BEGIN {OFS=\"-\"} {NF=2; NF=4; print}", "data.txt"),
+            (0, "a1-b2--\nf1-g2--\n".to_string())
+        );
         assert_eq!(
             run("{print $(NF)}", "data.txt"),
             (0, "e5\nj5\n".to_string())
