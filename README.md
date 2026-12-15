@@ -66,7 +66,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ## Built-In Utilities That Reduce Context & API Cost
 
-Built-in `grep` uses basic-regexp operator escaping by default. Write `\(...\)` for groups, `grep -E` for extended patterns like `(a|b)+`, or `grep -F` for literal text. Unlike GNU `grep`, fastsh keeps `-s` as `--case-sensitive` for compatibility with its `rg` flags. Use `--no-messages` to silence file errors without changing their exit status.
+Built-in `grep` uses basic-regexp operator escaping by default. Write `\(...\)` for groups, `grep -E` for extended patterns like `(a|b)+`, or `grep -F` for literal text. Unlike GNU `grep`, fastsh keeps `-s` as `--case-sensitive` for compatibility with its `rg` flags. For ordinary content searches, `--no-messages` silences file errors without changing the exit status. This does not apply to `--files`.
 
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 
