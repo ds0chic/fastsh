@@ -1,0 +1,626 @@
+name: fastsh v1.5.7 native packages (no publishing)
+
+on:
+  push:
+    branches: [verify/fastsh-v1.5.7-packages]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: f144e853454627b95378bef2e1a5da6e994e36ae
+  SOURCE_TREE: f0867aa4542c92adae394e8a11ae7f6524ea4cf2
+
+jobs:
+  native:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    name: v1.5.7 / ${{ matrix.host }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      NATIVE_TARGET: ${{ matrix.host }}
+      CLI_ASSET: ${{ matrix.asset }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            host: x86_64-pc-windows-msvc
+            cpu: x86_64
+            asset: fastsh-windows-x86_64.exe
+          - os: windows-11-arm
+            host: aarch64-pc-windows-msvc
+            cpu: arm64
+            asset: fastsh-windows-arm64.exe
+          - os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+            cpu: x86_64
+            asset: fastsh-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            host: aarch64-unknown-linux-gnu
+            cpu: arm64
+            asset: fastsh-linux-arm64.tar.gz
+          - os: macos-15-intel
+            host: x86_64-apple-darwin
+            cpu: x86_64
+            asset: fastsh-macos-x86_64.tar.gz
+          - os: macos-26
+            host: aarch64-apple-darwin
+            cpu: arm64
+            asset: fastsh-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify pinned source and native host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          echo "workflow=$GITHUB_SHA source=$SOURCE_SHA tree=$SOURCE_TREE"
+          case "$RUSTUP_TOOLCHAIN:$RUNNER_ARCH" in
+            *-x86_64-*:X64|*-aarch64-*:ARM64) ;;
+            *) echo "unexpected native architecture: $RUNNER_ARCH"; exit 1 ;;
+          esac
+          if [[ "$RUNNER_OS" = macOS && "$RUNNER_ARCH" = ARM64 ]]; then
+            echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: ${{ matrix.host }}'
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+
+      - name: Web estimates and isolated OMP extension tests
+        if: matrix.host == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node --test tests/ui_estimates.test.mjs
+          node --test tests/omp_tools.test.mjs
+
+      - name: Unit and integration tests
+        run: cargo test --locked --no-fail-fast
+      - name: Strict Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build native CLI
+        run: cargo build --release --locked
+
+      - name: Package the native CLI and check archive or executable identity
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; else py=python3; fi
+          "$py" - <<'PYTHON'
+          import hashlib, json, os, shutil, subprocess, tarfile
+          from pathlib import Path
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          env = os.environ
+          host = env["NATIVE_TARGET"]
+          dist = Path("dist")
+          package = dist / env["CLI_ASSET"]
+          if os.name == "nt":
+              dist.mkdir()
+              binary = Path("target/release/fastsh.exe")
+              shutil.copyfile(binary, package)
+              meta = json.loads(subprocess.check_output([
+                  "cargo", "metadata", "--filter-platform", host, "--format-version", "1", "--locked"]))
+              root_id = meta["resolve"]["root"]
+              crates = sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
+              root = next(p for p in crates if p["id"] == root_id)
+              licenses = []
+              for p in crates:
+                  if p["id"] == root_id:
+                      continue
+                  label = p["license"] or p["license_file"] or "unspecified"
+                  licenses.append(f"{p['name']} {p['version']} | {label} | {p['repository'] or ''}")
+              require(root["name"] == "fastsh" and licenses, "unexpected Windows package")
+              (dist / "THIRD_PARTY_LICENSES.txt").write_bytes(("\n".join(licenses) + "\n").encode())
+              (dist / "SHA256SUMS.txt").write_bytes(f"{digest(package)}  {package.name}\n".encode())
+              info = {"version": root["version"], "target": host, "sha256": digest(binary),
+                      "commit": subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip(),
+                      "workflow_commit": env["GITHUB_SHA"],
+                      "run": env["GITHUB_RUN_ID"], "run_attempt": env["GITHUB_RUN_ATTEMPT"]}
+              (dist / "BUILD.json").write_bytes((json.dumps(info, indent=2) + "\n").encode())
+              exe = package
+          else:
+              binary = Path("target/release/fastsh")
+              subprocess.run(["python3", "scripts/package-unix.py", host], check=True)
+              with tarfile.open(package, "r:gz") as tar:
+                  require(sorted(tar.getnames()) == ["BUILD.json", "LICENSE", "THIRD_PARTY_LICENSES.txt",
+                          "UNIX.md", "fastsh"], "unexpected tar entries")
+                  require(all(item.isfile() for item in tar), "non-file member")
+                  require(tar.getmember("fastsh").mode == 0o755, "executable mode")
+              Path("verify").mkdir()
+              subprocess.run(["tar", "-xzf", package, "-C", "verify"], check=True)
+              for name in ("BUILD.json", "THIRD_PARTY_LICENSES.txt"):
+                  require((dist / name).read_bytes() == (Path("verify") / name).read_bytes(), name)
+              require(Path("verify/LICENSE").read_bytes() == Path("LICENSE").read_bytes(), "license")
+              require(Path("verify/UNIX.md").read_bytes() == Path("docs/UNIX.md").read_bytes(), "guide")
+              exe = Path("verify/fastsh")
+              require(os.access(exe, os.X_OK), "executable permission")
+
+          info = json.loads((dist / "BUILD.json").read_bytes())
+          require(info["commit"] == env["SOURCE_SHA"] and info["workflow_commit"] == env["GITHUB_SHA"], info)
+          require(info["run"] == env["GITHUB_RUN_ID"] and info["run_attempt"] == env["GITHUB_RUN_ATTEMPT"], info)
+          require(info["version"] == "1.5.7" and info["target"] == host, info)
+          require(info["sha256"] == digest(binary) == digest(exe), "executable checksum")
+          require((dist / "SHA256SUMS.txt").read_bytes() == f"{digest(package)}  {package.name}\n".encode(),
+                  "package checksum")
+          print("PACKAGED", package.name, package.stat().st_size, digest(package), info)
+          with open(env["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              print("CLI_EXE=" + exe.as_posix(), file=output)
+          PYTHON
+
+      - name: Verify Windows PE architecture, metadata, doctor and stdio
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./scripts/verify-release.ps1 -ExePath $env:CLI_EXE -ShaSumsPath dist/SHA256SUMS.txt -ExpectedVersion 1.5.7 -CheckTag v1.5.7 -ExpectedArch '${{ matrix.cpu }}'
+
+      - name: Check the extracted Unix executable and native dependencies
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FASTSH_NO_METRICS: "1"
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            xcrun otool -L "$CLI_EXE"
+            xcrun vtool -show-build "$CLI_EXE" | tee "$RUNNER_TEMP/build-version.txt"
+            test "$(xcrun lipo -archs "$CLI_EXE")" = '${{ matrix.cpu }}'
+            if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+              grep -Eq '^[[:space:]]*minos 11\.0(\.0)?[[:space:]]*$' "$RUNNER_TEMP/build-version.txt"
+            fi
+          else
+            ldd "$CLI_EXE" | tee "$RUNNER_TEMP/dependencies.txt"
+            if grep -Fq 'not found' "$RUNNER_TEMP/dependencies.txt"; then exit 1; fi
+          fi
+          "$CLI_EXE" doctor | tee "$RUNNER_TEMP/doctor.txt"
+          grep -Eq 'self-test:[[:space:]]+PASS' "$RUNNER_TEMP/doctor.txt"
+
+      - name: Smoke-test the actual packaged CLI and stdio MCP server
+        timeout-minutes: 2
+        shell: bash
+        env:
+          FASTSH_NO_METRICS: "1"
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; else py=python3; fi
+          "$py" - <<'PYTHON'
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True)
+          exe = Path(os.environ["CLI_EXE"]).resolve(strict=True)
+          digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+          with tempfile.TemporaryDirectory(prefix="fastsh-v157-") as tmp:
+              def cli(*args):
+                  return subprocess.check_output([exe, *args], cwd=tmp, timeout=15, encoding="utf-8").strip()
+
+              require(cli("--version") == "fastsh 1.5.7", "version mismatch")
+              require(cli("run", "-q", "echo v157-cli-ok > report.txt && cat report.txt") == "v157-cli-ok", "CLI")
+              require(Path(tmp, "report.txt").read_text().strip() == "v157-cli-ok", "output mismatch")
+              python = "python" if os.name == "nt" else "python3"
+              Path(tmp, "argv_probe.py").write_text(
+                  "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="ascii")
+              raw = cli("run", "-q", python + r' argv_probe.py "sample report" "每周" "tail\\"')
+              require(json.loads(raw) == ["sample report", "每周", "tail\\"], raw)
+
+              Path(tmp, "echo_session.py").write_text(
+                  "import sys\nprint('session-ready', flush=True)\n"
+                  "for line in sys.stdin:\n    print('seen-' + line.strip(), flush=True)\n",
+                  encoding="ascii")
+              proc = subprocess.Popen([exe, "mcp", "--root", tmp], cwd=tmp,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+
+              def rpc(index, method, params):
+                  frame = {"jsonrpc": "2.0", "method": method, "params": params}
+                  if index is not None:
+                      frame["id"] = index
+                  proc.stdin.write(json.dumps(frame) + "\n")
+                  proc.stdin.flush()
+                  if index is not None:
+                      for line in proc.stdout:
+                          response = json.loads(line)
+                          if "id" in response:
+                              require(response["id"] == index and "result" in response, response)
+                              return response["result"]
+                      raise RuntimeError("MCP closed on " + method)
+
+              def call(index, name, **arguments):
+                  result = rpc(index, "tools/call", {"name": name, "arguments": arguments})
+                  require(not result.get("isError"), result)
+                  return "\n".join(c["text"] for c in result["content"])
+
+              try:
+                  rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                        "clientInfo": {"name": "fastsh-v157-ci", "version": "1"}})
+                  rpc(None, "notifications/initialized", {})
+                  names = sorted(t["name"] for t in rpc(2, "tools/list", {})["tools"])
+                  require(names == ["run", "run_batch", "session"], names)
+                  output = call(3, "run", cmd='REPORT_PATTERN=*.txt; echo "$REPORT_PATTERN"')
+                  require("*.txt" in output.splitlines(), output)
+                  batch = call(4, "run_batch", cmds=["echo first-ok", "echo second-ok"])
+                  lines = batch.splitlines()
+                  require(lines.count("first-ok") == 1 and lines.count("second-ok") == 1, batch)
+                  # A partly failed batch is not an MCP error. Require the success-only footer.
+                  require(re.fullmatch(r"\[\d+ms \u00b7 2 jobs \u00b7 2 built-in\]", lines[-1]), batch)
+                  require("no active sessions" in call(5, "session", action="list"), "session list")
+                  q = call(6, "run", cmd="""jq -nc --argjson row '{"a":7}' --arg field a '$row[$field]'""")
+                  require(q.splitlines()[0] == "7", q)
+                  started = call(7, "session", action="start", cmd=python + " -u echo_session.py",
+                                 wait_for="session-ready", timeout_ms=15000)
+                  sid = re.match(r"session (s\d+) started \(pid \d+\)", started)
+                  require(sid and "session-ready" in started.splitlines() and "timed out" not in started, started)
+                  session = sid.group(1)
+                  sent = call(8, "session", action="write", id=session, input="first\n",
+                              wait_for="seen-first", timeout_ms=10000)
+                  require("seen-first" in sent.splitlines() and "timed out" not in sent, sent)
+                  ack = call(9, "session", action="write", id=session, input="second\n")
+                  require("wrote 7 bytes" in ack, ack)
+                  read = call(10, "session", action="read", id=session, wait_for="seen-second", timeout_ms=10000)
+                  require("seen-second" in read.splitlines() and "timed out" not in read, read)
+                  end = call(11, "session", action="kill", id=session)
+                  require("session " + session + " killed" in end, end)
+                  require("no active sessions" in call(12, "session", action="list"), "session cleanup")
+                  proc.stdin.close()
+                  require(proc.wait(timeout=10) == 0, "MCP exit")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+              require(hashlib.sha256(exe.read_bytes()).hexdigest() == digest, "executable changed")
+              print("PASS CLI, external argv, MCP run/jq/run_batch/session list/start/write/read/kill",
+                    os.environ["SOURCE_SHA"], "sha256=" + digest)
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+                  print("VERIFIED_CLI_SHA256=" + digest, file=output)
+          PYTHON
+
+      - name: Record the checked executable and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; else py=python3; fi
+          "$py" - <<'PYTHON'
+          import datetime, hashlib, json, os
+          from pathlib import Path
+          env = os.environ
+          dist = Path("dist")
+          asset = dist / env["CLI_ASSET"]
+          info = json.loads((dist / "BUILD.json").read_bytes())
+          if info["sha256"] != env["VERIFIED_CLI_SHA256"]:
+              raise RuntimeError("smoke tested a different executable")
+          record = {"tested_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "filename": asset.name, "size": asset.stat().st_size,
+                    "binary_sha256": info["sha256"],
+                    "sha256": hashlib.sha256(asset.read_bytes()).hexdigest()}
+          (dist / "VERIFIED.json").write_bytes((json.dumps(record, indent=2) + "\n").encode())
+          print("VERIFIED", record)
+          PYTHON
+
+      - name: Retain verified native input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v157-input-${{ matrix.host }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Pin the Windows SDK resource compiler
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        env:
+          FASTSH_WINDOWS_SDK: 10.0.26100.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin\$env:FASTSH_WINDOWS_SDK\x64"
+          $rc = Join-Path $sdk 'rc.exe'
+          if (-not (Test-Path $rc -PathType Leaf)) { throw "Missing Windows SDK resource compiler: $rc" }
+          "FASTSH_DESKTOP_RC=$rc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Emit the synthetic Desktop ledger with this job's verified CLI
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path $env:CLI_EXE
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($exeHash -ne $env:VERIFIED_CLI_SHA256) { throw 'CLI changed after smoke' }
+          $fixture = Join-Path $env:RUNNER_TEMP ("fastsh-desktop-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $fixture | Out-Null
+          $ledger = Join-Path $fixture 'metrics.jsonl'
+          $syntheticHome = Join-Path $fixture 'profile'
+          $env:USERPROFILE = $syntheticHome
+          $env:HOME = $syntheticHome
+          $env:LOCALAPPDATA = Join-Path $syntheticHome 'AppData/Local'
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+          "FASTSH_DESKTOP_TEST_HOME=$syntheticHome" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:FASTSH_METRICS_PATH = $ledger
+          "DESKTOP_TARGET=x86_64-pc-windows-msvc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item Env:FASTSH_NO_METRICS -ErrorAction SilentlyContinue
+          & $exe run --quiet 'echo desktop-contract-fixture'
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ledger -PathType Leaf)) { throw 'CLI did not write the synthetic metrics fixture' }
+          "FASTSH_DESKTOP_CLI_FIXTURE=$ledger" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Reclaim runner space from the completed CLI build
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        run: cargo clean --locked
+
+      - name: Desktop tests and CLI-to-desktop ledger contract
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
+          if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup' }
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
+          cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop tests failed' }
+          $fixtureTest = cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked telemetry::reader::tests::reads_packaged_cli_ledger -- --ignored --exact
+          $fixtureExit = $LASTEXITCODE
+          $fixtureTest | Write-Host
+          if ($fixtureExit -ne 0 -or ($fixtureTest -join ' ') -notmatch 'running 1 test') { throw 'Packaged CLI ledger contract did not execute and pass' }
+
+      - name: Desktop Clippy
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        run: cargo clippy --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+
+      - name: Build the Windows Desktop binary
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
+
+      - name: Package Desktop with locked notices and verify only the new ZIP
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          FASTSH_WINDOWS_SDK: 10.0.26100.0
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = Join-Path $env:RUNNER_TEMP 'fastsh-desktop-cargo-metadata.json'
+          $data = cargo metadata --manifest-path desktop/Cargo.toml --format-version 1 --filter-platform $env:DESKTOP_TARGET --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inventory locked desktop dependencies' }
+          $data | Set-Content $metadata -Encoding utf8
+          $binary = "desktop/target/$env:DESKTOP_TARGET/release/fastsh-desktop.exe"
+          python desktop/scripts/package-windows.py --exe $binary --metadata $metadata --out desktop-dist
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop packaging or license checks failed' }
+          $archive = 'desktop-dist/fastsh-desktop-windows-x86_64.zip'
+          $expected = ((Get-Content desktop-dist/SHA256SUMS-desktop.txt -Raw) -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Desktop ZIP checksum mismatch' }
+          Expand-Archive $archive desktop-verify
+          $exe = Resolve-Path desktop-verify/fastsh-desktop.exe
+          $build = Get-Content desktop-verify/BUILD.json -Raw | ConvertFrom-Json
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $build.executable.sha256 -or $hash -ne (Get-FileHash $binary -Algorithm SHA256).Hash) { throw 'Desktop executable changed' }
+          if ($build.source_commit -ne $env:SOURCE_SHA -or $build.workflow_commit -ne $env:GITHUB_SHA -or
+              $build.github_run_id -ne $env:GITHUB_RUN_ID -or $build.github_run_attempt -ne $env:GITHUB_RUN_ATTEMPT -or
+              $build.target -ne $env:DESKTOP_TARGET -or $build.windows_sdk -ne $env:FASTSH_WINDOWS_SDK -or
+              $build.release_version -ne '1.5.7' -or $build.desktop_version -ne '0.1.0') { throw 'Desktop build provenance mismatch' }
+          Write-Host "Desktop zip=$expected source=$env:SOURCE_SHA exe=$hash"
+
+      - name: Launch the packaged Desktop window with the synthetic ledger
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked sources changed' }
+          $exe = Resolve-Path desktop-verify/fastsh-desktop.exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Desktop source=$env:SOURCE_SHA sha256=$hash"
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
+          $ledgerArg = '"' + $env:FASTSH_DESKTOP_CLI_FIXTURE + '"'
+          $app = Start-Process -FilePath $exe -ArgumentList @('--ledger', $ledgerArg) -PassThru
+          try {
+            $deadline = [datetime]::UtcNow.AddSeconds(35)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop quit before creating a window ($($app.ExitCode))" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 300
+            } while ([datetime]::UtcNow -lt $deadline)
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'No desktop window appeared' }
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Desktop window did not remain open' }
+            Write-Host 'Desktop GUI created a window with synthetic input; pixels and interactions were not inspected.'
+          } finally {
+            if (-not $app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (-not $app.WaitForExit(8000)) { Stop-Process -Id $app.Id -Force }
+            }
+          }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $hash) { throw 'Desktop executable changed during smoke' }
+          $asset = Get-Item 'desktop-dist/fastsh-desktop-windows-x86_64.zip'
+          $record = [ordered]@{
+            tested_utc = [datetime]::UtcNow.ToString("o")
+            filename = $asset.Name
+            size = $asset.Length
+            sha256 = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            binary_sha256 = $hash
+            fixture_cli_sha256 = $env:VERIFIED_CLI_SHA256
+          }
+          $record | ConvertTo-Json | Set-Content desktop-dist/VERIFIED.json -Encoding utf8
+
+      - name: Retain verified Desktop input
+        if: matrix.host == 'x86_64-pc-windows-msvc'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v157-input-desktop
+          path: desktop-dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  assemble:
+    name: Verify seven fresh packages and stage ten files only
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: v157-input-*
+          path: inputs/
+          merge-multiple: false
+          digest-mismatch: error
+
+      - name: Cross-check hashes, embedded metadata, sources and licenses
+        shell: python
+        run: |
+          import datetime, hashlib, json, os, shutil, subprocess, tarfile, zipfile
+          from pathlib import Path, PurePosixPath
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def git(ref):
+              return subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
+
+          env = os.environ
+          require(git("HEAD") == env["SOURCE_SHA"] and git("HEAD^{tree}") == env["SOURCE_TREE"], "source")
+          inputs = Path("inputs")
+          out = Path("release-files")
+          out.mkdir()
+          expected = {
+              "x86_64-pc-windows-msvc": "fastsh-windows-x86_64.exe",
+              "aarch64-pc-windows-msvc": "fastsh-windows-arm64.exe",
+              "x86_64-unknown-linux-gnu": "fastsh-linux-x86_64.tar.gz",
+              "aarch64-unknown-linux-gnu": "fastsh-linux-arm64.tar.gz",
+              "x86_64-apple-darwin": "fastsh-macos-x86_64.tar.gz",
+              "aarch64-apple-darwin": "fastsh-macos-arm64.tar.gz",
+              "desktop": "fastsh-desktop-windows-x86_64.zip",
+          }
+          require({p.name for p in inputs.iterdir()} == {"v157-input-" + k for k in expected}, "input set")
+          notices = {}
+          attested = {}
+          cli = "x86_64-pc-windows-msvc"
+          license_text = Path("LICENSE").read_text()
+          require("MIT License" in license_text and "fastsh contributors" in license_text, "license")
+          for target, name in expected.items():
+              folder = inputs / ("v157-input-" + target)
+              is_gui = target == "desktop"
+              sums = "SHA256SUMS-desktop.txt" if is_gui else "SHA256SUMS.txt"
+              required = {name, "VERIFIED.json", sums}
+              if not is_gui:
+                  required |= {"BUILD.json", "THIRD_PARTY_LICENSES.txt"}
+              require({p.name for p in folder.iterdir()} == required, (target, "unexpected files"))
+              archive = folder / name
+              archive_digest = digest(archive.read_bytes())
+              record = json.loads((folder / "VERIFIED.json").read_bytes())
+              require(record["filename"] == name and record["size"] == archive.stat().st_size, name)
+              require(record["sha256"] == archive_digest and record["tested_utc"], name)
+              require((folder / sums).read_text().split() == [archive_digest, name], "package checksum")
+              if is_gui:
+                  with zipfile.ZipFile(archive) as z:
+                      names = z.namelist()
+                      require(z.testzip() is None and len(names) == len(set(names)), "desktop ZIP")
+                      require(all(not PurePosixPath(p).is_absolute() and ".." not in PurePosixPath(p).parts
+                                  and "\\" not in p and ":" not in p for p in names), "desktop paths")
+                      fixed = {"fastsh-desktop.exe", "BUILD.json", "README.md", "LICENSE", "THIRD_PARTY_LICENSES.txt"}
+                      require(fixed <= set(names) and all(p.startswith("third-party/") for p in set(names) - fixed),
+                              "desktop notices")
+                      require(any(p.endswith("/LICENSE-LUCIDE") for p in names), "Lucide license")
+                      require(z.read("LICENSE").decode().splitlines() == license_text.splitlines(), "desktop license")
+                      require(z.read("README.md").decode().splitlines() == Path("desktop/README.md").read_text().splitlines(),
+                              "desktop guide")
+                      info = json.loads(z.read("BUILD.json"))
+                      require(info["release_version"] == "1.5.7" and info["desktop_version"] == "0.1.0", info)
+                      require(info["source_commit"] == env["SOURCE_SHA"] and info["target"] == cli, info)
+                      require(info["github_run_id"] == env["GITHUB_RUN_ID"] and
+                              info["github_run_attempt"] == env["GITHUB_RUN_ATTEMPT"], info)
+                      require(info["executable"]["name"] == "fastsh-desktop.exe", info)
+                      binary = digest(z.read("fastsh-desktop.exe"))
+                      require(info["executable"]["sha256"] == binary, "desktop executable")
+                      require(record["fixture_cli_sha256"] == attested[cli]["binary_sha256"], "fixture producer")
+                      notices[target] = z.read("THIRD_PARTY_LICENSES.txt").decode().strip()
+              else:
+                  info = json.loads((folder / "BUILD.json").read_bytes())
+                  require(info["version"] == "1.5.7" and info["commit"] == env["SOURCE_SHA"], info)
+                  require(info["target"] == target and info["run"] == env["GITHUB_RUN_ID"] and
+                          info["run_attempt"] == env["GITHUB_RUN_ATTEMPT"], info)
+                  notices[target] = (folder / "THIRD_PARTY_LICENSES.txt").read_text().strip()
+                  if name.endswith(".tar.gz"):
+                      with tarfile.open(archive, "r:gz") as tar:
+                          require(sorted(tar.getnames()) == ["BUILD.json", "LICENSE", "THIRD_PARTY_LICENSES.txt",
+                                  "UNIX.md", "fastsh"] and all(x.isfile() for x in tar), "tar members")
+                          require(tar.getmember("fastsh").mode == 0o755, "tar mode")
+                          require(json.load(tar.extractfile("BUILD.json")) == info, "embedded provenance")
+                          require(tar.extractfile("THIRD_PARTY_LICENSES.txt").read().decode().strip() == notices[target],
+                                  "embedded inventory")
+                          require(tar.extractfile("LICENSE").read() == Path("LICENSE").read_bytes(), "Unix license")
+                          require(tar.extractfile("UNIX.md").read() == Path("docs/UNIX.md").read_bytes(), "Unix guide")
+                          binary = digest(tar.extractfile("fastsh").read())
+                  else:
+                      binary = archive_digest
+                  require(info["sha256"] == binary, "CLI executable")
+              require(info["workflow_commit"] == env["GITHUB_SHA"], info)
+              require(record["binary_sha256"] == binary and notices[target], "missing proof")
+              attested[target] = record
+              shutil.copyfile(archive, out / name)
+              require(digest((out / name).read_bytes()) == archive_digest, "copy digest")
+              print("VERIFIED_STAGE", target, json.dumps(record, sort_keys=True))
+
+          shutil.copyfile("LICENSE", out / "LICENSE")
+          heading = ("fastsh 1.5.7 dependency inventories (locked graphs; may include build/test crates).\n"
+                     "Desktop 0.1.0 includes the collected third-party license texts in its own ZIP.\n")
+          (out / "THIRD_PARTY_LICENSES.txt").write_text(
+              heading + "".join("\n[" + k + "]\n" + v + "\n" for k, v in sorted(notices.items())), encoding="utf-8")
+          files = sorted(out.iterdir())
+          require(len(files) == 9, "expected seven packages plus two license files")
+          manifest = "".join(f"{digest(path.read_bytes())}  {path.name}\n" for path in files)
+          (out / "SHA256SUMS.txt").write_bytes(manifest.encode("ascii"))
+          subprocess.run(["sha256sum", "-c", "SHA256SUMS.txt"], cwd=out, check=True)
+          print("STAGED_UTC", datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print("SOURCE", env["SOURCE_SHA"], "WORKFLOW", env["GITHUB_SHA"],
+                "RUN", env["GITHUB_RUN_ID"], "ATTEMPT", env["GITHUB_RUN_ATTEMPT"])
+          for path in sorted(out.iterdir()):
+              print("READY", path.name, path.stat().st_size, digest(path.read_bytes()))
+
+      - name: Upload the ten verified files as a review artifact only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fastsh-v1.5.7-verified-files
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
