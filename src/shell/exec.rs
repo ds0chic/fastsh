@@ -2899,6 +2899,26 @@ async fn dispatch_evaluated_command(
     }
 }
 
+/// A rooted fetch's literal URL is web input, not a filesystem pattern.
+/// Parse the already evaluated prefix with the real flag table: a pending
+/// option value (notably -o), extra argument or other command is not a URL
+/// operand. URL policy and output-path checks remain in fetch itself.
+fn is_fetch_url_operand(prefix: &[OsString], word: &parser::Word) -> bool {
+    let Some((name, args)) = prefix.split_first() else {
+        return false;
+    };
+    if !name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("fetch"))
+        || !literal_word_text(word).is_some_and(|s| {
+            s.starts_with("http://") || s.starts_with("https://")
+        })
+    {
+        return false;
+    }
+    args.is_empty()
+        || PosixArgParser::parse("fetch", FETCH_FLAGS, &arg_strings(args), ParseOptions::default())
+            .is_ok_and(|parsed| parsed.positionals().is_empty())
+}
+
 struct WordExecCommand {
     ctx: ExecCtx,
     deadline: Option<Instant>,
@@ -2939,11 +2959,16 @@ impl ShellCommand for WordExecCommand {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
             let mut evaluated_args = Vec::new();
+            let command_start = if allow_multiredir { 2 } else { 0 };
             for w in command.args {
+                let url_operand = ctx.root.is_some()
+                    && evaluated_args.get(command_start..).is_some_and(|prefix| {
+                        is_fetch_url_operand(prefix, &w)
+                    });
                 match eval_word_parts_bash(
                     w.into_parts(),
                     false,
-                    false,
+                    url_operand,
                     &mut eval_state,
                     &mut changes,
                     context.stdin.clone(),
@@ -6124,6 +6149,25 @@ mod tests {
 
         let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    #[test]
+    fn fetch_url_role_respects_options_and_positionals() {
+        let url = parser::Word::new_word("https://example.org/docs?part=2");
+        let check = |args: &[&str]| {
+            let prefix: Vec<_> = args.iter().map(OsString::from).collect();
+            is_fetch_url_operand(&prefix, &url)
+        };
+        assert!(check(&["fetch"]));
+        assert!(check(&["fetch", "--fresh", "-o", "doc.md"]));
+        assert!(check(&["fetch", "--"]));
+        assert!(!check(&["fetch", "-o"]));
+        assert!(!check(&["fetch", "--query"]));
+        assert!(!check(&["fetch", "https://example.org/index"]));
+        assert!(!check(&["cat"]));
+        assert!(!is_fetch_url_operand(
+            &[OsString::from("fetch")], &parser::Word::new_word("doc?.md")
+        ));
     }
 
     #[test]

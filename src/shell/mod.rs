@@ -1340,6 +1340,17 @@ mod tests {
         assert_eq!(queried.exit_code, 0, "stderr: {}", queried.stderr);
         assert!(queried.stdout.contains("max_output_bytes"));
 
+        let saved = run_command_with_root(
+            &format!("fetch --fresh -o report.md {url}"),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.exit_code, 0, "stderr: {}", saved.stderr);
+        assert_eq!(fs::read(root_dir.join("report.md")).unwrap(), body_arc.as_bytes());
+
         let blocked = run_command_with_root(
             &format!("fetch {url} -o ../escaped.md"),
             Some(&root_str),
