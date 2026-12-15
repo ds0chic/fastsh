@@ -1098,9 +1098,7 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         HookHost::ClaudeCode => "claude-code",
         HookHost::Zcode => "zcode",
     };
-    detect_targets(homes)
-        .into_iter()
-        .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
+    is_mcp_ready(&detect_targets(homes), target_id, false)
 }
 
 /// PowerShell 5.1 treats Unicode curly quotes (`\u{2018}..=\u{201F}`) as string delimiters
@@ -1477,6 +1475,77 @@ pub struct AgentStatus {
     pub default_preset: Option<&'static str>,
 }
 
+// The shared and legacy files can both be active. Compare just our entry,
+// not unrelated servers or JSONC comments. A disabled entry stays installed
+// for uninstall purposes, but must not enable new or existing enforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AntigravityState {
+    Missing,
+    Enabled,
+    Disabled,
+    Conflict,
+    Unreadable,
+}
+
+impl AntigravityState {
+    fn skip_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Missing | Self::Enabled => None,
+            Self::Disabled => Some("fastsh or run is disabled; review server and tool preferences"),
+            Self::Conflict => Some("shared and legacy fastsh entries differ; reconcile them first"),
+            Self::Unreadable => Some("cannot verify fastsh settings; check MCP file access and JSON"),
+        }
+    }
+}
+
+fn antigravity_state(targets: &[AgentTarget]) -> AntigravityState {
+    use AntigravityState::*;
+    let mut previous: Option<Option<Value>> = None;
+    for t in targets.iter().filter(|t| t.id == "antigravity" && t.detected) {
+        let Ok(root) = read_json_object_or_empty(&t.config_path) else {
+            return Unreadable;
+        };
+        if root.get("mcpServers").is_some_and(|s| !s.is_object()) {
+            return Unreadable;
+        }
+        let entry = root["mcpServers"].get("fastsh");
+        if let Some(ref first) = previous {
+            if first.as_ref() != entry {
+                return Conflict;
+            }
+        } else {
+            previous = Some(entry.cloned());
+        }
+    }
+    let Some(Some(entry)) = previous else {
+        return Missing;
+    };
+    if !entry.is_object()
+        || ["enabled", "disabled"].iter().any(|key| {
+            entry.get(*key).is_some_and(|v| !v.is_boolean())
+        })
+    {
+        return Unreadable;
+    }
+    if entry["disabled"] == true || entry["enabled"] == false {
+        return Disabled;
+    }
+    for (key, allowlist) in [("disabledTools", false), ("enabledTools", true)] {
+        if let Some(value) = entry.get(key) {
+            let Some(names) = value.as_array() else {
+                return Unreadable;
+            };
+            if !names.iter().all(Value::is_string) {
+                return Unreadable;
+            }
+            if names.iter().any(|name| name == "run") != allowlist {
+                return Disabled;
+            }
+        }
+    }
+    Enabled
+}
+
 fn is_target_configured(t: &AgentTarget) -> bool {
     if !t.config_path.is_file() {
         return false;
@@ -1504,7 +1573,9 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
     };
     let mut out: Vec<AgentStatus> = Vec::new();
     let shared = homes.shared_pi_profile().then(|| omp::profile(&homes));
-    for t in detect_targets(&homes) {
+    let targets = detect_targets(&homes);
+    let agy = antigravity_state(&targets);
+    for t in targets {
         if let Some(owner) = shared {
             if (t.id == omp::ID && owner != omp::Profile::Omp)
                 || (t.id == "pi" && owner != omp::Profile::Pi)
@@ -1512,7 +1583,11 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
                 continue;
             }
         }
-        let configured = is_target_configured(&t);
+        let configured = if t.id == "antigravity" {
+            agy == AntigravityState::Enabled
+        } else {
+            is_target_configured(&t)
+        };
         if let Some(existing) = out.iter_mut().find(|a| a.id == t.id) {
             existing.detected |= t.detected;
             existing.configured |= configured;
@@ -1554,6 +1629,9 @@ impl RuleTarget {
 }
 
 fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
+    if id == "antigravity" && !dry_run {
+        return antigravity_state(targets) == AntigravityState::Enabled;
+    }
     targets
         .iter()
         .any(|t| t.id == id && t.detected && (dry_run || is_target_configured(t)))
@@ -1911,6 +1989,13 @@ pub fn run_install_filtered(
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
+    let agy = allowed("antigravity").then(|| antigravity_state(&targets));
+    if agy.is_some_and(|s| s.skip_reason().is_none())
+        && targets.iter().filter(|t| t.id == "antigravity" && t.detected).count() > 1
+    {
+        out.push_str("  Antigravity: both shared and legacy configs selected (matching fastsh entries).\n");
+    }
+    let mut agy_skipped = 0;
     let shared = homes.shared_pi_profile().then(|| omp::profile(homes));
     for t in &mut targets {
         if !allowed(t.id) {
@@ -1940,6 +2025,19 @@ pub fn run_install_filtered(
             }
         }
         detected_count += 1;
+        if t.id == "antigravity" {
+            if let Some(reason) = agy.and_then(AntigravityState::skip_reason) {
+                t.detected = false;
+                agy_skipped += 1;
+                if agy == Some(AntigravityState::Unreadable) {
+                    failed_count += 1;
+                }
+                out.push_str(&format!(
+                    "  - {} skipped MCP/rules/hooks ({}): {reason}\n", t.name, t.config_path.display()
+                ));
+                continue;
+            }
+        }
         if t.id == omp::ID {
             // A skipped/conflicting profile is not eligible for rules or a
             // shell guard, even if it contains an existing native MCP entry.
@@ -2023,7 +2121,7 @@ pub fn run_install_filtered(
 
     if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
-    } else if dry_run || succeeded_count > 0 {
+    } else if (dry_run && detected_count > agy_skipped) || succeeded_count > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
         if !with_rules && cfg!(windows) {
             out.push_str(
@@ -5396,6 +5494,60 @@ mod tests {
             assert_eq!(fs::read_to_string(gemini.join("settings.json")).unwrap(), "{}");
             fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    #[test]
+    fn antigravity_disabled_or_conflicting_preferences_skip_only_this_host() {
+        let (base, homes) = temp_homes("agy_preferences");
+        let gemini = homes.user_profile.join(".gemini");
+        let shared = gemini.join("config").join("mcp_config.json");
+        let legacy = gemini.join("antigravity").join("mcp_config.json");
+        for file in [&shared, &legacy] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let hooks = gemini.join("config").join("hooks.json");
+        fs::write(&hooks, "{}").unwrap();
+        let claude = homes.user_profile.join(".claude.json");
+        fs::write(&claude, "{}").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let only = ["antigravity".to_owned(), "claude-code".to_owned()];
+        let install = |dry| {
+            run_install_filtered(&homes, &exe, dry, None, true, false, Some(&only)).unwrap()
+        };
+        let enabled = json!({"mcpServers":{"fastsh":{"command":"fastsh","args":["mcp"]}}});
+        for preference in [
+            json!({"disabled": true}),
+            json!({"enabled": false}),
+            json!({"disabledTools": ["run"]}),
+            json!({"enabledTools": ["run_batch"]}),
+        ] {
+            let settings = json!({"mcpServers":{"fastsh": preference}}).to_string();
+            fs::write(&shared, &settings).unwrap();
+            for dry in [true, false] {
+                assert!(install(dry).contains("fastsh or run is disabled"));
+                assert_eq!(fs::read_to_string(&shared).unwrap(), settings);
+                assert!(!is_hook_host_configured(HookHost::Antigravity, &homes));
+            }
+        }
+        assert!(read_json_object_or_empty(&claude).unwrap()["mcpServers"]["fastsh"].is_object());
+        fs::write(&shared, enabled.to_string()).unwrap();
+        for other in [json!({}), json!({"mcpServers":{"fastsh":{"disabled":true}}})] {
+            fs::write(&legacy, other.to_string()).unwrap();
+            for dry in [true, false] {
+                assert!(install(dry).contains("shared and legacy fastsh entries differ"));
+                assert_eq!(read_json_object_or_empty(&shared).unwrap(), enabled);
+                assert_eq!(read_json_object_or_empty(&legacy).unwrap(), other);
+                assert!(!is_hook_host_configured(HookHost::Antigravity, &homes));
+            }
+        }
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), "{}");
+        assert!(!gemini.join("config").join("rules").join("fastsh.md").exists());
+        fs::write(&legacy, enabled.to_string()).unwrap();
+        for dry in [true, false] {
+            assert!(install(dry).contains("both shared and legacy configs selected"));
+            assert!(is_hook_host_configured(HookHost::Antigravity, &homes));
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
