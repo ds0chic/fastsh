@@ -46,16 +46,21 @@ const METRICS_FLUSH_BATCH_LIMIT: usize = 64;
 
 static ROTATE_TICK: AtomicU64 = AtomicU64::new(0);
 
+// The owned event and the streaming reader use one schema. Only the four
+// required top-level strings change representation; defaults and typed
+// fields (including legacy ops / ext) stay identical.
+pub type MetricEvent = MetricRow<String>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetricEvent {
+pub struct MetricRow<Text> {
     pub v: u8,
     pub ts: u64,
-    pub client: String,
-    pub project: String,
-    pub tool: String,
+    pub client: Text,
+    pub project: Text,
+    pub tool: Text,
     #[serde(default)]
     pub ops: Vec<String>,
-    pub op_sig: String,
+    pub op_sig: Text,
     pub jobs: u32,
     pub builtin: u32,
     pub external: u32,
@@ -1398,48 +1403,61 @@ pub struct LedgerWindowRead {
     pub all_clients: HashSet<String>,
 }
 
-fn extract_ts_ms(line: &[u8]) -> Option<u64> {
-    let key = b"\"ts\"";
-    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
-    let mut i = start;
-    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
-        i += 1;
-    }
-    let mut value: u64 = 0;
-    let mut any = false;
-    while i < line.len() && line[i].is_ascii_digit() {
-        value = value.checked_mul(10)?.checked_add((line[i] - b'0') as u64)?;
-        any = true;
-        i += 1;
-    }
-    if any { Some(value) } else { None }
-}
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct LedgerText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
-fn extract_client_str(line: &[u8]) -> Option<String> {
-    let key = b"\"client\"";
-    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
-    let mut i = start;
-    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
-        i += 1;
-    }
-    if line.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    let begin = i;
-    while i < line.len() {
-        match line[i] {
-            b'"' => return std::str::from_utf8(&line[begin..i]).ok().map(ToOwned::to_owned),
-            b'\\' => return None,
-            _ => i += 1,
+impl MetricRow<LedgerText<'_>> {
+    fn into_event(self) -> MetricEvent {
+        MetricEvent {
+            v: self.v,
+            ts: self.ts,
+            client: self.client.0.into_owned(),
+            project: self.project.0.into_owned(),
+            tool: self.tool.0.into_owned(),
+            ops: self.ops,
+            op_sig: self.op_sig.0.into_owned(),
+            jobs: self.jobs,
+            builtin: self.builtin,
+            external: self.external,
+            failed: self.failed,
+            timed_out: self.timed_out,
+            reaped: self.reaped,
+            dag: self.dag,
+            web_hits: self.web_hits,
+            web_cached: self.web_cached,
+            effective_raw_b: self.effective_raw_b,
+            web_raw_b: self.web_raw_b,
+            sent_b: self.sent_b,
+            spilled: self.spilled,
+            host_spill_risk: self.host_spill_risk,
+            ms: self.ms,
+            slowest_ms: self.slowest_ms,
+            slowest_op: self.slowest_op,
+            ext: self.ext,
         }
     }
-    None
 }
 
-/// Streams the ledger once, fully deserializing only lines with `ts >= min_ts`.
-/// Older lines contribute just the total count and client name (cheap field
-/// scans), which is everything the snapshot needs from the full ledger.
+fn window_cutoff_ms(window: TimeWindow, now_ms: u64) -> u64 {
+    match window {
+        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+        TimeWindow::All => 0,
+    }
+}
+
+pub fn snapshot_min_ts(window: TimeWindow, date_range: DateRange, now_ms: u64) -> u64 {
+    if date_range.is_empty() {
+        window_cutoff_ms(window, now_ms)
+    } else {
+        date_range.bounds_ms().0.unwrap_or(0)
+    }
+}
+
+/// Count only valid rows, including outside the requested time window.
+/// Parse each UTF-8 line once, borrowing plain strings and unescaping others.
+/// Only retain whole events on or after the inclusive lower bound.
 pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
     use std::io::{BufRead, BufReader};
     let mut out = LedgerWindowRead {
@@ -1463,33 +1481,23 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
             Ok(_) => {}
             Err(_) => break,
         }
-        let line = trim_ascii_slice(&raw);
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let ts = extract_ts_ms(line);
-        // Validate the entire line, even for fields newer than our schema.
-        // On a full parse the event already owns its client: do not scan and
-        // allocate that field a second time.
-        let parse = || {
-            let text = std::str::from_utf8(line).ok()?;
-            serde_json::from_str::<MetricEvent>(text).ok()
+        let Ok(row) = serde_json::from_str::<MetricRow<LedgerText<'_>>>(line) else {
+            continue;
         };
-        if ts.is_some_and(|t| t < min_ts) {
-            out.total_events += 1;
-            if let Some(client) = extract_client_str(line).or_else(|| parse().map(|ev| ev.client)) {
-                out.all_clients.insert(client);
-            }
-        } else if let Some(ev) = parse() {
-            out.total_events += 1;
-            out.all_clients.insert(ev.client.clone());
-            out.events.push(ev);
-        } else if ts.is_some() {
-            // Keep historical counts for timestamped but torn or malformed rows.
-            out.total_events += 1;
-            if let Some(client) = extract_client_str(line) {
-                out.all_clients.insert(client);
-            }
+        out.total_events += 1;
+        let client: &str = &row.client.0;
+        if !out.all_clients.contains(client) {
+            out.all_clients.insert(client.to_owned());
+        }
+        if row.ts >= min_ts {
+            out.events.push(row.into_event());
         }
     }
     out
@@ -2337,11 +2345,7 @@ fn aggregate_with_date_range_inner(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
-    let cutoff = match window {
-        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
-        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
-        TimeWindow::All => 0,
-    };
+    let cutoff = window_cutoff_ms(window, now_ms);
     let range_bounds = date_range.bounds_ms();
 
     let c_filter = client_filter
@@ -3301,13 +3305,14 @@ mod tests {
     }
 
     #[test]
-    fn window_reader_keeps_counts_but_not_corrupt_payloads() {
+    fn window_reader_counts_only_complete_valid_rows_across_the_cutoff() {
         let tmp = std::env::temp_dir().join(format!("fastsh-window-invalid-{}.jsonl", std::process::id()));
         let mut bytes = Vec::new();
         for (ts, client) in [(10, "old\"name"), (50, "recent")] {
             serde_json::to_writer(&mut bytes, &make_dated_event(ts, client, "test")).unwrap();
             bytes.push(b'\n');
         }
+        bytes.extend_from_slice(b"{\"ts\":5,\"client\":\"old-torn\"\n");
         bytes.extend_from_slice(b"{\"ts\":70,\"client\":\"torn\",\"ops\":\n");
         serde_json::to_writer(&mut bytes, &make_dated_event(80, "invalid", "test")).unwrap();
         assert_eq!(bytes.pop(), Some(b'}'));
@@ -3315,13 +3320,60 @@ mod tests {
         fs::write(&tmp, bytes).unwrap();
 
         let ledger = read_events_from_path_window(&tmp, 50);
-        assert_eq!(ledger.total_events, 4);
+        assert_eq!(ledger.total_events, 2);
         assert_eq!(ledger.events.len(), 1);
         assert_eq!(ledger.events[0].client, "recent");
-        for client in ["old\"name", "recent", "torn", "invalid"] {
+        assert_eq!(ledger.all_clients.len(), 2);
+        for client in ["old\"name", "recent"] {
             assert!(ledger.all_clients.contains(client));
         }
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn borrowed_rows_match_owned_legacy_escaped_and_typed_events() {
+        let mut legacy = serde_json::to_value(make_dated_event(50, "old", "sample")).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        for key in ["ext", "slowest_op", "ops"] {
+            obj.remove(key);
+        }
+        let mut current = legacy.clone();
+        current["client"] = serde_json::json!("新 \"host\"");
+        current["project"] = serde_json::json!("two\\paths");
+        current["tool"] = serde_json::json!("run\nbatch");
+        current["op_sig"] = serde_json::json!("a\tb");
+        current["ops"] = serde_json::json!(["echo"]);
+        current["ext"] = serde_json::json!({"repl":{"where:which":2}});
+        current["future"] = serde_json::json!({"ts":0, "client":"unrelated"});
+        let raw = legacy.to_string();
+        let plain: MetricRow<LedgerText<'_>> = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(plain.client.0, std::borrow::Cow::Borrowed("old")));
+        let mut invalid = current.clone();
+        invalid["ext"] = serde_json::Value::Null;
+        for row in [legacy, current, invalid] {
+            let raw = row.to_string();
+            let owned = serde_json::from_str::<MetricEvent>(&raw).ok();
+            let borrowed = serde_json::from_str::<MetricRow<LedgerText<'_>>>(&raw).ok();
+            assert_eq!(serde_json::to_value(owned).unwrap(),
+                serde_json::to_value(borrowed.map(MetricRow::into_event)).unwrap());
+        }
+    }
+
+    #[test]
+    fn stats_lower_bound_uses_the_same_relative_or_calendar_window() {
+        let now = 2_000_000_000_000;
+        let day = 86_400_000;
+        for (window, cutoff) in [
+            (TimeWindow::H24, now - day),
+            (TimeWindow::D7, now - 7 * day),
+            (TimeWindow::All, 0),
+        ] {
+            assert_eq!(snapshot_min_ts(window, DateRange::default(), now), cutoff);
+            let range = DateRange::parse(Some("2026-05-01"), None).unwrap();
+            assert_eq!(snapshot_min_ts(window, range, now), range.bounds_ms().0.unwrap());
+            let until = DateRange::parse(None, Some("2026-05-01")).unwrap();
+            assert_eq!(snapshot_min_ts(window, until, now), 0);
+        }
     }
 
     #[test]

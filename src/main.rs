@@ -1173,15 +1173,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let path = metrics::metrics_path();
             let parsed_window = metrics::TimeWindow::parse(&window);
             let now_ms = metrics::now_unix_ms();
-            let min_ts = if !date_range.is_empty() {
-                date_range.bounds_ms().0.unwrap_or(0)
-            } else {
-                match parsed_window {
-                    metrics::TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
-                    metrics::TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
-                    metrics::TimeWindow::All => 0,
-                }
-            };
+            let min_ts = metrics::snapshot_min_ts(parsed_window, date_range, now_ms);
             let ledger = metrics::read_events_from_path_window(&path, min_ts);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
