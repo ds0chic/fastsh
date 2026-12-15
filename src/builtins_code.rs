@@ -2096,6 +2096,23 @@ fn jq_index_into(
     Ok(())
 }
 
+// A stream product can be much larger than the number of outputs (for
+// example, optional lookups skip inapplicable targets). Reserve a small
+// prefix, not the entire Cartesian product. This never caps valid results.
+const JQ_PRODUCT_RESERVE: usize = 1024;
+
+fn jq_product_capacity(dimensions: &[usize]) -> usize {
+    dimensions.iter().copied().fold(1, usize::saturating_mul).min(JQ_PRODUCT_RESERVE)
+}
+
+fn jq_check_cancel(abort: &AtomicBool) -> Result<(), String> {
+    if abort.load(Ordering::Relaxed) {
+        Err("jq: aborted".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn eval_jq_depth(
     expr: &JqExpr,
     input: &Value,
@@ -2103,9 +2120,7 @@ fn eval_jq_depth(
     vars: &HashMap<String, Value>,
     abort: &AtomicBool,
 ) -> Result<Vec<Value>, String> {
-    if abort.load(Ordering::Relaxed) {
-        return Err("jq: aborted".into());
-    }
+    jq_check_cancel(abort)?;
     if depth > MAX_JQ_DEPTH {
         return Err("jq: evaluation exceeded maximum recursion depth".into());
     }
@@ -2121,6 +2136,7 @@ fn eval_jq_depth(
                 match part {
                     JqStrPart::Lit(s) => {
                         for a in &mut acc {
+                            jq_check_cancel(abort)?;
                             a.push_str(s);
                         }
                     }
@@ -2132,16 +2148,19 @@ fn eval_jq_depth(
                         if let [only] = vals.as_slice() {
                             let s = jq_value_to_string(only);
                             for a in &mut acc {
+                                jq_check_cancel(abort)?;
                                 a.push_str(&s);
                             }
                         } else {
-                            let rendered: Vec<String> = vals.iter().map(jq_value_to_string).collect();
-                            let mut next = Vec::with_capacity(acc.len().saturating_mul(rendered.len()));
+                            let mut rendered = Vec::with_capacity(vals.len().min(JQ_PRODUCT_RESERVE));
+                            for value in vals {
+                                jq_check_cancel(abort)?;
+                                rendered.push(jq_value_to_string(&value));
+                            }
+                            let mut next = Vec::with_capacity(jq_product_capacity(&[acc.len(), rendered.len()]));
                             for a in &acc {
-                                if abort.load(Ordering::Relaxed) {
-                                    return Err("jq: aborted".into());
-                                }
                                 for r in &rendered {
+                                    jq_check_cancel(abort)?;
                                     let mut s = String::with_capacity(a.len() + r.len());
                                     s.push_str(a);
                                     s.push_str(r);
@@ -2153,7 +2172,10 @@ fn eval_jq_depth(
                     }
                 }
             }
-            Ok(acc.into_iter().map(Value::String).collect())
+            acc.into_iter().map(|text| {
+                jq_check_cancel(abort)?;
+                Ok(Value::String(text))
+            }).collect()
         }
         JqExpr::Var(name) => vars
             .get(name)
@@ -2210,19 +2232,27 @@ fn eval_jq_depth(
         },
         JqExpr::Index(idx_expr, opt) => {
             let idxs = eval_jq_depth(idx_expr, input, depth + 1, vars, abort)?;
-            let mut out = Vec::with_capacity(idxs.len());
+            let mut out = Vec::with_capacity(idxs.len().min(JQ_PRODUCT_RESERVE));
             for k in &idxs {
+                jq_check_cancel(abort)?;
                 jq_index_into(input, k, *opt, &mut out)?;
             }
             Ok(out)
         }
         JqExpr::Lookup(pair, opt) => {
             let (target_expr, key_expr) = pair.as_ref();
-            let targets = eval_jq_depth(target_expr, input, depth + 1, vars, abort)?;
+            // jq evaluates keys on the original input first. With no key
+            // there is no target evaluation, including its potential errors.
             let keys = eval_jq_depth(key_expr, input, depth + 1, vars, abort)?;
-            let mut out = Vec::with_capacity(targets.len().saturating_mul(keys.len()));
-            for t in &targets {
-                for k in &keys {
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let targets = eval_jq_depth(target_expr, input, depth + 1, vars, abort)?;
+            let mut out = Vec::with_capacity(jq_product_capacity(&[keys.len(), targets.len()]));
+            for k in &keys {
+                jq_check_cancel(abort)?;
+                for t in &targets {
+                    jq_check_cancel(abort)?;
                     jq_index_into(t, k, *opt, &mut out)?;
                 }
             }
@@ -2324,6 +2354,7 @@ fn eval_jq_depth(
                         let kvals = eval_jq_depth(ke, input, depth + 1, vars, abort)?;
                         let mut ks = Vec::with_capacity(kvals.len());
                         for kv in kvals {
+                            jq_check_cancel(abort)?;
                             match kv {
                                 Value::String(s) => ks.push(s),
                                 other => {
@@ -2338,10 +2369,11 @@ fn eval_jq_depth(
                     }
                 };
                 let vals = eval_jq_depth(v_expr, input, depth + 1, vars, abort)?;
-                let mut next_objs = Vec::with_capacity(objs.len() * key_strs.len() * vals.len());
+                let mut next_objs = Vec::with_capacity(jq_product_capacity(&[objs.len(), key_strs.len(), vals.len()]));
                 for base in &objs {
                     for ks in &key_strs {
                         for val in &vals {
+                            jq_check_cancel(abort)?;
                             let mut cloned = base.clone();
                             cloned.insert(ks.clone(), val.clone());
                             next_objs.push(cloned);
@@ -2391,9 +2423,10 @@ fn eval_jq_depth(
             }
             let l_vals = eval_jq_depth(l, input, depth + 1, vars, abort)?;
             let r_vals = eval_jq_depth(r, input, depth + 1, vars, abort)?;
-            let mut out = Vec::with_capacity(l_vals.len() * r_vals.len());
+            let mut out = Vec::with_capacity(jq_product_capacity(&[l_vals.len(), r_vals.len()]));
             for lv in &l_vals {
                 for rv in &r_vals {
+                    jq_check_cancel(abort)?;
                     out.push(jq_eval_binop(op, lv, rv)?);
                 }
             }
@@ -4164,6 +4197,22 @@ mod tests {
         );
         assert_eq!(ev(r#".n | ltrimstr("3")"#, &doc).unwrap(), vec![serde_json::json!(3)]);
         assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
+    }
+
+    #[test]
+    fn jq_lookup_uses_key_major_order_and_skips_targets_for_empty_keys() {
+        let run = |filter: &str| {
+            let expr = parse_jq_expr(filter).unwrap();
+            eval_jq(&expr, &Value::Null, &AtomicBool::new(false)).unwrap()
+        };
+        let values = run(r#"({"name":"Ann","city":"NY"},{"name":"Bo","city":"LA"})["name","city"]"#);
+        assert_eq!(serde_json::to_string(&values).unwrap(), r#"["Ann","Bo","NY","LA"]"#);
+        assert!(run(r#""note" | .name[empty]"#).is_empty());
+        let values = run(r#"({"a":"A"},42,{"a":"B"})["a"]?"#);
+        assert_eq!(serde_json::to_string(&values).unwrap(), r#"["A","B"]"#);
+        assert_eq!(jq_product_capacity(&[3, 4]), 12);
+        assert_eq!(jq_product_capacity(&[usize::MAX, 2]), JQ_PRODUCT_RESERVE);
+        assert_eq!(jq_product_capacity(&[usize::MAX, 2, 0]), 0);
     }
 
     #[test]
