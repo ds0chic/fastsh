@@ -28,6 +28,14 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn try_lock_unpoisoned<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 fn wait_timeout_unpoisoned<'a, T>(
     cvar: &Condvar,
     guard: MutexGuard<'a, T>,
@@ -105,9 +113,15 @@ impl ConsumerTurn {
         } else {
             "session output is busy; nothing consumed".to_string()
         };
-        let mut state = lock_unpoisoned(lock);
+        // Zero means try admission, not a wall-clock guarantee for a native
+        // write or for releasing an already admitted consumer's ticket.
+        let mut state = if once {
+            try_lock_unpoisoned(lock).ok_or_else(busy)?
+        } else {
+            lock_unpoisoned(lock)
+        };
         check_session_cancel(cancel)?;
-        if state.consumers.len() >= MAX_OUTPUT_CONSUMERS {
+        if state.consumers.len() >= MAX_OUTPUT_CONSUMERS || (once && !state.consumers.is_empty()) {
             return Err(busy());
         }
         let turn = Self::reserve(shared, &mut state);
@@ -123,8 +137,6 @@ impl ConsumerTurn {
                 busy()
             } else if state.consumers.front() == Some(&turn.ticket) {
                 return Ok(turn);
-            } else if once {
-                busy()
             } else {
                 let remaining = deadline.saturating_duration_since(now);
                 let step = if cancel.is_some() {
@@ -799,13 +811,23 @@ impl SessionManager {
             wait_ms.or(timeout_ms).unwrap_or(0).min(10_000)
         };
         let deadline = t0 + Duration::from_millis(cap_ms);
-        let _turn = ConsumerTurn::acquire(&shared, deadline, cap_ms == 0, false, cancel)?;
-        let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            wait_for_session_condition_until(&shared, spec, deadline, None, cancel)
+        let (text, exited, exit_code, matched) = if cap_ms == 0 {
+            // The check and drain are one try-lock transaction. Do not wait
+            // for a ticket, a second lock acquisition, or EOF grace.
+            let busy = "session output is busy; nothing consumed";
+            let guard = try_lock_unpoisoned(&shared.0).ok_or(busy)?;
+            if !guard.consumers.is_empty() {
+                return Err(busy.into());
+            }
+            finish_wait(guard, cancel, true)
         } else {
-            wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
-        }
-        .ok_or_else(|| interrupted(&shared))?;
+            let _turn = ConsumerTurn::acquire(&shared, deadline, false, false, cancel)?;
+            if let Some(spec) = wait_spec.as_ref() {
+                wait_for_session_condition_until(&shared, spec, deadline, None, cancel)
+            } else {
+                wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
+            }
+        }.ok_or_else(|| interrupted(&shared))?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -909,7 +931,11 @@ impl SessionManager {
             // Capture the cursor under the stdin lock. After admission to the
             // native write, timeout/cancellation can no longer say "input not sent".
             let cursor = {
-                let state = lock_unpoisoned(&shared.0);
+                let state = if once {
+                    try_lock_unpoisoned(&shared.0).ok_or("session output is busy; input not sent")?
+                } else {
+                    lock_unpoisoned(&shared.0)
+                };
                 if state.closed != CloseReason::Open || state.exited {
                     return Err(format!("session '{id}' is closed; input not sent"));
                 }
@@ -934,15 +960,18 @@ impl SessionManager {
 
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             wait_for_session_condition_until(&shared, spec, deadline, Some(start_cursor), cancel)
+        } else if once {
+            let guard = try_lock_unpoisoned(&shared.0)
+                .ok_or("session output busy after input was sent; nothing consumed")?;
+            finish_wait(guard, cancel, true)
         } else {
             wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
         }
         .ok_or_else(|| format!("{} after input was sent", interrupted(&shared)))?;
 
         let ms = t0.elapsed().as_millis();
-        let status = format_session_status(
+        let status = format_written_status(
             id,
-            None,
             exited,
             exit_code,
             wait_for.is_some() && !matched,
@@ -1009,6 +1038,17 @@ fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usi
         return String::new();
     }
     output::cap_mcp_output(text, body_budget)
+}
+
+fn format_written_status(id: &str, exited: bool, code: Option<i32>, missed: bool) -> String {
+    let status = format_session_status(id, None, exited, code, missed);
+    if !missed {
+        status
+    } else if exited {
+        format!("{status} · input sent · wait_for not matched")
+    } else {
+        format!("{status} · input sent")
+    }
 }
 
 fn format_session_status(
@@ -1186,6 +1226,10 @@ fn wait_for_session_condition(
     wait_for_session_condition_until(shared, spec, deadline, start_cursor, cancel)
 }
 
+fn observed_in_time(observed: Instant, deadline: Instant) -> bool {
+    observed < deadline
+}
+
 fn wait_for_session_condition_until(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
@@ -1235,9 +1279,8 @@ fn wait_for_session_condition_until(
                 };
                 if v4_ok || v6_ok {
                     let guard = lock_unpoisoned(lock);
-                    if !guard.exited && !guard.killed() {
-                        connected = true;
-                    }
+                    connected = !guard.exited && !guard.killed()
+                        && observed_in_time(Instant::now(), deadline);
                     break;
                 }
                 let now = Instant::now();
@@ -1274,7 +1317,7 @@ fn wait_for_session_condition_until(
             let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
-                if guard.killed() || is_cancelled(cancel) {
+                if guard.killed() || is_cancelled(cancel) || !observed_in_time(Instant::now(), deadline) {
                     matched = false;
                     break;
                 }
@@ -1299,8 +1342,8 @@ fn wait_for_session_condition_until(
                                 .is_some()
                         };
                         if is_hit {
-                            matched = true;
                             guard = lock_unpoisoned(lock);
+                            matched = observed_in_time(Instant::now(), deadline);
                             break;
                         }
                         scan_cursor = end_offset;
@@ -2006,6 +2049,30 @@ mod tests {
 
         let killed = mgr.kill(&id).unwrap();
         assert!(killed.contains("killed"), "got: {killed:?}");
+    }
+
+    #[test]
+    fn one_deadline_gates_admission_and_readiness_and_preserves_write_status() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(5);
+        assert!(observed_in_time(now, deadline));
+        assert!(!observed_in_time(deadline, deadline));
+        assert!(!observed_in_time(deadline + Duration::from_millis(1), deadline));
+        let shared = SharedOutput::default();
+        let mut locked = lock_unpoisoned(&shared.0);
+        locked.push_bytes(b"ready");
+        assert!(ConsumerTurn::acquire(&shared, now, true, true, None).is_err());
+        drop(locked);
+        let regex = parse_wait_for("ready").unwrap();
+        let (data, _, _, matched) =
+            wait_for_session_condition_until(&shared, &regex, now, None, None).unwrap();
+        assert_eq!(data, "ready");
+        assert!(!matched);
+        assert_eq!(format_written_status("s1", true, Some(0), false), "exited 0");
+        assert_eq!(format_written_status("s1", true, Some(0), true),
+            "exited 0 · input sent · wait_for not matched");
+        let running = format_written_status("s1", false, None, true);
+        assert!(running.contains("wait_for timed out") && running.contains("input sent"));
     }
 
     #[test]
