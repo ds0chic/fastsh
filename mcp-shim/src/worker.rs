@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Sender, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
         Arc,
     },
     thread,
@@ -36,9 +36,30 @@ pub enum Event {
     OutputFailed,
 }
 
+// There is one movable return token per pump, and no spare sender in
+// the waiting reader. Passing it back with the buffer reuses the channel
+// for the next frame. A dropped frame still disconnects a blocked reader.
+type Recycled = (Vec<u8>, ReturnBuffer);
+
+struct ReturnBuffer(SyncSender<Recycled>);
+
+impl ReturnBuffer {
+    fn pair() -> (Self, Receiver<Recycled>) {
+        let (send, receive) = mpsc::sync_channel(1);
+        (Self(send), receive)
+    }
+
+    fn finish(self, bytes: Vec<u8>) {
+        // One token permits at most one queued return. Never block a writer,
+        // including during teardown if the reader has already gone away.
+        let next = Self(self.0.clone());
+        let _ = self.0.try_send((bytes, next));
+    }
+}
+
 pub struct Input {
     pub bytes: Vec<u8>,
-    ack: Option<Sender<Vec<u8>>>,
+    ack: Option<ReturnBuffer>,
 }
 
 impl Input {
@@ -46,20 +67,20 @@ impl Input {
         Self { bytes, ack: None }
     }
     pub fn finish(self) {
-        if let Some(tx) = self.ack {
-            let _ = tx.send(self.bytes);
+        if let Some(ack) = self.ack {
+            ack.finish(self.bytes);
         }
     }
 }
 
 pub struct Delivery {
     pub frame: Frame,
-    ack: Sender<Vec<u8>>,
+    ack: ReturnBuffer,
 }
 
 impl Delivery {
     pub fn finish(self) {
-        let _ = self.ack.send(self.frame.recycle());
+        self.ack.finish(self.frame.recycle());
     }
 }
 
@@ -69,8 +90,8 @@ pub fn host(events: &Events) -> Output {
         let read = || -> Result<()> {
             let mut stdin = io::stdin().lock();
             let mut bytes = Vec::new();
+            let (mut ack, recycle) = ReturnBuffer::pair();
             while frame::request(&mut stdin, &mut bytes)? {
-                let (ack, recycle) = mpsc::channel();
                 let msg = Input {
                     bytes,
                     ack: Some(ack),
@@ -78,10 +99,11 @@ pub fn host(events: &Events) -> Output {
                 if tx.send(Event::Input(msg)).is_err() {
                     return Ok(());
                 }
-                let Ok(buf) = recycle.recv() else {
+                let Ok((buf, next)) = recycle.recv() else {
                     return Ok(());
                 };
                 bytes = buf;
+                ack = next;
             }
             Ok(())
         };
@@ -170,21 +192,22 @@ impl Engine {
         thread::spawn(move || {
             let mut read = || -> Result<()> {
                 let mut bytes = vec![];
+                let (mut ack, recycle) = ReturnBuffer::pair();
                 loop {
                     let Some(mut frame) = Frame::receive(&mut reader, bytes, &dir, &dirty)? else {
                         return Ok(());
                     };
                     let header = frame.inspect()?;
                     let buffered = !reader.buffer().is_empty();
-                    let (ack, recycle) = mpsc::channel();
                     let delivery = Delivery { frame, ack };
                     if tx.send(Event::Reply(tag, header, delivery)).is_err() {
                         return Ok(());
                     }
-                    let Ok(buf) = recycle.recv() else {
+                    let Ok((buf, next)) = recycle.recv() else {
                         return Ok(());
                     };
                     bytes = buf;
+                    ack = next;
                     dirty.store(buffered, Ordering::Release);
                 }
             };
@@ -234,5 +257,48 @@ impl Drop for Engine {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_the_channel_then_disconnects_with_dropped_token() {
+        let (mut ack, receive) = ReturnBuffer::pair();
+        let mut bytes = vec![1, 2, 3];
+        let original = bytes.as_ptr();
+        for _ in 0..64 {
+            ack.finish(bytes);
+            (bytes, ack) = receive.try_recv().expect("one returned buffer and token");
+            assert_eq!(bytes.as_ptr(), original);
+        }
+        drop(ack);
+        assert!(matches!(
+            receive.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn discarded_owner_does_not_hold_the_reader_open() {
+        let (ack, receive) = ReturnBuffer::pair();
+        let input = Input {
+            bytes: b"ordinary line\n".to_vec(),
+            ack: Some(ack),
+        };
+        drop(input);
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn completing_after_reader_exit_does_not_block() {
+        let (ack, receive) = ReturnBuffer::pair();
+        drop(receive);
+        ack.finish(Vec::new());
     }
 }
