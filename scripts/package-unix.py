@@ -51,9 +51,13 @@ def package(target):
     ]
     notice = build / "THIRD_PARTY_LICENSES.txt"
     notice.write_text("\n".join(licenses) + "\n", encoding="utf-8")
+    source = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+    if source != os.environ.get("SOURCE_SHA", source):
+        raise ValueError("Checked-out CLI source does not match the pinned commit")
     buildinfo = build / "BUILD.json"
     buildinfo.write_text(json.dumps({
-        "version": project["version"], "commit": os.environ["GITHUB_SHA"], "target": target,
+        "version": project["version"], "commit": source, "target": target,
+        "workflow_commit": os.environ["GITHUB_SHA"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
         "sha256": sha256(binary), "run": os.environ["GITHUB_RUN_ID"],
     }, indent=2) + "\n", encoding="utf-8")
 

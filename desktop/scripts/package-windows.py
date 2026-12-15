@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import tomllib
 import zipfile
 
@@ -78,7 +79,10 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     with (repo / "Cargo.toml").open("rb") as f:
         release_version = tomllib.load(f)["package"]["version"]
-    sha = os.environ["GITHUB_SHA"]
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=repo, text=True).strip()
+    if sha != os.environ.get("SOURCE_SHA", sha):
+        raise ValueError("Checked-out Desktop source does not match the pinned commit")
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("Expected a pinned GitHub source commit")
     verify_gui_pe(args.exe)
@@ -91,6 +95,7 @@ def main():
         "release_version": release_version,
         "desktop_version": desktop_version,
         "source_commit": sha,
+        "workflow_commit": os.environ["GITHUB_SHA"],
         "target": "x86_64-pc-windows-msvc",
         "windows_sdk": os.environ["FASTSH_WINDOWS_SDK"],
         "github_run_id": os.environ["GITHUB_RUN_ID"],
