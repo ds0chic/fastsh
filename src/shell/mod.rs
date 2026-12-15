@@ -482,9 +482,12 @@ mod tests {
         if linked {
             assert!(out.stdout.contains("alias"));
             assert!(!out.stdout.contains("alias:"));
-            let alias = run_command_with_root("ls -R alias", dir.to_str(), None, Some(&dir)).await.unwrap();
-            assert_eq!(alias.exit_code, 0, "{}", alias.stderr);
-            assert!(!alias.stdout.contains("guide.txt"));
+            for operand in ["alias", "alias/", "alias/."] {
+                let command = format!("ls -R {operand}");
+                let alias = run_command_with_root(&command, dir.to_str(), None, Some(&dir)).await.unwrap();
+                assert_eq!(alias.exit_code, 0, "{}", alias.stderr);
+                assert!(!alias.stdout.contains("guide.txt"));
+            }
         }
         workspace_cache::global().unwatch_root(&dir);
         fs::remove_dir_all(dir).unwrap();

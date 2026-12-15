@@ -613,6 +613,10 @@ pub(super) fn run_ls_sync(
             // resolve_path can return the canonical target. Inspect the original
             // operand too so explicit links are listed, not descended into.
             let operand = resolve_arg_path(cwd, t);
+            // A trailing slash or final dot asks the OS to follow the last
+            // directory link even for lstat. Strip those syntactic suffixes
+            // without collapsing parent components or changing their meaning.
+            let operand = operand.components().collect::<PathBuf>();
             match fs::symlink_metadata(&operand) {
                 Ok(meta) if is_reparse_or_symlink(&meta) => {
                     files.push((t.clone(), operand, meta, true));
