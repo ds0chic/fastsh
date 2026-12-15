@@ -1,0 +1,92 @@
+name: fastsh shim native A-B experiments (not a release)
+
+on:
+  push:
+    branches: [verify/fastsh-mcp-shim-perf-570c254]
+
+permissions:
+  contents: read
+
+env:
+  BASELINE_SHA: 65b146f0468af6ac1a4106fd6ca3b8c9cc903abf
+  BASELINE_TREE: 91dd5be3533fb211e0d62ba74eb2cbed78224615
+  ACK_SHA: 570c2546693e3f67709644728dfdfa7baff23b06
+  ACK_TREE: dcfec77533e1ae594a302578048f7efe98d15925
+  LOCK_SHA: 449e2d05517cac33e3ae875c3e863a530fa8a357
+  LOCK_TREE: f9f37670381816341a9468d57f26192c01a7439d
+  HARNESS_SHA: cb0761464b70569db622df1379d98b717b5c2e9b
+  HARNESS_TREE: daf0fbc1b3318b7482f7401e3905e9946a1a3b31
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  FASTSH_NO_METRICS: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  native:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created && github.run_attempt == '1'
+    runs-on: ${{ matrix.runner }}
+    name: isolated shim experiments / ${{ matrix.target }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            os: Windows
+            target: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            os: Linux
+            target: x86_64-unknown-linux-gnu
+    env:
+      EXPECT_OS: ${{ matrix.os }}
+      NATIVE_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin the native toolchain
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS:$RUNNER_ARCH" = "$EXPECT_OS:X64"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Native build and safety gates for baseline and both independent candidates
+        run: bash mcp-shim-perf/build-native.sh
+      - name: Linux native paired measurements and summary
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          bin="$PWD/shim-perf-results/test-inputs"
+          python3 "$bin/bench.py" \
+            --baseline "$bin/shim-baseline" --ack "$bin/shim-ack" --lock "$bin/shim-lock" \
+            --cli "$bin/fastsh-engine" --fixture "$bin/frame-fixture" --manifest "$bin/MANIFEST.json" \
+            --workflow "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --harness "$HARNESS_SHA" \
+            --scratch "$RUNNER_TEMP" --output shim-perf-results/linux-raw.json
+          python3 "$bin/analyze.py" shim-perf-results/linux-raw.json --output shim-perf-results/linux-summary.json
+          cat shim-perf-results/linux-summary.json
+          git diff --exit-code HEAD --
+      - name: Preserve the native Linux raw measurements
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shim-perf-linux-x64-results-test-only
+          path: |
+            shim-perf-results/linux-raw.json
+            shim-perf-results/linux-summary.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain verified Windows test inputs for the authorized desktop run
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shim-perf-windows-x64-inputs-test-only
+          path: shim-perf-results/test-inputs/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
