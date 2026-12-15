@@ -620,17 +620,17 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
 
                 // Current App, CLI and IDE share config/mcp_config.json. An existing
                 // legacy config still selects the old path; never auto-migrate it.
-                let shared_first_install = [agy_cfg_file.as_path(), agy_ide_file.as_path()]
-                    .into_iter()
-                    .all(|path| {
-                        path.symlink_metadata()
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    })
+                // A second file we cannot inspect is not evidence of absence.
+                let absent = |path: &Path| path.symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                let shared_present = !absent(&agy_cfg_file);
+                let legacy_present = !absent(&agy_ide_file);
+                let shared_first_install = !shared_present && !legacy_present
                     && (agy_ide_dir.is_dir()
                         || gemini.join("antigravity-cli").is_dir()
                         || gemini.join("antigravity-ide").is_dir());
 
-                if agy_cfg_file.is_file()
+                if shared_present
                     || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir())
                     || shared_first_install
                 {
@@ -643,7 +643,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                         detected: true,
                         kind: cfg.kind,
                     });
-                    if agy_ide_file.is_file() {
+                    if legacy_present {
                         targets.push(AgentTarget {
                             id: spec.id,
                             canonical_name: spec.display_name,
@@ -661,7 +661,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                         name: Cow::Borrowed(cfg.label),
                         default_preset: spec.default_preset,
                         config_path: agy_ide_file.clone(),
-                        detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
+                        detected: legacy_present || agy_ide_dir.is_dir(),
                         kind: cfg.kind,
                     });
                 }
@@ -1484,6 +1484,7 @@ enum AntigravityState {
     Enabled,
     Disabled,
     Conflict,
+    MissingCommand,
     Unreadable,
 }
 
@@ -1493,6 +1494,7 @@ impl AntigravityState {
             Self::Missing | Self::Enabled => None,
             Self::Disabled => Some("fastsh or run is disabled; review server and tool preferences"),
             Self::Conflict => Some("shared and legacy fastsh entries differ; reconcile them first"),
+            Self::MissingCommand => Some("missing fastsh command; review this MCP entry first"),
             Self::Unreadable => Some("cannot verify fastsh settings; check MCP file access and JSON"),
         }
     }
@@ -1502,6 +1504,11 @@ fn antigravity_state(targets: &[AgentTarget]) -> AntigravityState {
     use AntigravityState::*;
     let mut previous: Option<Option<Value>> = None;
     for t in targets.iter().filter(|t| t.id == "antigravity" && t.detected) {
+        if !t.config_path.is_file() && !t.config_path.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Unreadable;
+        }
         let Ok(root) = read_json_object_or_empty(&t.config_path) else {
             return Unreadable;
         };
@@ -1542,6 +1549,9 @@ fn antigravity_state(targets: &[AgentTarget]) -> AntigravityState {
                 return Disabled;
             }
         }
+    }
+    if entry["command"].as_str().is_none_or(|v| v.trim().is_empty()) {
+        return MissingCommand;
     }
     Enabled
 }
@@ -5530,7 +5540,22 @@ mod tests {
             }
         }
         assert!(read_json_object_or_empty(&claude).unwrap()["mcpServers"]["fastsh"].is_object());
+        let partial = json!({"mcpServers":{"fastsh":{"args":["mcp"]}}});
+        fs::write(&shared, partial.to_string()).unwrap();
+        for dry in [true, false] {
+            assert!(install(dry).contains("missing fastsh command"));
+            assert_eq!(read_json_object_or_empty(&shared).unwrap(), partial);
+            assert!(!is_hook_host_configured(HookHost::Antigravity, &homes));
+        }
         fs::write(&shared, enabled.to_string()).unwrap();
+        fs::create_dir(&legacy).unwrap();
+        for dry in [true, false] {
+            assert!(install(dry).contains("cannot verify fastsh settings"));
+            assert_eq!(read_json_object_or_empty(&shared).unwrap(), enabled);
+            assert!(legacy.is_dir());
+            assert!(!is_hook_host_configured(HookHost::Antigravity, &homes));
+        }
+        fs::remove_dir(&legacy).unwrap();
         for other in [json!({}), json!({"mcpServers":{"fastsh":{"disabled":true}}})] {
             fs::write(&legacy, other.to_string()).unwrap();
             for dry in [true, false] {
