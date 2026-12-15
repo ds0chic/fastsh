@@ -85,9 +85,48 @@ fn generate_csrf_token() -> String {
     format!("{:016x}{:016x}", mix(0x9e37_79b9_7f4a_7c15), mix(0xbf58_476d_1ce4_e5b9))
 }
 
+// Read identity, length and timestamps from one sample of the same open
+// file that supplies the tail. A larger replacement is not an append.
+// A same-file overwrite preserving size and all stamps is not detectable
+// from metadata alone; do not hash the complete ledger on every UI poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LedgerStamp {
+    id: (u64, u64),
+    modified: (i64, i64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+fn ledger_metadata(file: &fs::File) -> std::io::Result<(u64, LedgerStamp)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    Ok((m.len(), LedgerStamp {
+        id: (m.dev(), m.ino()),
+        modified: (m.mtime(), m.mtime_nsec()),
+        changed: (m.ctime(), m.ctime_nsec()),
+    }))
+}
+
+#[cfg(windows)]
+fn ledger_metadata(file: &fs::File) -> std::io::Result<(u64, LedgerStamp)> {
+    let m = metrics::windows_file_info(file)?;
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Ok((join(m.nFileSizeHigh, m.nFileSizeLow), LedgerStamp {
+        id: (u64::from(m.dwVolumeSerialNumber), join(m.nFileIndexHigh, m.nFileIndexLow)),
+        modified: (i64::from(m.ftLastWriteTime.dwHighDateTime), i64::from(m.ftLastWriteTime.dwLowDateTime)),
+    }))
+}
+
+fn next_ledger_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Default)]
 struct LedgerSnapshot {
-    mtime: Option<SystemTime>,
+    stamp: Option<LedgerStamp>,
+    generation: u64,
     len: u64,
     events: Arc<Vec<metrics::MetricEvent>>,
 }
@@ -106,10 +145,7 @@ struct AgentStatusCache {
 
 #[derive(PartialEq)]
 struct SnapshotCacheKey {
-    events_ptr: usize,
-    events_len: usize,
-    ledger_len: u64,
-    ledger_mtime: Option<SystemTime>,
+    events_generation: u64,
     window: TimeWindow,
     date_range: metrics::DateRange,
     client: Option<String>,
@@ -177,20 +213,23 @@ impl LedgerCache {
     fn refresh<R: Read + Seek>(
         &mut self,
         len: u64,
-        mtime: Option<SystemTime>,
+        stamp: Option<LedgerStamp>,
         open: impl FnOnce() -> std::io::Result<R>,
     ) -> LedgerSnapshot {
         let current = &mut self.snapshot;
-        let unchanged = self.valid && current.len == len && mtime.is_some() && current.mtime == mtime;
+        let same_file = self.valid && stamp.zip(current.stamp)
+            .is_some_and(|(new, old)| new.id.1 != 0 && new.id == old.id);
+        let unchanged = same_file && current.len == len && current.stamp == stamp;
         if unchanged && self.parsed_offset == len {
             return current.clone();
         }
         if len == 0 {
             if !current.events.is_empty() {
                 current.events = Arc::default();
+                current.generation = next_ledger_generation();
             }
             current.len = 0;
-            current.mtime = mtime;
+            current.stamp = stamp;
             self.parsed_offset = 0;
             self.valid = true;
             return current.clone();
@@ -198,7 +237,7 @@ impl LedgerCache {
 
         // A transient failure must neither discard the last good snapshot nor
         // let the next poll hit the old stamp after a rotation or rewrite.
-        let mut start = if unchanged || (self.valid && len > current.len) {
+        let mut start = if unchanged || (same_file && len > current.len) {
             self.parsed_offset
         } else {
             0
@@ -227,12 +266,14 @@ impl LedgerCache {
             let mut events = Vec::new();
             parse_ledger_lines(complete, &mut events);
             current.events = Arc::new(events);
+            current.generation = next_ledger_generation();
         } else if !complete.is_empty() {
             parse_ledger_lines(complete, Arc::make_mut(&mut current.events));
+            current.generation = next_ledger_generation();
         }
         self.parsed_offset = start + end as u64;
         current.len = len;
-        current.mtime = mtime;
+        current.stamp = stamp;
         self.valid = true;
 
         // Show a complete JSON record even before its newline arrives, but
@@ -240,6 +281,7 @@ impl LedgerCache {
         let mut visible = current.clone();
         if !partial.is_empty() {
             parse_ledger_lines(partial, Arc::make_mut(&mut visible.events));
+            visible.generation = next_ledger_generation();
         }
         visible
     }
@@ -247,15 +289,20 @@ impl LedgerCache {
 
 fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> LedgerSnapshot {
     let mut guard = cache.lock();
-    let (len, mtime) = match fs::metadata(path) {
-        Ok(m) => (m.len(), m.modified().ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+    let file = fs::File::open(path);
+    let sample = match &file {
+        Ok(f) => ledger_metadata(f).map(|(len, stamp)| (len, Some(stamp))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, None)),
         Err(_) => {
             guard.valid = false;
             return guard.snapshot.clone();
         }
     };
-    guard.refresh(len, mtime, || fs::File::open(path))
+    let Ok((len, stamp)) = sample else {
+        guard.valid = false;
+        return guard.snapshot.clone();
+    };
+    guard.refresh(len, stamp, || file)
 }
 
 fn inspect_agent_status_cached(
@@ -1120,16 +1167,13 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
-            let LedgerSnapshot { events, len: ledger_len, mtime: ledger_mtime } =
+            let LedgerSnapshot { events, generation, .. } =
                 read_events_cached(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
             let now_ms = metrics::now_unix_ms();
             let key = SnapshotCacheKey {
-                events_ptr: Arc::as_ptr(&events) as usize,
-                events_len: events.len(),
-                ledger_len,
-                ledger_mtime,
+                events_generation: generation,
                 window,
                 date_range,
                 client: client.map(ToOwned::to_owned),
@@ -1986,12 +2030,79 @@ mod tests {
         row
     }
 
+    fn test_stamp(number: u64, tick: i64) -> LedgerStamp {
+        LedgerStamp {
+            id: (1, number),
+            modified: (tick, 0),
+            #[cfg(unix)]
+            changed: (tick, 0),
+        }
+    }
+
+    #[test]
+    fn ledger_generation_tracks_identity_rewrites_and_committed_content() {
+        use std::io::Cursor;
+
+        let mut cache = LedgerCache::default();
+        let one = ledger_line(1000);
+        let len = one.len() as u64;
+        let stamp = Some(test_stamp(1, 1));
+        let first = cache.refresh(len, stamp, || Ok(Cursor::new(one)));
+        let hit = cache.refresh(len, stamp, || -> std::io::Result<Cursor<Vec<u8>>> {
+            panic!("unchanged ledger should not read the file")
+        });
+        assert_eq!(hit.generation, first.generation);
+        let rewritten = cache.refresh(len, Some(test_stamp(1, 2)), || Ok(Cursor::new(ledger_line(2000))));
+        assert_eq!(rewritten.events[0].ts, 2000);
+        assert_ne!(rewritten.generation, first.generation);
+        let rotated = cache.refresh(len, Some(test_stamp(2, 2)), || Ok(Cursor::new(ledger_line(3000))));
+        assert_eq!(rotated.events[0].ts, 3000);
+        assert_ne!(rotated.generation, rewritten.generation);
+        let larger = [ledger_line(4000), ledger_line(5000)].concat();
+        let replaced = cache.refresh(2 * len, Some(test_stamp(3, 2)), || Ok(Cursor::new(larger)));
+        assert_eq!(replaced.events[0].ts, 4000);
+        assert_eq!(replaced.events[1].ts, 5000);
+        let cleared = cache.refresh(0, None, || Ok(Cursor::new(Vec::<u8>::new())));
+        assert!(cleared.events.is_empty());
+        assert_ne!(cleared.generation, replaced.generation);
+    }
+
+    #[test]
+    fn dashboard_cache_key_tracks_filters_alerts_agents_and_time() {
+        let agent = |configured| install::AgentStatus {
+            id: "cli", name: "CLI", detected: true, configured, default_preset: None,
+        };
+        let key = || SnapshotCacheKey {
+            events_generation: 1,
+            window: TimeWindow::H24,
+            date_range: metrics::DateRange::default(),
+            client: None,
+            project: None,
+            alerts_since_ms: 0,
+            agents_hash: agents_status_hash(&[agent(false)]),
+            now_bucket: 1,
+        };
+        let base = key();
+        for different in [
+            SnapshotCacheKey { events_generation: 2, ..key() },
+            SnapshotCacheKey { window: TimeWindow::D7, ..key() },
+            SnapshotCacheKey { date_range: metrics::DateRange::parse(Some("2026-05-01"), None).unwrap(), ..key() },
+            SnapshotCacheKey { client: Some("cli".into()), ..key() },
+            SnapshotCacheKey { project: Some("reports".into()), ..key() },
+            SnapshotCacheKey { alerts_since_ms: 1, ..key() },
+            SnapshotCacheKey { agents_hash: agents_status_hash(&[agent(true)]), ..key() },
+            SnapshotCacheKey { now_bucket: 2, ..key() },
+        ] {
+            assert!(base != different);
+        }
+    }
+
     #[test]
     fn ledger_reload_failure_preserves_snapshot_and_retries_a_reused_stamp() {
         use std::io::{Cursor, Error, ErrorKind};
 
         let mut cache = LedgerCache::default();
-        let stamp = Some(UNIX_EPOCH);
+        let stamp = Some(test_stamp(1, 1));
         let row = ledger_line(1000);
         let len = row.len() as u64;
         let first = cache.refresh(len, stamp, || Ok(Cursor::new(&row)));
@@ -2000,12 +2111,14 @@ mod tests {
         });
         assert!(Arc::ptr_eq(&first.events, &failed.events));
         assert_eq!(failed.events[0].ts, 1000);
-        assert_eq!((failed.len, failed.mtime, cache.parsed_offset), (len, stamp, len));
+        assert_eq!(failed.generation, first.generation);
+        assert_eq!((failed.len, failed.stamp, cache.parsed_offset), (len, stamp, len));
         assert!(!cache.valid);
 
         // Even with exactly the old length and mtime, a failed poll must force a full read.
         let recovered = cache.refresh(len, stamp, || Ok(Cursor::new(ledger_line(2000))));
         assert_eq!(recovered.events[0].ts, 2000);
+        assert_ne!(recovered.generation, first.generation);
         assert!(cache.valid);
         assert_eq!(first.events[0].ts, 1000);
     }
@@ -2029,8 +2142,9 @@ mod tests {
         let mut cache = LedgerCache::default();
         let row = ledger_line(1000);
         let len = row.len() as u64;
-        let first = cache.refresh(len, None, || Ok(Cursor::new(row)));
-        let failed = cache.refresh(len + 1, None, || Ok(CannotSeek));
+        let stamp = Some(test_stamp(1, 1));
+        let first = cache.refresh(len, stamp, || Ok(Cursor::new(row)));
+        let failed = cache.refresh(len + 1, stamp, || Ok(CannotSeek));
         assert!(Arc::ptr_eq(&first.events, &failed.events));
         assert_eq!(cache.parsed_offset, len);
         assert!(!cache.valid);
@@ -2041,7 +2155,7 @@ mod tests {
         use std::io::Cursor;
 
         let mut cache = LedgerCache::default();
-        let stamp = Some(UNIX_EPOCH);
+        let stamp = Some(test_stamp(1, 1));
         let mut data = ledger_line(1000);
         let len = data.len() as u64;
         let first = cache.refresh(len, stamp, || Ok(Cursor::new(&data)));
@@ -2054,11 +2168,13 @@ mod tests {
         let total = data.len() as u64;
         let partial = cache.refresh(total - 1, stamp, || Ok(Cursor::new(&data)));
         assert_eq!(partial.events.len(), 2);
+        assert_ne!(partial.generation, cache.snapshot.generation);
         assert_eq!(cache.snapshot.events.len(), 1);
         assert_eq!(cache.parsed_offset, len);
 
         let complete = cache.refresh(total, stamp, || Ok(Cursor::new(&data)));
         assert_eq!(complete.events.len(), 2);
+        assert_ne!(complete.generation, partial.generation);
         assert_eq!(complete.events[1].ts, 2000);
         assert_eq!(cache.parsed_offset, total);
         assert_eq!(first.events.len(), 1);

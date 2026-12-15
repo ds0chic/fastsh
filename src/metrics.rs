@@ -1114,18 +1114,21 @@ fn write_counted<W: Write + ?Sized>(w: &mut W, bytes: &[u8]) -> (usize, bool) {
 }
 
 #[cfg(windows)]
-fn windows_file_identity(f: &File) -> Option<(u32, u32, u32)> {
+pub(crate) fn windows_file_info(f: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the borrowed file keeps the handle alive and info is writable.
     let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
     if ok != 0 {
-        Some((
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
-        ))
+        Ok(info)
     } else {
-        None
+        Err(std::io::Error::last_os_error())
     }
+}
+
+#[cfg(windows)]
+fn windows_file_identity(f: &File) -> Option<(u32, u32, u32)> {
+    let info = windows_file_info(f).ok()?;
+    Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
 fn ledger_path_identity_matches(ledger: &File, path: &Path) -> bool {
