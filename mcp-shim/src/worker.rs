@@ -90,8 +90,11 @@ pub fn host(events: &Events) -> Output {
     let (out, replies) = mpsc::sync_channel::<(Option<Id>, Delivery)>(1);
     let tx = events.clone();
     thread::spawn(move || {
+        // This MCP connection has exactly one stdout writer. Frame::forward
+        // still flushes each complete frame before the router settles its ID.
+        let mut stdout = io::stdout().lock();
         for (id, mut delivery) in replies {
-            if delivery.frame.forward(&mut io::stdout().lock()).is_err() {
+            if delivery.frame.forward(&mut stdout).is_err() {
                 let _ = tx.send(Event::OutputFailed);
                 break;
             }
