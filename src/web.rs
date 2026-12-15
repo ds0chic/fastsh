@@ -3222,14 +3222,13 @@ fn is_bare_anchor_label(label: &str) -> bool {
 }
 
 fn normalize_site_host(host: &str) -> String {
-    host.trim_start_matches("www.").to_ascii_lowercase()
+    let lower = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    lower.trim_start_matches("www.").to_owned()
 }
 
-/// String host compare for display stripping, replacing a `Url::parse` per
-/// link. Equivalent to the old origin/host check: same-origin implies equal
-/// hosts, and the www-stripped host compare subsumes the origin check.
-/// Returns false for anything without a parseable `scheme://authority`
-/// (the caller keeps such links, matching the old parse-failure path).
+/// Display-only comparison. Scan ordinary HTTP(S) hostnames; leave ports,
+/// IPv6, Unicode and other complex authorities to the URL parser. If it
+/// cannot determine a host the link stays visible.
 fn url_host_is_same_site(url_only: &str, base_host_norm: &str) -> bool {
     if base_host_norm.is_empty() {
         return false;
@@ -3237,23 +3236,12 @@ fn url_host_is_same_site(url_only: &str, base_host_norm: &str) -> bool {
     let Some((_, rest)) = url_only.split_once("://") else {
         return false;
     };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = match authority.rfind('@') {
-        Some(i) => &authority[i + 1..],
-        None => authority,
-    };
-    let host = if let Some(inner) = host_port.strip_prefix('[') {
-        match inner.find(']') {
-            Some(end) => &inner[..end],
-            None => return false,
-        }
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    !host.is_empty() && normalize_site_host(host) == base_host_norm
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+        return normalize_site_host(authority) == base_host_norm;
+    }
+    Url::parse(url_only).ok().and_then(|url| url.host_str().map(normalize_site_host))
+        .is_some_and(|host| host == base_host_norm)
 }
 
 fn is_bulky_action_url(u: &str) -> bool {
@@ -4114,6 +4102,23 @@ mod tests {
         assert!(cut.starts_with("line one\nline two"));
         assert!(cut.contains("truncated at"));
         assert!(cut.contains("--max-chars 0"));
+    }
+
+    #[test]
+    fn display_links_handle_path_separators_and_bracketed_ipv6() {
+        let base = Url::parse("https://[2001:db8::4]/guide").unwrap();
+        let md = "[Here](https://[2001:db8::4]:8443/start) [There](https://[2001:db8::5]/docs)";
+        assert_eq!(strip_doc_links_for_display(md, Some(&base), false, false),
+            "Here [There](https://[2001:db8::5]/docs)");
+        assert_eq!(strip_doc_links_for_display(md, Some(&base), false, true), md);
+        for url in [
+            "https://WWW.EXAMPLE.ORG?chapter=1",
+            "https://example.org#contents",
+            r"https://example.org\manual",
+        ] {
+            assert!(url_host_is_same_site(url, "example.org"));
+        }
+        assert!(!url_host_is_same_site("https://example.org:book/index", "example.org"));
     }
 
     #[test]
