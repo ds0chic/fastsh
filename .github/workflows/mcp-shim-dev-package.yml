@@ -1,0 +1,129 @@
+name: fastsh MCP shim Dev packages (no publishing)
+
+on:
+  push:
+    branches: [release/fastsh-mcp-shim-dev.1]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 65b146f0468af6ac1a4106fd6ca3b8c9cc903abf
+  SOURCE_TREE: 91dd5be3533fb211e0d62ba74eb2cbed78224615
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  FASTSH_NO_METRICS: '1'
+  PYTHONUTF8: '1'
+
+jobs:
+  package:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created && ! github.event.deleted && github.run_attempt == '1'
+    name: Dev package / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            os: Windows
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            archive: zip
+          - runner: ubuntu-24.04
+            os: Linux
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            archive: tar.gz
+    env:
+      EXPECT_OS: ${{ matrix.os }}
+      NATIVE_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact packaging recipe
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: recipe
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout audited product source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify exact recipe and source, native host and pinned compiler
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/release/fastsh-mcp-shim-dev.1
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS:$RUNNER_ARCH" = "$EXPECT_OS:X64"
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $SOURCE_SHA"
+          printf 'A\t%s\n' .github/workflows/mcp-shim-dev-package.yml \
+            mcp-shim/release/README.dev.md mcp-shim/release/package_dev.py |
+            diff - <(git -C recipe diff-tree --no-commit-id --name-status -r HEAD | tr -d '\r')
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git -C source status --porcelain)"
+          echo "workflow=$GITHUB_SHA source=$SOURCE_SHA tree=$SOURCE_TREE target=$NATIVE_TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx "host: $NATIVE_TARGET"
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+
+      - name: Check shim format, locked tests, and strict Clippy
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path mcp-shim/Cargo.toml --check
+          cargo test --manifest-path mcp-shim/Cargo.toml --locked --all-targets --no-fail-fast
+          cargo clippy --manifest-path mcp-shim/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Build release pair and test-only comparison binaries
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --release --bins --examples
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --example engine_fixture
+          cargo build --locked --bin fastsh --release
+          cargo build --locked --bin fastsh
+
+      - name: Package, extract, and test the delivered native binaries
+        timeout-minutes: 12
+        working-directory: source
+        run: |
+          set -euo pipefail
+          suffix=
+          py=python3
+          if [ "$RUNNER_OS" = "Windows" ]; then py=python; suffix=.exe; fi
+          "$py" -V
+          "$py" ../recipe/mcp-shim/release/package_dev.py "$NATIVE_TARGET"
+          test "$("../package-check/fastsh-mcp-shim$suffix" --version | tr -d '\r')" = "fastsh-mcp-shim 0.1.0"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            ldd "../package-check/fastsh-mcp-shim$suffix"
+            ldd "../package-check/engine/fastsh$suffix"
+          fi
+          "$py" -u mcp-shim/tests/acceptance.py \
+            "../package-check/fastsh-mcp-shim$suffix" \
+            "mcp-shim/target/debug/examples/engine_fixture$suffix" \
+            "mcp-shim/target/release/examples/engine_fixture$suffix" \
+            "../package-check/engine/fastsh$suffix" "target/debug/fastsh$suffix"
+          git diff --exit-code HEAD --
+
+      - name: Upload verified package and digest (no release permissions)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fastsh-mcp-shim-v0.1.0-dev.1-${{ matrix.platform }}
+          path: |
+            package-out/fastsh-mcp-shim-v0.1.0-dev.1-${{ matrix.platform }}.${{ matrix.archive }}
+            package-out/SHA256-${{ matrix.platform }}.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
