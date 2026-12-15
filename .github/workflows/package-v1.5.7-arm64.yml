@@ -1,0 +1,253 @@
+name: fastsh v1.5.7 Apple Silicon package (no publishing)
+
+on:
+  push:
+    branches: [verify/fastsh-v1.5.7-arm64-f144e85]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: f144e853454627b95378bef2e1a5da6e994e36ae
+  SOURCE_TREE: f0867aa4542c92adae394e8a11ae7f6524ea4cf2
+
+jobs:
+  native:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created && github.run_attempt == '1'
+    name: v1.5.7 / aarch64-apple-darwin
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      NATIVE_TARGET: aarch64-apple-darwin
+      CLI_ASSET: fastsh-macos-arm64.tar.gz
+      RUSTUP_TOOLCHAIN: 1.100.1-aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify pinned source and native host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          echo "workflow=$GITHUB_SHA source=$SOURCE_SHA tree=$SOURCE_TREE"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS:$RUNNER_ARCH" = macOS:ARM64
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 26
+          sw_vers
+          echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: aarch64-apple-darwin'
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+
+      - name: Unit and integration tests
+        run: cargo test --locked --no-fail-fast
+      - name: Strict Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build native CLI
+        run: cargo build --release --locked
+
+      - name: Package the native CLI and check archive or executable identity
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          py=python3
+          "$py" - <<'PYTHON'
+          import hashlib, json, os, subprocess, tarfile
+          from pathlib import Path
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          env = os.environ
+          host = env["NATIVE_TARGET"]
+          dist = Path("dist")
+          package = dist / env["CLI_ASSET"]
+          binary = Path("target/release/fastsh")
+          subprocess.run(["python3", "scripts/package-unix.py", host], check=True)
+          with tarfile.open(package, "r:gz") as tar:
+              require(sorted(tar.getnames()) == ["BUILD.json", "LICENSE", "THIRD_PARTY_LICENSES.txt",
+                      "UNIX.md", "fastsh"], "unexpected tar entries")
+              require(all(item.isfile() for item in tar), "non-file member")
+              require(tar.getmember("fastsh").mode == 0o755, "executable mode")
+          Path("verify").mkdir()
+          subprocess.run(["tar", "-xzf", package, "-C", "verify"], check=True)
+          for name in ("BUILD.json", "THIRD_PARTY_LICENSES.txt"):
+              require((dist / name).read_bytes() == (Path("verify") / name).read_bytes(), name)
+          require(Path("verify/LICENSE").read_bytes() == Path("LICENSE").read_bytes(), "license")
+          require(Path("verify/UNIX.md").read_bytes() == Path("docs/UNIX.md").read_bytes(), "guide")
+          exe = Path("verify/fastsh")
+          require(os.access(exe, os.X_OK), "executable permission")
+
+          info = json.loads((dist / "BUILD.json").read_bytes())
+          require(info["commit"] == env["SOURCE_SHA"] and info["workflow_commit"] == env["GITHUB_SHA"], info)
+          require(info["run"] == env["GITHUB_RUN_ID"] and info["run_attempt"] == env["GITHUB_RUN_ATTEMPT"], info)
+          require(info["version"] == "1.5.7" and info["target"] == host, info)
+          require(info["sha256"] == digest(binary) == digest(exe), "executable checksum")
+          require((dist / "SHA256SUMS.txt").read_bytes() == f"{digest(package)}  {package.name}\n".encode(),
+                  "package checksum")
+          print("PACKAGED", package.name, package.stat().st_size, digest(package), info)
+          with open(env["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              print("CLI_EXE=" + exe.as_posix(), file=output)
+          PYTHON
+
+      - name: Check the extracted Unix executable and native dependencies
+        shell: bash
+        env:
+          FASTSH_NO_METRICS: "1"
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun otool -L "$CLI_EXE"
+          xcrun vtool -show-build "$CLI_EXE" | tee "$RUNNER_TEMP/build-version.txt"
+          test "$(xcrun lipo -archs "$CLI_EXE")" = 'arm64'
+          grep -Eq '^[[:space:]]*minos 11\.0(\.0)?[[:space:]]*$' "$RUNNER_TEMP/build-version.txt"
+          "$CLI_EXE" doctor | tee "$RUNNER_TEMP/doctor.txt"
+          grep -Eq 'self-test:[[:space:]]+PASS' "$RUNNER_TEMP/doctor.txt"
+
+      - name: Smoke-test the actual packaged CLI and stdio MCP server
+        timeout-minutes: 2
+        shell: bash
+        env:
+          FASTSH_NO_METRICS: "1"
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          py=python3
+          "$py" - <<'PYTHON'
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True)
+          exe = Path(os.environ["CLI_EXE"]).resolve(strict=True)
+          digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+          with tempfile.TemporaryDirectory(prefix="fastsh-v157-") as tmp:
+              def cli(*args):
+                  return subprocess.check_output([exe, *args], cwd=tmp, timeout=15, encoding="utf-8").strip()
+
+              require(cli("--version") == "fastsh 1.5.7", "version mismatch")
+              require(cli("run", "-q", "echo v157-cli-ok > report.txt && cat report.txt") == "v157-cli-ok", "CLI")
+              require(Path(tmp, "report.txt").read_text().strip() == "v157-cli-ok", "output mismatch")
+              python = "python" if os.name == "nt" else "python3"
+              Path(tmp, "argv_probe.py").write_text(
+                  "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="ascii")
+              raw = cli("run", "-q", python + r' argv_probe.py "sample report" "每周" "tail\\"')
+              require(json.loads(raw) == ["sample report", "每周", "tail\\"], raw)
+
+              Path(tmp, "echo_session.py").write_text(
+                  "import sys\nprint('session-ready', flush=True)\n"
+                  "for line in sys.stdin:\n    print('seen-' + line.strip(), flush=True)\n",
+                  encoding="ascii")
+              proc = subprocess.Popen([exe, "mcp", "--root", tmp], cwd=tmp,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+
+              def rpc(index, method, params):
+                  frame = {"jsonrpc": "2.0", "method": method, "params": params}
+                  if index is not None:
+                      frame["id"] = index
+                  proc.stdin.write(json.dumps(frame) + "\n")
+                  proc.stdin.flush()
+                  if index is not None:
+                      for line in proc.stdout:
+                          response = json.loads(line)
+                          if "id" in response:
+                              require(response["id"] == index and "result" in response, response)
+                              return response["result"]
+                      raise RuntimeError("MCP closed on " + method)
+
+              def call(index, name, **arguments):
+                  result = rpc(index, "tools/call", {"name": name, "arguments": arguments})
+                  require(not result.get("isError"), result)
+                  return "\n".join(c["text"] for c in result["content"])
+
+              try:
+                  rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                        "clientInfo": {"name": "fastsh-v157-ci", "version": "1"}})
+                  rpc(None, "notifications/initialized", {})
+                  names = sorted(t["name"] for t in rpc(2, "tools/list", {})["tools"])
+                  require(names == ["run", "run_batch", "session"], names)
+                  output = call(3, "run", cmd='REPORT_PATTERN=*.txt; echo "$REPORT_PATTERN"')
+                  require("*.txt" in output.splitlines(), output)
+                  batch = call(4, "run_batch", cmds=["echo first-ok", "echo second-ok"])
+                  lines = batch.splitlines()
+                  require(lines.count("first-ok") == 1 and lines.count("second-ok") == 1, batch)
+                  # A partly failed batch is not an MCP error. Require the success-only footer.
+                  require(re.fullmatch(r"\[\d+ms \u00b7 2 jobs \u00b7 2 built-in\]", lines[-1]), batch)
+                  require("no active sessions" in call(5, "session", action="list"), "session list")
+                  q = call(6, "run", cmd="""jq -nc --argjson row '{"a":7}' --arg field a '$row[$field]'""")
+                  require(q.splitlines()[0] == "7", q)
+                  started = call(7, "session", action="start", cmd=python + " -u echo_session.py",
+                                 wait_for="session-ready", timeout_ms=15000)
+                  sid = re.match(r"session (s\d+) started \(pid \d+\)", started)
+                  require(sid and "session-ready" in started.splitlines() and "timed out" not in started, started)
+                  session = sid.group(1)
+                  sent = call(8, "session", action="write", id=session, input="first\n",
+                              wait_for="seen-first", timeout_ms=10000)
+                  require("seen-first" in sent.splitlines() and "timed out" not in sent, sent)
+                  ack = call(9, "session", action="write", id=session, input="second\n")
+                  require("wrote 7 bytes" in ack, ack)
+                  read = call(10, "session", action="read", id=session, wait_for="seen-second", timeout_ms=10000)
+                  require("seen-second" in read.splitlines() and "timed out" not in read, read)
+                  end = call(11, "session", action="kill", id=session)
+                  require("session " + session + " killed" in end, end)
+                  require("no active sessions" in call(12, "session", action="list"), "session cleanup")
+                  proc.stdin.close()
+                  require(proc.wait(timeout=10) == 0, "MCP exit")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+              require(hashlib.sha256(exe.read_bytes()).hexdigest() == digest, "executable changed")
+              print("PASS CLI, external argv, MCP run/jq/run_batch/session list/start/write/read/kill",
+                    os.environ["SOURCE_SHA"], "sha256=" + digest)
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+                  print("VERIFIED_CLI_SHA256=" + digest, file=output)
+          PYTHON
+
+      - name: Record the checked executable and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=python3
+          "$py" - <<'PYTHON'
+          import datetime, hashlib, json, os
+          from pathlib import Path
+          env = os.environ
+          dist = Path("dist")
+          asset = dist / env["CLI_ASSET"]
+          info = json.loads((dist / "BUILD.json").read_bytes())
+          if info["sha256"] != env["VERIFIED_CLI_SHA256"]:
+              raise RuntimeError("smoke tested a different executable")
+          record = {"tested_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "filename": asset.name, "size": asset.stat().st_size,
+                    "binary_sha256": info["sha256"],
+                    "sha256": hashlib.sha256(asset.read_bytes()).hexdigest()}
+          (dist / "VERIFIED.json").write_bytes((json.dumps(record, indent=2) + "\n").encode())
+          print("VERIFIED", record)
+          PYTHON
+
+      - name: Retain verified native input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v157-input-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
