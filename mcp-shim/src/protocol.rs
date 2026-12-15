@@ -120,7 +120,7 @@ pub enum Intent {
     Ping,
     List,
     Start,
-    Cancel(Id),
+    Cancel(Option<Id>),
     Other,
 }
 
@@ -148,6 +148,13 @@ pub fn classify(line: &[u8]) -> Result<(Option<Id>, Intent)> {
         id.validate()?;
     }
     let params = req.params.map_or("{}", RawValue::get);
+    if req.method == "notifications/cancelled" {
+        let target = serde_json::from_str::<Cancel>(params)
+            .ok()
+            .map(|cancel| cancel.id)
+            .filter(|target| req.id.is_none() && target.validate().is_ok());
+        return Ok((None, Intent::Cancel(target)));
+    }
     let intent = match req.method.as_str() {
         "initialize" => Intent::Initialize(identity(params, false)),
         "notifications/initialized" => Intent::Initialized,
@@ -168,11 +175,6 @@ pub fn classify(line: &[u8]) -> Result<(Option<Id>, Intent)> {
             } else {
                 Intent::Other
             }
-        }
-        "notifications/cancelled" => {
-            let cancel: Cancel = serde_json::from_str(params)?;
-            cancel.id.validate()?;
-            Intent::Cancel(cancel.id)
         }
         _ => Intent::Other,
     };
@@ -293,10 +295,13 @@ mod tests {
         let (_, intent) = classify(
             br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"7"}}"#,
         )?;
-        let Intent::Cancel(cancel) = intent else {
+        let Intent::Cancel(Some(cancel)) = intent else {
             panic!()
         };
         assert_ne!(id, Some(cancel));
+        let (_, missing) =
+            classify(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#)?;
+        assert!(matches!(missing, Intent::Cancel(None)));
         Ok(())
     }
 

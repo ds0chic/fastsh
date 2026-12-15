@@ -1,6 +1,6 @@
 //! Local, already trusted engines. No fetch, install hooks, self-update or GC.
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -46,6 +46,13 @@ impl Record {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Promotion {
+    Activated,
+    Busy,
+    Superseded,
+}
+
 #[derive(Clone)]
 pub struct Store(pub PathBuf);
 
@@ -59,18 +66,12 @@ impl Store {
         Ok(Self(path.to_owned()))
     }
 
-    fn lock(&self, wait: bool) -> Result<File> {
-        let lock = OpenOptions::new()
+    fn open_lock(&self) -> io::Result<File> {
+        OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.0.join("store.lock"))?;
-        if wait {
-            lock.lock()?;
-        } else {
-            lock.try_lock()?;
-        }
-        Ok(lock)
+            .open(self.0.join("store.lock"))
     }
 
     fn read(&self, name: &str) -> Result<Option<Record>> {
@@ -107,13 +108,20 @@ impl Store {
             .unwrap_or(current))
     }
 
-    pub fn promote(&self, expected: &Record) -> Result<()> {
-        let _guard = self.lock(false)?;
-        ensure!(&self.desired()? == expected, "candidate superseded");
+    pub fn promote(&self, expected: &Record) -> Result<Promotion> {
+        let guard = self.open_lock()?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(Promotion::Busy),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if &self.desired()? != expected {
+            return Ok(Promotion::Superseded);
+        }
         if &self.active()? != expected {
             self.publish(ACTIVE, expected)?;
         }
-        Ok(())
+        Ok(Promotion::Activated)
     }
 
     fn path(&self, record: &Record, create: bool) -> Result<PathBuf> {
@@ -176,7 +184,8 @@ impl Store {
         }
         check_version(&self.verified(&record)?, version, &self.0)?;
 
-        let _guard = self.lock(true)?;
+        let guard = self.open_lock()?;
+        guard.lock()?;
         if let Some(active) = self.read(ACTIVE)? {
             let prior = self.read(CANDIDATE)?.map_or(0, |r| r.revision);
             record.revision = prior
@@ -337,10 +346,17 @@ mod tests {
         store.publish(ACTIVE, &first)?;
         store.publish(CANDIDATE, &next)?;
         store.publish(CANDIDATE, &newest)?;
-        assert!(store.promote(&next).is_err());
+        let lock = store.open_lock()?;
+        lock.lock()?;
+        assert_eq!(store.promote(&newest)?, Promotion::Busy);
         assert_eq!(store.active()?, first);
-        store.promote(&newest)?;
+        drop(lock);
+
+        assert_eq!(store.promote(&next)?, Promotion::Superseded);
+        assert_eq!(store.active()?, first);
+        assert_eq!(store.promote(&newest)?, Promotion::Activated);
         assert_eq!(store.active()?, newest);
+        assert_eq!(store.promote(&newest)?, Promotion::Activated);
         Ok(())
     }
 }

@@ -160,11 +160,12 @@ def switch():
         view = h.start()
         (ROOT / "wait").touch()
         stage(B, "0.0.2")
-        wait_for(lambda: (ROOT / "warming").exists(), "candidate not warming")
+        wait_for(lambda: any(ROOT.glob("warming-*")), "candidate not warming")
         h.send(7, "tools/call", {"name": "run", "arguments": {"cmd": "settle"}})
         check(h.call("7", cmd="progress")["engine"] == "a", "typed IDs or active routing")
         (ROOT / "wait").unlink()
         h.send(None, "notifications/cancelled", {"requestId": "7"})
+        h.send(None, "notifications/cancelled", {})
         stable_for_two_polls(h)
         switched_at = time.perf_counter()
         h.send(None, "notifications/cancelled", {"requestId": 7})
@@ -211,7 +212,16 @@ def pinned(kind):
         if kind == "swallow":
             h.note("waiting for pending requests")
         stable_for_two_polls(h)
-        check(not log("b"), "pinned connection should not launch standby")
+        if kind == "swallow":
+            check(not any(json.loads(row)["method"] == "tools/call" for row in log("b")),
+                  "standby received a user request")
+            h.expected_stop = True
+            h.proc.stdin.close()
+            check(h.lines.get(timeout=20) is None, "cancel without terminal reply emitted a reply")
+            check(h.proc.wait(timeout=10) != 0, "unknown request reported settled")
+            h.note("1 outstanding results unknown")
+        else:
+            check(not log("b"), "pinned connection should not launch standby")
 
 
 def discovery():
@@ -225,6 +235,72 @@ def discovery():
         stage(B, "0.0.2")
         h.note("serving revision 2")
         check(h.call(2, cmd="ready")["engine"] == "b", "a matching probe is not stateless use")
+
+
+def half_close():
+    stage(A, "0.0.1")
+    with Host() as h:
+        h.start()
+        h.send(1, "tools/call", {"name": "run", "arguments": {"cmd": "after-eof"}})
+        h.send("2", "tools/call", {"name": "run", "arguments": {"cmd": "after-eof"}})
+        h.proc.stdin.close()
+        check(h.recv(1)["engine"] == "a" and h.recv("2")["engine"] == "a", "lost last complete responses")
+        # The fixture only emits these after seeing its own stdin EOF.
+
+
+def shared_store():
+    stage(A, "0.0.1")
+    with Host() as first, Host() as second:
+        first.start()
+        second.start()
+        (ROOT / "wait").touch()
+        stage(B, "0.0.2")
+        wait_for(lambda: len(list(ROOT.glob("warming-*"))) == 2, "both candidates did not warm")
+        guard = subprocess.Popen([A, "--hold-store-lock", STATE / "store.lock"], env=ENV,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            # A single marker from the process that holds the actual file lock.
+            ready = queue.Queue()
+            read = threading.Thread(target=lambda: ready.put(guard.stdout.readline()), daemon=True)
+            read.start()
+            check(ready.get(timeout=6).strip() == b"locked", "fixture did not lock")
+            (ROOT / "wait").unlink()
+            for host in (first, second):
+                host.note("activation lock busy")
+                check(host.call("old", cmd="old")["engine"] == "a", "lost current worker on a busy lock")
+            check(active() == 1, "pointer changed under external lock")
+        finally:
+            guard.stdin.close()
+            try:
+                guard.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                guard.kill()
+                guard.wait()
+                raise
+        for host in (first, second):
+            host.note("serving revision 2")
+            check(host.call("new", cmd="new")["engine"] == "b", "shared-store connections did not converge")
+        check(active() == 2, "candidate not promoted")
+
+
+def frequent():
+    stage(A, "0.0.1")
+    with Host() as h:
+        h.start()
+        (ROOT / "wait").touch()
+        stage(B, "0.0.2")
+        end = time.monotonic() + 12
+        n = 0
+        while time.monotonic() < end:
+            n += 1
+            check(h.rpc(f"ping-{n}", "ping")["engine"] in ("a", "b"), "invalid ping result")
+            if h.call(f"call-{n}", cmd="regular")["engine"] == "b":
+                check(active() == 2 and n >= 3, "upgrade didn't occur under frequent input")
+                return
+            if n >= 3 and (ROOT / "wait").exists() and any(ROOT.glob("warming-*")):
+                (ROOT / "wait").unlink()
+            time.sleep(0.03)
+        raise AssertionError("frequent MCP input starved upgrade")
 
 
 def failed_candidate():
@@ -314,6 +390,10 @@ def native():
         check("session " + sid + " killed" in shim.once(44, "session", action="kill", id=sid), "kill")
         check("no active sessions" in shim.once(45, "session", action="list"), "session cleanup")
         shim.note("session.start forwarded")
+        shim.send(46, "tools/call", {"name": "run", "arguments": {"cmd": "echo final-ok"}})
+        shim.proc.stdin.close()
+        final = shim.recv(46)
+        check(any("final-ok" in c["text"].splitlines() for c in final["content"]), final)
     print("NATIVE", version, digest(CLI), digest(SECOND))
 
 
@@ -324,7 +404,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     SHIM, A, B, CLI, SECOND = (options.shim, options.fixture_a, options.fixture_b, options.cli, options.second)
     ENV = dict(os.environ, FASTSH_SHIM_FIXTURE="synthetic", FASTSH_NO_METRICS="1", PYTHONUTF8="1")
-    for case in ("native", "switch", "discovery", "session", "swallow", "stateless", "failed_candidate", "frames"):
+    for case in ("native", "switch", "discovery", "session", "swallow", "stateless",
+                 "half_close", "shared_store", "frequent", "failed_candidate", "frames"):
         with tempfile.TemporaryDirectory(prefix="fastsh-shim-") as scratch:
             ROOT = Path(scratch).resolve() / "工作 reports"
             ROOT.mkdir()

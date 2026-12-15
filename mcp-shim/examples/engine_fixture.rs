@@ -39,6 +39,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(env::var("FASTSH_SHIM_FIXTURE")? == "synthetic");
+    if let [cmd, path] = args.as_slice() {
+        if cmd == "--hold-store-lock" {
+            let lock = OpenOptions::new().write(true).open(path)?;
+            lock.lock()?;
+            println!("locked");
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut String::new())?;
+            return Ok(());
+        }
+    }
     ensure!(args.len() == 3 && args[0] == "mcp" && args[1] == "--root");
     let dir = PathBuf::from(&args[2]);
     ensure!(dir.canonicalize()? == env::current_dir()?.canonicalize()?);
@@ -47,6 +57,7 @@ fn main() -> Result<()> {
         .create(true)
         .open(dir.join(format!("{GENERATION}.jsonl")))?;
     let mut hold = Vec::new();
+    let mut until_eof = Vec::new();
     let mut out = io::stdout().lock();
     let mut input = io::stdin().lock();
     let mut raw = String::new();
@@ -79,7 +90,7 @@ fn main() -> Result<()> {
             "notifications/initialized" => continue,
             "tools/list" => {
                 if B && dir.join("wait").exists() {
-                    fs::write(dir.join("warming"), b"")?;
+                    fs::write(dir.join(format!("warming-{}", std::process::id())), b"")?;
                     let start = Instant::now();
                     while dir.join("wait").exists() {
                         ensure!(start.elapsed() < Duration::from_secs(8));
@@ -106,6 +117,10 @@ fn main() -> Result<()> {
                 out.flush()?;
                 return Ok(());
             }
+            "tools/call" if cmd == "after-eof" => {
+                until_eof.push(id.clone());
+                continue;
+            }
             "tools/call" if matches!(cmd, "settle" | "swallow") => {
                 hold.push((id.clone(), cmd == "settle"));
                 continue;
@@ -130,5 +145,13 @@ fn main() -> Result<()> {
         writeln!(out, "{}", json!({"jsonrpc":"2.0","result":result,"id":id}))?;
         out.flush()?;
     }
+    for id in until_eof {
+        writeln!(
+            out,
+            "{}",
+            json!({"jsonrpc":"2.0","result":{"engine":GENERATION},"id":id})
+        )?;
+    }
+    out.flush()?;
     Ok(())
 }

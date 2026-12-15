@@ -25,6 +25,11 @@ fastsh-mcp-shim --store ABS_DIR mcp [--root PATH]
 2. Point the MCP client's executable and argument array at the second command.
    Keep the original working directory, environment and any `--root` argument.
    Reconnect once. Existing direct MCP connections cannot acquire a shim in place.
+   This first version is only for **ordinary stdio MCP** entries, not in-process
+   servers or OMP essential. Essential mode binds its managed executable and
+   tool registration from its extension; changing only the executable or args
+   in OMP's mcp.json can disable the extension's expected ownership/binding.
+   Leave that configuration and its registered tool schema unchanged.
 3. To upgrade, stage the new trusted executable in the same store. To roll back,
    restage the trusted prior binary. Staging is not proof of activation: look for
    `serving revision N` on stderr. The shim checks the local records about once
@@ -33,7 +38,8 @@ fastsh-mcp-shim --store ABS_DIR mcp [--root PATH]
    A new connection starts from that default before checking for a candidate.
 
 Staging writers and promotions serialize under a per-store file lock. The last
-revision wins. Files use same-directory replacement, not a cross-file transaction
+revision wins. A busy lock defers activation, not the candidate's compatibility.
+Several eligible connections can adopt the same revision independently. Files use same-directory replacement, not a cross-file transaction
 or a guarantee against disk failure. Unix directories must be user-owned and
 private; Windows uses a current-user ACL. No network shares, shared accounts or
 untrusted state directories. The store does not defend against other processes
@@ -64,7 +70,8 @@ to adopt an incompatible schema. A host update still requires reconnecting.
   long call is retired after the warmup budget and reconsidered at idle.
 - **Cancellation is not completion.** A matching cancellation goes to the
   original engine; a late cancellation is ignored. Only an unambiguous terminal
-  result or error, flushed to the host, frees its ID. Some rmcp paths swallow
+  result or error, flushed to the host, frees its ID. A cancellation without a
+  valid requestId is ignored. Some rmcp paths swallow
   the terminal response on cancellation: the connection still serves other IDs
   but cannot switch until reconnect. There is no timeout-based inference of
   completion. Never retry a side-effecting call just because the transport ended.
@@ -76,8 +83,12 @@ to adopt an incompatible schema. A host update still requires reconnecting.
   identity on the later initialize. Windows parent-executable-only Antigravity
   attribution may not survive the extra process; supply normal clientInfo.
 - An unexpected serving-engine loss closes the connection. Outstanding results
-  are unknown; no automatic replay. Normal shutdown closes worker stdin, waits
-  up to two seconds and then reaps the worker. Windows adds a per-worker job.
+  are unknown; no automatic replay. On host stdin EOF, the shim stops admitting
+  and switching, half-closes worker stdin after queued writes and drains complete
+  replies through stdout EOF. The 8-second relay deadline allows for rmcp's
+  5-second response drain plus transport time; any unsettled IDs are reported
+  as unknown. A child still present at cleanup gets at most two more seconds
+  before forced reap. Windows adds a per-worker job.
   This does not promise recovery from host termination or application crashes.
 - The host accepts newline-delimited JSON-RPC 2.0, not batches or server-initiated
   requests. At most 1,024 outstanding requests; signed 64-bit or up to 2,048-byte
@@ -113,7 +124,8 @@ python3 mcp-shim/tests/acceptance.py SHIM FIXTURE_DEBUG FIXTURE_RELEASE FASTSH_R
 The Python stdio harness uses synthetic data only. It checks direct versus shim
 behavior, real tool calls across a switch, hidden and failed probes, typed
 cancellation with and without terminal replies, session pinning, prior-default
-retention, byte-exact 32 MiB output and incomplete-frame shutdown. Diagnostics
+retention, two-connection lock contention, repeated input during a candidate
+probe, byte-exact 32 MiB output, EOF drain and incomplete-frame shutdown. Diagnostics
 include interleaved warm echo round trips and snapshots of the shim process's
 resident memory, not peak or whole-tree figures. These are not results until
 the native jobs run. This harness is not a test of authenticated GUI clients.

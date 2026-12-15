@@ -16,13 +16,21 @@ use serde_json::Value;
 use crate::{
     frame::{Frame, INLINE},
     protocol::{self, Envelope, Id, Intent},
-    store::{Record, Store},
+    store::{Promotion, Record, Store},
     worker::{self, Delivery, Engine, Event, Events, Input, Output},
 };
 
 const POLL: Duration = Duration::from_secs(1);
 const WARMUP: Duration = Duration::from_secs(10);
+// rmcp has a five-second EOF drain; leave room for relay and pipe shutdown.
+const EOF_DRAIN: Duration = Duration::from_secs(8);
+const RETRY_LOCK: Duration = Duration::from_millis(50);
 const PENDING_LIMIT: usize = 1024;
+
+struct Drain {
+    deadline: Instant,
+    cause: Option<anyhow::Error>,
+}
 
 enum Pending {
     Initialize,
@@ -82,6 +90,7 @@ struct Candidate {
     record: Record,
     phase: Phase,
     deadline: Instant,
+    retry_lock_at: Option<Instant>,
 }
 
 impl Candidate {
@@ -134,7 +143,9 @@ struct Relay<'a> {
     checking: bool,
     candidate: Option<Candidate>,
     latest_seen: u64,
-    waiting: Option<u64>,
+    staged: Option<Record>,
+    wait_until_idle: bool,
+    drain: Option<Drain>,
     next_tag: u64,
     next_poll: Instant,
     retiring: Vec<JoinHandle<()>>,
@@ -183,11 +194,13 @@ impl Relay<'_> {
         }
         let mut kind = Pending::Other;
         match intent {
-            Intent::Cancel(target) if id.is_none() => {
+            Intent::Cancel(target) => {
                 // rmcp can swallow a cancelled reply. A notification is not
                 // settlement: keep the original ID pending until a real terminal
                 // reply has been flushed, even if that never happens.
-                if !self.pending.contains_key(&target) || self.writing.as_ref() == Some(&target) {
+                if !target.as_ref().is_some_and(|target| {
+                    self.pending.contains_key(target) && self.writing.as_ref() != Some(target)
+                }) {
                     input.finish();
                     return Ok(());
                 }
@@ -324,23 +337,58 @@ impl Relay<'_> {
             .map_err(|_| anyhow::anyhow!("stdout closed"))
     }
 
+    fn begin_drain(&mut self, cause: Option<anyhow::Error>) {
+        if let Some(drain) = &mut self.drain {
+            drain.cause = drain.cause.take().or(cause);
+        } else {
+            self.drain = Some(Drain {
+                deadline: Instant::now() + EOF_DRAIN,
+                cause,
+            });
+            self.serving.close_input();
+            if let Some(candidate) = self.candidate.take() {
+                self.retire(candidate.engine);
+            }
+        }
+    }
+
     fn event(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::Input(input) => self.dispatch(input)?,
-            Event::Eof(result) => {
-                result?;
-                return Ok(false);
-            }
+            Event::Input(input) if self.drain.is_none() => self.dispatch(input)?,
+            Event::Input(_) => {}
+            Event::Eof(result) => self.begin_drain(result.err()),
             Event::Verified(record, path) => {
                 self.checking = false;
-                if !self.pinned && self.warm(record, path).is_err() {
+                if !self.pinned
+                    && self.drain.is_none()
+                    && self
+                        .staged
+                        .as_ref()
+                        .is_none_or(|staged| staged.revision <= record.revision)
+                    && self.warm(record, path).is_err()
+                {
                     self.reject("candidate verification or launch failed");
                 }
             }
-            Event::Lost(tag) if tag == self.serving.tag => {
-                bail!("serving engine stopped; outstanding results unknown; no calls replayed")
+            Event::WriteFailed(tag) if tag == self.serving.tag => {
+                self.begin_drain(Some(anyhow::anyhow!(
+                    "serving engine stopped accepting stdin"
+                )));
             }
-            Event::Lost(tag) => {
+            Event::Closed(tag, result) if tag == self.serving.tag => {
+                // The reader cannot deliver EOF until every preceding frame
+                // was acknowledged by the stdout writer.
+                let Some(drain) = self.drain.take() else {
+                    bail!("serving engine stopped; outstanding results unknown; no calls replayed");
+                };
+                ensure!(self.pending.is_empty() && result.is_ok(),
+                    "serving engine closed during drain; {} outstanding results unknown; no calls replayed", self.pending.len());
+                if let Some(error) = drain.cause {
+                    return Err(error);
+                }
+                return Ok(false);
+            }
+            Event::Closed(tag, _) | Event::WriteFailed(tag) => {
                 if self.candidate.as_ref().is_some_and(|c| c.engine.tag == tag) {
                     self.reject("candidate stopped or sent an invalid frame");
                 }
@@ -368,7 +416,9 @@ impl Relay<'_> {
                 }
                 delivery.finish();
                 if let Some(input) = self.deferred.take() {
-                    self.dispatch(input)?;
+                    if self.drain.is_none() {
+                        self.dispatch(input)?;
+                    }
                 }
             }
             Event::OutputFailed => bail!("host stdout closed"),
@@ -387,28 +437,27 @@ impl Relay<'_> {
             record,
             phase: Phase::Initialize,
             deadline: Instant::now() + WARMUP,
+            retry_lock_at: None,
         });
         Ok(())
     }
 
-    fn poll(&mut self, idle: bool) {
+    fn poll(&mut self) {
         let Ok(record) = self.store.desired() else {
             return;
         };
-        if record.revision <= self.latest_seen {
-            return;
+        if record.revision > self.latest_seen
+            && self
+                .staged
+                .as_ref()
+                .is_none_or(|staged| staged.revision < record.revision)
+        {
+            self.staged = Some(record);
+            self.wait_until_idle = false;
         }
-        if !idle {
-            if self.waiting != Some(record.revision) {
-                eprintln!(
-                    "fastsh shim: revision {} waiting for pending requests and stdout",
-                    record.revision
-                );
-                self.waiting = Some(record.revision);
-            }
-            return;
-        }
-        self.waiting = None;
+    }
+
+    fn verify(&mut self, record: Record) {
         self.latest_seen = record.revision;
         self.checking = true;
         let store = self.store.clone();
@@ -421,6 +470,14 @@ impl Relay<'_> {
 
     fn tick(&mut self) -> Result<Duration> {
         let now = Instant::now();
+        if let Some(drain) = &self.drain {
+            ensure!(
+                now < drain.deadline,
+                "serving engine drain timed out; {} outstanding results unknown; no calls replayed",
+                self.pending.len()
+            );
+            return Ok(drain.deadline - now);
+        }
         if let Some(probe) = &mut self.probe {
             if now >= probe.deadline {
                 if let Some(input) = probe.hold.take() {
@@ -433,38 +490,78 @@ impl Relay<'_> {
             return Ok(POLL);
         }
 
+        if now >= self.next_poll {
+            self.poll();
+            self.next_poll = now + POLL;
+        }
+        let mut wake = self.next_poll;
         let idle = self.pending.is_empty() && self.serving.quiet();
         if let Some(candidate) = &mut self.candidate {
             if now >= candidate.deadline {
-                if candidate.phase == Phase::Ready && !idle {
-                    // Do not leave a standby process resident across a long
-                    // operation. Recheck only when the serving engine is idle.
-                    self.latest_seen = candidate.record.revision - 1;
+                if candidate.phase == Phase::Ready
+                    && self.staged.is_none()
+                    && (!idle || candidate.retry_lock_at.is_some())
+                {
+                    // Drop an idle standby after the warmup budget. Retain
+                    // the choice; a busy lock or long operation is not a
+                    // compatibility rejection. No respawn loop under load.
+                    self.staged = Some(candidate.record.clone());
+                    self.wait_until_idle = true;
                 }
                 self.reject("candidate did not reach a quiet handoff");
-            } else if candidate.phase == Phase::Ready && idle && candidate.engine.quiet() {
-                ensure!(
-                    self.serving.alive()?,
-                    "serving engine stopped before handoff"
-                );
-                if !matches!(candidate.engine.alive(), Ok(true))
-                    || self.store.promote(&candidate.record).is_err()
-                {
-                    self.reject("candidate stopped or was superseded");
-                } else {
-                    let ready = self.candidate.take().context("missing ready worker")?;
-                    let old = mem::replace(&mut self.serving, ready.engine);
-                    self.retire(old);
-                    eprintln!("fastsh shim: serving revision {}", ready.record.revision);
+            } else {
+                wake = wake.min(candidate.deadline);
+                if candidate.phase == Phase::Ready && idle && candidate.engine.quiet() {
+                    if let Some(retry) = candidate.retry_lock_at.filter(|retry| *retry > now) {
+                        return Ok(wake.min(retry).saturating_duration_since(now));
+                    }
+                    ensure!(
+                        self.serving.alive()?,
+                        "serving engine stopped before handoff"
+                    );
+                    if matches!(candidate.engine.alive(), Ok(true)) {
+                        match self.store.promote(&candidate.record) {
+                            Ok(Promotion::Activated) => {
+                                let ready =
+                                    self.candidate.take().context("missing ready worker")?;
+                                let old = mem::replace(&mut self.serving, ready.engine);
+                                self.retire(old);
+                                eprintln!(
+                                    "fastsh shim: serving revision {}",
+                                    ready.record.revision
+                                );
+                            }
+                            Ok(Promotion::Busy) => {
+                                if candidate.retry_lock_at.is_none() {
+                                    eprintln!("fastsh shim: activation lock busy; retrying");
+                                }
+                                candidate.retry_lock_at = Some(now + RETRY_LOCK);
+                                return Ok(wake
+                                    .min(now + RETRY_LOCK)
+                                    .saturating_duration_since(now));
+                            }
+                            Ok(Promotion::Superseded) => self.reject("candidate was superseded"),
+                            Err(_) => self.reject("could not publish active record"),
+                        }
+                    } else {
+                        self.reject("candidate stopped before handoff");
+                    }
+                } else if candidate.phase == Phase::Ready && self.pending.is_empty() {
+                    wake = wake.min(now + Duration::from_millis(10));
                 }
-            } else if candidate.phase == Phase::Ready && self.pending.is_empty() {
-                return Ok(Duration::from_millis(10));
             }
-        } else if !self.checking && now >= self.next_poll {
-            self.next_poll = now + POLL;
-            self.poll(idle);
+        } else if !self.checking && (!self.wait_until_idle || idle) {
+            if let Some(record) = self.staged.take() {
+                if !idle {
+                    eprintln!(
+                        "fastsh shim: revision {} waiting for pending requests and stdout",
+                        record.revision
+                    );
+                }
+                self.verify(record);
+            }
         }
-        Ok(POLL)
+        Ok(wake.saturating_duration_since(now))
     }
 }
 
@@ -498,7 +595,9 @@ pub fn serve(store: Store, args: &[OsString]) -> Result<()> {
         checking: false,
         candidate: None,
         latest_seen: active.revision,
-        waiting: None,
+        staged: None,
+        wait_until_idle: false,
+        drain: None,
         next_tag: 1,
         next_poll: Instant::now(),
         retiring: vec![],

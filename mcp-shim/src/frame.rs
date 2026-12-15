@@ -41,7 +41,7 @@ impl Frame {
         mut bytes: Vec<u8>,
         dir: &Path,
         dirty: &AtomicBool,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         bytes.clear();
         let mut frame = Self {
             bytes,
@@ -53,10 +53,13 @@ impl Frame {
         loop {
             let buf = reader.fill_buf()?;
             dirty.store(true, Ordering::Release);
-            ensure!(
-                !buf.is_empty(),
-                "worker stdout ended before a complete reply"
-            );
+            if buf.is_empty() {
+                ensure!(
+                    frame.length == 0,
+                    "worker stdout ended before a complete reply"
+                );
+                return Ok(None);
+            }
             let end = buf.iter().position(|&b| b == b'\n');
             let n = end.map_or(buf.len(), |i| i + 1);
             let part = &buf[..n];
@@ -78,7 +81,7 @@ impl Frame {
             reader.consume(n);
             if end.is_some() {
                 ensure!(utf8.used == 0, "truncated UTF-8");
-                return Ok(frame);
+                return Ok(Some(frame));
             }
         }
     }
@@ -227,7 +230,8 @@ mod tests {
             "a中🙂".repeat(INLINE / 4)
         );
         let mut input = BufReader::with_capacity(509, raw.as_bytes());
-        let mut frame = Frame::receive(&mut input, vec![], dir.path(), &AtomicBool::new(false))?;
+        let mut frame = Frame::receive(&mut input, vec![], dir.path(), &AtomicBool::new(false))?
+            .context("missing complete frame")?;
         assert!(frame.spill.is_some());
         assert_eq!(frame.inspect()?.id, Some(Id::Text("7".into())));
         let mut output = vec![];
@@ -246,7 +250,8 @@ mod tests {
         assert!(Frame::receive(&mut cut, vec![], dir.path(), &dirty).is_err());
         assert!(dirty.load(Ordering::Acquire));
         let mut bad = &b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":}\n"[..];
-        let mut frame = Frame::receive(&mut bad, vec![], dir.path(), &dirty)?;
+        let mut frame = Frame::receive(&mut bad, vec![], dir.path(), &dirty)?
+            .context("missing malformed frame")?;
         assert!(frame.inspect().is_err());
         Ok(())
     }

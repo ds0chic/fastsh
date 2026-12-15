@@ -30,7 +30,8 @@ pub enum Event {
     Eof(Result<()>),
     Verified(Record, Result<PathBuf>),
     Reply(u64, Envelope, Delivery),
-    Lost(u64),
+    Closed(u64, Result<()>),
+    WriteFailed(u64),
     Flushed(Option<Id>, Delivery),
     OutputFailed,
 }
@@ -156,8 +157,9 @@ impl Engine {
                     .and_then(|_| pipe.flush())
                     .is_err()
                 {
-                    let _ = tx.send(Event::Lost(tag));
-                    break;
+                    drop(pipe);
+                    let _ = tx.send(Event::WriteFailed(tag));
+                    return;
                 }
                 writes.fetch_sub(1, Ordering::Release);
                 task.finish();
@@ -169,7 +171,9 @@ impl Engine {
             let mut read = || -> Result<()> {
                 let mut bytes = vec![];
                 loop {
-                    let mut frame = Frame::receive(&mut reader, bytes, &dir, &dirty)?;
+                    let Some(mut frame) = Frame::receive(&mut reader, bytes, &dir, &dirty)? else {
+                        return Ok(());
+                    };
                     let header = frame.inspect()?;
                     let buffered = !reader.buffer().is_empty();
                     let (ack, recycle) = mpsc::channel();
@@ -184,9 +188,7 @@ impl Engine {
                     dirty.store(buffered, Ordering::Release);
                 }
             };
-            if read().is_err() {
-                let _ = tx.send(Event::Lost(tag));
-            }
+            let _ = tx.send(Event::Closed(tag, read()));
         });
         Ok(engine)
     }
@@ -204,6 +206,12 @@ impl Engine {
         Ok(())
     }
 
+    pub fn close_input(&mut self) {
+        // Dropping the last sender lets the writer finish its queued frames,
+        // then drop the only child-stdin handle.
+        self.input.take();
+    }
+
     pub fn quiet(&self) -> bool {
         self.writes.load(Ordering::Acquire) == 0 && !self.dirty.load(Ordering::Acquire)
     }
@@ -215,7 +223,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.input.take();
+        self.close_input();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             match self.child.try_wait() {
