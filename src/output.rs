@@ -1804,6 +1804,13 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                     && s.body_start_idx < lines.len()
             })
             .and_then(|sec| {
+                // A later section gets a fresh page on continuation. Don't
+                // discard part of an ordinary line just to fill this page.
+                if sec.header_idx != 0
+                    && lines[sec.header_idx].len() + 1 + lines[sec.body_start_idx].len() <= budget
+                {
+                    return None;
+                }
                 let prefix = lines[..sec.body_start_idx].join("\n");
                 let line_cap = body_cap.checked_sub(prefix.len() + 1)?;
                 if line_cap < 16 {
@@ -4316,6 +4323,35 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         cleanup_test_spill(&rendered);
         assert!(rendered.contains("folded 10 build/compile"), "{rendered}");
         assert_eq!(rendered.matches("Compiling crate_3").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn slice_later_section_that_exactly_fits_a_new_page_is_not_clipped() {
+        let budget = 1024;
+        let header = "==> second.rs:1-1 (of 1) <==";
+        let line = "x".repeat(budget - header.len() - 1);
+        let next = format!("{header}\n{line}");
+        let both = format!("==> first.rs:1-1 (of 1) <==\nshort\n\n{next}");
+        let page = format_slice_overflow(&both, budget, &JumpHint::None);
+        assert!(page.contains("short") && !page.contains(header), "{page}");
+        assert!(page.contains("continue: slice second.rs:1-1"), "{page}");
+        assert_eq!(format_slice_overflow(&next, budget, &JumpHint::None), next);
+        let over = format_slice_overflow(&format!("{both}x"), budget, &JumpHint::None);
+        assert!(over.contains(header) && over.contains("truncated mid-line"), "{over}");
+    }
+
+    #[test]
+    fn slice_mcp_entry_reserves_timing_before_deciding_to_spill() {
+        let run = mk_run(&format!("==> big.rs:1-2 (of 2) <==\n{}\nend\n", "a".repeat(4096)));
+        let reserved = run.timing_footer().len() + 1;
+        for body_budget in [0, 1, 31] {
+            let cap = reserved + body_budget;
+            let output = format_capped_run_measured_for_cmd_opt(&run, Some("slice big.rs:1-2"), cap, None);
+            assert!(!output.spilled);
+            assert!(output.text.len() <= cap);
+            assert!(!output.text.contains("full output saved to:"));
+            assert!(!output.text.contains("continue: slice"));
+        }
     }
 
     #[test]
