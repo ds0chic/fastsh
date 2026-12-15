@@ -5359,6 +5359,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let heredoc_cmd = super::preprocess::lower_quoted_heredocs(cmd);
+    super::preprocess::check_remaining_heredocs(&heredoc_cmd).map_err(anyhow::Error::msg)?;
     let here_str_cmd = super::preprocess::lower_here_strings(&heredoc_cmd);
     let normalized_cmd = preprocess_command(&here_str_cmd);
     let mut rewrite_table = RewriteTable::default();

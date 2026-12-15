@@ -4107,6 +4107,35 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn heredoc_diagnostics_distinguish_literal_text_and_supported_inputs() {
+        use super::preprocess::check_remaining_heredocs;
+        for cmd in [
+            "echo '<<END'",
+            "echo \"<<END\"",
+            "echo $((1 << 2))",
+            "cat <<< 'notes'",
+            "echo ok # <<END",
+            "cat <&0",
+        ] {
+            assert!(check_remaining_heredocs(cmd).is_ok(), "{cmd}");
+        }
+        for cmd in [
+            "cat <<END\nreport\nEND",
+            "cat <<'END'\nreport",
+            "cat <<END\n${report.title}\nEND",
+        ] {
+            let err = run_command(cmd, None, None).await.unwrap_err().to_string();
+            assert!(err.contains("unsupported heredoc"), "{cmd}: {err}");
+        }
+        let out = run_command(
+            "echo $((1 << 2)); cat <<-'END'\n\tliteral <<DOC\n\tEND\ncat <<< 'ok'",
+            None, None,
+        ).await.unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "4\nliteral <<DOC\nok\n");
+    }
+
     #[test]
     fn here_string_lowering_rewrites_and_rejects() {
         use super::preprocess::lower_here_strings;

@@ -1089,29 +1089,19 @@ pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
     let mut i = 0usize;
     let mut stmt_start = 0usize;
     let mut in_pipe = false;
-    let mut in_sq = false;
-    let mut in_dq = false;
     let mut found: Option<(usize, usize, usize, String, bool, usize)> = None;
     // (stmt_start, redir_start, header_line_end, delim, strip_tabs, delim_token_end)
     while i < bytes.len() {
         let b = bytes[i];
-        if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-            i += 1;
+        // Keep shifts, command substitutions and literal delimiters out
+        // of the top-level lowering pass. The syntax scan below checks
+        // nested command lists independently for unsupported heredocs.
+        if let Some(end) = mr_atom_end(cmd, i) {
+            i = end;
             continue;
         }
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                let n = cmd[i + 1..].chars().next().map_or(1, char::len_utf8);
-                i += 1 + n;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-            i += 1;
+        if bytes[i..].starts_with(b"<<<") {
+            i += 3;
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
@@ -1123,16 +1113,6 @@ pub(super) fn lower_quoted_heredocs(cmd: &str) -> std::borrow::Cow<'_, str> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            continue;
-        }
-        if b == b'\'' {
-            in_sq = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_dq = true;
-            i += 1;
             continue;
         }
         if b == b';' || b == b'\n' {
@@ -2889,6 +2869,25 @@ fn validate_shell_complexity_inner(
     base_bool: usize,
     base_pipe: usize,
 ) -> Result<(), String> {
+    scan_shell_syntax(cmd, base_nest, base_bool, base_pipe, false)
+}
+
+/// Reuse the quote-, comment- and arithmetic-aware scanner after lowering,
+/// before any other rewrite can interpret a residual heredoc body as shell.
+pub(super) fn check_remaining_heredocs(cmd: &str) -> Result<(), String> {
+    if cmd.contains("<<") {
+        scan_shell_syntax(cmd, 0, 0, 0, true)?;
+    }
+    Ok(())
+}
+
+fn scan_shell_syntax(
+    cmd: &str,
+    base_nest: usize,
+    base_bool: usize,
+    base_pipe: usize,
+    reject_heredocs: bool,
+) -> Result<(), String> {
     let check_limits = |nest: usize, bools: usize, pipes: usize| -> Result<(), String> {
         if nest > MAX_SHELL_NEST_DEPTH {
             return Err(format!(
@@ -3016,7 +3015,7 @@ fn validate_shell_complexity_inner(
             }
             if let Some(end) = closed {
                 let inner = unescape_backtick_body(&cmd[start..end], scope == ShellScanScope::DoubleQuote);
-                validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
+                scan_shell_syntax(&inner, nest_depth + 1, total_bool, total_pipe, reject_heredocs)?;
                 i = end + 1;
             } else {
                 // Unclosed backtick — still validate inner depth so `deno_task_shell` isn't fed deep text.
@@ -3237,6 +3236,11 @@ fn validate_shell_complexity_inner(
                         }
                         let two = bytes.get(i..i + 2);
                         if two == Some(b"<<") && bytes.get(i + 2) != Some(&b'<') {
+                            if reject_heredocs {
+                                return Err(
+                                    "shell parse error: unsupported heredoc (<<); use a simple quoted delimiter, a here-string, or an input file".into(),
+                                );
+                            }
                             let mut j = i + 2;
                             let strip_tabs = if bytes.get(j) == Some(&b'-') {
                                 j += 1;
