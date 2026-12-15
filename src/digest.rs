@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
@@ -103,6 +104,20 @@ pub struct Chunk {
     pub byte_end: usize,
 }
 
+/// FNV-1a 128-bit hex digest used to validate cache sidecars against the
+/// body/display text they were derived from. Consistency only, not authentication.
+pub(crate) fn body_hash(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= b as u64;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
 /// Precomputed structural map for a cached web body: the `DocProfile` kind,
 /// section chunks, and BM25 sub-chunks, computed once at cache-write time so
 /// warm `--query` / `--find` / `--section` calls skip the per-line signal
@@ -112,22 +127,27 @@ pub struct Chunk {
 /// Bump when the meaning of any serialized field changes. Sidecars whose
 /// version does not match are dropped at load (fresh analyze fallback), so
 /// same-shape semantic changes across upgrades cannot silently misread.
-pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedStructure {
     #[serde(default)]
-    pub version: u32,
-    pub kind: DocKind,
-    pub chunks: Vec<Chunk>,
-    pub sub_chunks: Vec<Chunk>,
-    /// Find-specific chunks built via `classify_doc(text, None)` +
-    /// `parse_chunks`, the exact path fresh `--find` uses. The md-hint
-    /// analyze above selects kinds differently (code suppression is
-    /// hint-gated), so find breadcrumbs require this separate map. Empty
-    /// means absent (old sidecars): find falls back to a fresh build.
+    version: u32,
     #[serde(default)]
-    pub find_chunks: Vec<Chunk>,
+    text_len: usize,
+    #[serde(default)]
+    text_digest: String,
+    kind: DocKind,
+    chunks: Vec<Chunk>,
+    sub_chunks: Vec<Chunk>,
+    // Find uses the no-hint classifier. A missing map requires a fresh
+    // build, while a present but empty one is a valid result.
+    #[serde(default)]
+    find_chunks: Option<Vec<Chunk>>,
+    // Set only after validating all ranges and the displayed text. Keeping
+    // this immutable allocation alive makes pointer equality meaningful.
+    #[serde(skip)]
+    bound_text: Option<Arc<String>>,
 }
 
 impl CachedStructure {
@@ -141,26 +161,45 @@ impl CachedStructure {
         let find_chunks = parse_chunks(text, find_kind);
         Self {
             version: CACHED_STRUCTURE_VERSION,
+            text_len: text.len(),
+            text_digest: body_hash(text.as_bytes()),
             kind: profile.kind,
             chunks: profile.chunks,
             sub_chunks,
-            find_chunks,
+            find_chunks: Some(find_chunks),
+            bound_text: None,
         }
     }
 
-    /// Validate version and every chunk range against `text`: in-bounds,
-    /// start <= end, non-decreasing order, and char boundaries on both
-    /// ends. A same-length corruption of a persisted sidecar (still valid
-    /// JSON, still matching length/hash checks) must drop the structure
-    /// here instead of panicking later slice operations in query/find.
-    pub(crate) fn is_valid_for_text(&self, text: &str) -> bool {
-        if self.version != CACHED_STRUCTURE_VERSION {
+    pub(crate) fn bind_display(mut self, text: &Arc<String>) -> Option<Self> {
+        if !self.is_valid_for_text(text) {
+            return None;
+        }
+        self.bound_text = Some(Arc::clone(text));
+        Some(self)
+    }
+
+    pub(crate) fn chunk_map_for(&self, text: &str) -> Option<(DocKind, &[Chunk])> {
+        self.is_valid_for_text(text).then_some((self.kind, &self.chunks))
+    }
+
+    fn is_valid_for_text(&self, text: &str) -> bool {
+        if self.version != CACHED_STRUCTURE_VERSION || self.text_len != text.len() {
             return false;
         }
-        fn ranges_ok(chunks: &[Chunk], text: &str) -> bool {
+        if let Some(bound) = &self.bound_text {
+            return std::ptr::eq(text, bound.as_str()) || text == bound.as_str();
+        }
+        if self.text_digest != body_hash(text.as_bytes()) {
+            return false;
+        }
+        fn ranges_ok(chunks: &[Chunk], text: &str, lines: usize) -> bool {
             let (mut prev_start, mut prev_end) = (0usize, 0usize);
             for c in chunks {
-                if c.byte_start > c.byte_end
+                if c.start_line == 0
+                    || c.start_line > c.end_line
+                    || c.end_line > lines
+                    || c.byte_start > c.byte_end
                     || c.byte_end > text.len()
                     || c.byte_start < prev_start
                     || c.byte_end < prev_end
@@ -174,18 +213,19 @@ impl CachedStructure {
             }
             true
         }
-        ranges_ok(&self.chunks, text)
-            && ranges_ok(&self.sub_chunks, text)
-            && ranges_ok(&self.find_chunks, text)
+        let lines = text.lines().count();
+        ranges_ok(&self.chunks, text, lines)
+            && ranges_ok(&self.sub_chunks, text, lines)
+            && self.find_chunks.as_deref().is_none_or(|c| ranges_ok(c, text, lines))
     }
 
     pub(crate) fn approx_bytes(&self) -> usize {
         self.chunks
             .iter()
             .chain(self.sub_chunks.iter())
-            .chain(self.find_chunks.iter())
+            .chain(self.find_chunks.iter().flatten())
             .map(|c| c.heading.len() + c.breadcrumb.len() + c.preview.len() + 112)
-            .sum()
+            .sum::<usize>() + self.text_digest.len()
     }
 }
 
@@ -1398,6 +1438,7 @@ pub(crate) fn extract_query_chunks_with_structure(
     jump_hint: &JumpHint,
     structure: Option<&CachedStructure>,
 ) -> String {
+    let structure = structure.filter(|s| kind_hint == Some("md") && s.is_valid_for_text(text));
     let owned_profile;
     let owned_sub_chunks;
     let (kind, base_chunks, sub_chunks): (DocKind, &[Chunk], &[Chunk]) = match structure {
@@ -1641,9 +1682,12 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
     // separately at cache-write time. Absent find_chunks (old sidecars)
     // falls back to building it fresh, exactly as before caching.
     let owned_chunks;
-    let chunks: &[Chunk] = match structure {
-        Some(s) if !s.find_chunks.is_empty() => &s.find_chunks,
-        _ => {
+    let chunks: &[Chunk] = match structure
+        .filter(|s| s.is_valid_for_text(text))
+        .and_then(|s| s.find_chunks.as_deref())
+    {
+        Some(chunks) => chunks,
+        None => {
             let kind = classify_doc(text, None);
             owned_chunks = parse_chunks(text, kind);
             &owned_chunks
@@ -3070,7 +3114,8 @@ fn smart_digest_with_policy_and_structure(
 
     let synthetic_segments;
     let profile = match structure {
-        Some(s) if s.kind == DocKind::Markdown => {
+        Some(s) if kind_hint == Some("md") && s.kind == DocKind::Markdown
+            && s.is_valid_for_text(text) => {
             synthetic_segments = collect_segments(text).0;
             DocProfile {
                 kind: DocKind::Markdown,
@@ -3308,6 +3353,42 @@ mod tests {
         assert_eq!(back.kind, structure.kind);
         assert_eq!(back.chunks.len(), structure.chunks.len());
         assert_eq!(back.sub_chunks.len(), structure.sub_chunks.len());
+    }
+
+    #[test]
+    fn cached_maps_follow_the_validated_display_not_just_its_length() {
+        let mut display = Arc::new("# Guide\n\n## Alpha\nWinter notes.\n\n## Plans\nSpring notes.\n".to_owned());
+        let original = CachedStructure::build_for_cache(&display);
+        assert!(original.is_valid_for_text(&display));
+        let bound = original.clone().bind_display(&display).unwrap();
+        assert!(bound.is_valid_for_text(&display));
+        let old = display.clone();
+        *Arc::make_mut(&mut display) = old.replace("Alpha", "Bravo");
+        assert_eq!(display.len(), old.len());
+        assert!(!original.is_valid_for_text(&display));
+        assert!(!bound.is_valid_for_text(&display));
+        assert!(!original.is_valid_for_text(display.trim_end()));
+        let mut legacy = original.clone();
+        legacy.version -= 1;
+        assert!(!legacy.is_valid_for_text(&old));
+        let fresh = extract_query_chunks(&display, "Winter", 700, Some("md"), 0, &JumpHint::None);
+        assert_eq!(extract_query_chunks_with_structure(
+            &display, "Winter", 700, Some("md"), 0, &JumpHint::None, Some(&bound)
+        ), fresh);
+        assert_eq!(
+            extract_find_with_breadcrumbs_cached(&display, "Winter", 0, Some(&bound)).unwrap(),
+            extract_find_with_breadcrumbs(&display, "Winter", 0).unwrap()
+        );
+        let empty = CachedStructure::build_for_cache("");
+        assert!(empty.find_chunks.as_ref().is_some_and(Vec::is_empty));
+        let mut saved = serde_json::to_value(&original).unwrap();
+        saved.as_object_mut().unwrap().remove("find_chunks");
+        let missing: CachedStructure = serde_json::from_value(saved).unwrap();
+        assert!(missing.find_chunks.is_none());
+        assert_eq!(
+            extract_find_with_breadcrumbs_cached(&old, "Winter", 0, Some(&missing)).unwrap(),
+            extract_find_with_breadcrumbs(&old, "Winter", 0).unwrap()
+        );
     }
 
     #[test]

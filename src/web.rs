@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::atomic_fs::{self, SafeAtomicFile};
-use crate::digest::{self, DocKind, JumpHint};
+use crate::digest::{self, body_hash, DocKind, JumpHint};
 use crate::output;
 use crate::shell::SourceRef;
 
@@ -651,20 +651,6 @@ fn cache_key(url: &str, raw: bool) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-/// FNV-1a 128-bit hex digest used to validate cache sidecars against the
-/// body/display text they were derived from.
-fn body_hash(bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
-    for &b in bytes {
-        h1 ^= b as u64;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= b as u64;
-    }
-    format!("{h1:016x}{h2:016x}")
-}
-
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -873,7 +859,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         )?;
         serde_json::from_str::<digest::CachedStructure>(&json)
             .ok()
-            .filter(|s| s.is_valid_for_text(display))
+            .and_then(|s| s.bind_display(display))
             .map(Arc::new)
     });
     let rec = CachedRecord {
@@ -956,12 +942,12 @@ fn compute_cache_extras(
         return (None, None);
     }
     let base = Url::parse(final_url).ok();
-    let display = strip_doc_links_for_display(body, base.as_ref(), link_hub, false);
+    let display = Arc::new(strip_doc_links_for_display(body, base.as_ref(), link_hub, false));
     // Validate before publishing the snapshot to the caller, disk, or memory.
     // Disk reads recheck the same invariant on deserialized structures.
     let structure = digest::CachedStructure::build_for_cache(&display);
-    let structure = structure.is_valid_for_text(&display).then(|| Arc::new(structure));
-    (Some(Arc::new(display)), structure)
+    let structure = structure.bind_display(&display).map(Arc::new);
+    (Some(display), structure)
 }
 
 fn write_sidecar(path: &Path, bytes: &[u8]) -> Option<(usize, String)> {
@@ -3366,8 +3352,8 @@ fn extract_section_md_cached(
 ) -> Option<String> {
     let q_low = query.to_ascii_lowercase();
     let owned_chunks;
-    let chunks: &[digest::Chunk] = match structure {
-        Some(s) if s.kind == DocKind::Markdown => &s.chunks,
+    let chunks: &[digest::Chunk] = match structure.and_then(|s| s.chunk_map_for(md)) {
+        Some((DocKind::Markdown, chunks)) => chunks,
         _ => {
             owned_chunks = digest::parse_chunks(md, DocKind::Markdown);
             &owned_chunks
@@ -3428,13 +3414,12 @@ fn format_fetched_body_checked_extras<'a>(
             )),
         };
     }
-    let active_structure = if strip_applied { structure } else { None };
-    let mut section_applied = false;
+    let mut active_structure = if strip_applied && display_body.is_some() { structure } else { None };
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
         if is_markdown {
             if let Some(extracted) = extract_section_md_cached(&md, sec, active_structure) {
-                section_applied = true;
+                active_structure = None;
                 let before_bytes = md.find(&extracted).unwrap_or(0);
                 section_line_offset = md[..before_bytes].lines().count();
                 md = Cow::Owned(extracted);
@@ -3454,9 +3439,6 @@ fn format_fetched_body_checked_extras<'a>(
             Some(n) if n > 0 => n,
             _ => 12_000,
         };
-        // After --section the text is a substring, so full-document chunk
-        // byte offsets no longer apply; fall back to a fresh analyze there.
-        let q_structure = if section_applied { None } else { active_structure };
         md = Cow::Owned(digest::extract_query_chunks_with_structure(
             &md,
             q,
@@ -3464,16 +3446,15 @@ fn format_fetched_body_checked_extras<'a>(
             if is_markdown { Some("md") } else { None },
             section_line_offset,
             &jump,
-            q_structure,
+            active_structure.take(),
         ));
     }
     if let Some(ref pat) = opts.find {
-        let f_structure = if section_applied { None } else { active_structure };
         md = Cow::Owned(digest::extract_find_with_breadcrumbs_cached(
             &md,
             pat,
             section_line_offset,
-            f_structure,
+            active_structure,
         )?);
     }
     if let Some((start_l, end_l)) = opts.lines {
@@ -4189,6 +4170,28 @@ mod tests {
             assert!(url_host_is_same_site(url, "example.org"));
         }
         assert!(!url_host_is_same_site("https://example.org:book/index", "example.org"));
+    }
+
+    #[test]
+    fn section_and_follow_on_filters_use_the_current_display_body() {
+        let source = "# Guide\n\n## Alpha\nWinter notes.\n\n## Plans\nSpring notes.\n";
+        let (display, structure) = compute_cache_extras(false, "md", "https://example.org", false, source);
+        let changed = source.replace("Alpha", "Bravo");
+        assert_eq!(extract_section_md_cached(&changed, "Bravo", structure.as_deref()),
+            extract_section_md(&changed, "Bravo"));
+        let mut opts = FetchOptions {
+            url: "https://example.org".into(), raw: false, fresh: false, keep_links: false,
+            max_chars: Some(500), lines: None, find: Some("Winter".into()),
+            section: None, query: Some("Winter".into()), timeout_ms: None, out_file: None,
+        };
+        for section in [None, Some("Alpha".to_owned())] {
+            opts.section = section;
+            let cached = format_fetched_body_checked_extras(
+                Cow::Borrowed(source), &opts, true, &opts.url, false, true,
+                display.as_deref().map(String::as_str), structure.as_deref(),
+            ).unwrap();
+            assert_eq!(cached, format_fetched_body(source.into(), &opts));
+        }
     }
 
     #[test]
@@ -5142,7 +5145,7 @@ mod tests {
                 );
                 let st = rec.structure.expect("structure sidecar must load");
                 assert!(
-                    st.chunks.iter().any(|c| c.heading.contains("Sec")),
+                    st.chunk_map_for(&expected).unwrap().1.iter().any(|c| c.heading.contains("Sec")),
                     "structure chunks missing heading: {st:?}"
                 );
             }
