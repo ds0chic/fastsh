@@ -1643,7 +1643,7 @@ fn build_searcher(
     b.build()
 }
 
-fn format_count_line(name: &str, count: usize, show_prefix: bool) -> String {
+fn format_count_line(name: &str, count: u64, show_prefix: bool) -> String {
     if show_prefix {
         format!("{name}:{count}\n")
     } else {
@@ -3417,6 +3417,12 @@ mod flat_listing_tests {
             is_file: true,
             is_symlink: false,
         }
+    }
+
+    #[test]
+    fn grep_count_lines_keep_the_full_counter_width() {
+        assert_eq!(format_count_line("log", u64::MAX, true), "log:18446744073709551615\n");
+        assert_eq!(format_count_line("log", 1_u64 << 32, false), "4294967296\n");
     }
 
     #[test]
