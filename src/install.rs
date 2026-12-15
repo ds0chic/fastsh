@@ -1210,6 +1210,19 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
         if matches!(b, b'\r' | b'\n' | 0) {
             return false;
         }
+        // Accept only quote boundaries on which the supported host parsers
+        // agree. An even pair of backslashes leaves the quote state intact.
+        if b == b'\\' && quote != Quote::Single {
+            match bytes.get(i + 1) {
+                Some(b'\\') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'"') => return false,
+                Some(b'\'') if quote == Quote::None => return false,
+                _ => {}
+            }
+        }
         match quote {
             Quote::None => match b {
                 b'\'' => quote = Quote::Single,
@@ -1235,9 +1248,6 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
                 b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
                 b'"' => {
                     if bytes.get(i + 1) == Some(&b'"') {
-                        if i > 0 && bytes[i - 1] == b'\\' {
-                            return false;
-                        }
                         i += 2;
                         continue;
                     }
@@ -3706,8 +3716,21 @@ fn antigravity_hook_command(target_exe: &Path) -> String {
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
-    let fwd = target_exe.to_string_lossy().replace('\\', "/");
-    format!("\"{fwd}\" hook claude-code")
+    // Claude invokes a shell command. Windows directory separators become
+    // forward slashes; a backslash on Unix is part of the actual filename.
+    let mut command = String::from("\"");
+    for c in target_exe.to_string_lossy().chars() {
+        match c {
+            '\\' if cfg!(windows) => command.push('/'),
+            '\\' | '$' | '\x60' | '"' => {
+                command.push('\\');
+                command.push(c);
+            }
+            _ => command.push(c),
+        }
+    }
+    command.push_str("\" hook claude-code");
+    command
 }
 
 fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
@@ -5573,6 +5596,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&empty_base);
+    }
+
+    #[test]
+    fn claude_hook_quotes_the_native_executable_as_one_path() {
+        let command = claude_code_hook_command(Path::new("Project Files/中文 $1/fastsh"));
+        assert_eq!(command, r#""Project Files/中文 \$1/fastsh" hook claude-code"#);
+        let path = Path::new(r"work\team\fastsh.exe");
+        let wanted = if cfg!(windows) {
+            r#""work/team/fastsh.exe" hook claude-code"#
+        } else {
+            r#""work\\team\\fastsh.exe" hook claude-code"#
+        };
+        assert_eq!(claude_code_hook_command(path), wanted);
+        assert!(is_clean_fastsh_cli_rhs(r#"fastsh batch --cwd "Project Files" --stdin"#));
+        assert!(!is_clean_fastsh_cli_rhs(r#"fastsh batch --cwd "Project Files\""#));
     }
 
     #[test]
