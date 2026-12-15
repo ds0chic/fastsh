@@ -1113,9 +1113,12 @@ pub(crate) fn cap_error(text: String, max_bytes: usize) -> String {
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
-    let cleaned = strip_ansi_cow(&text);
+    let cleaned = match strip_ansi_cow(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(cleaned) => cleaned,
+    };
     if max_bytes == 0 || cleaned.len() <= max_bytes {
-        return cleaned.into_owned();
+        return cleaned;
     }
     let saved_note = match save_overflow_file(&cleaned) {
         Ok(p) => format!(
@@ -1787,28 +1790,40 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         }
         let (kept_raw, mut body) = take_lossless_line_prefix(&lines, body_cap);
         let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
-        if eff_kept == 0
-            && kept_raw == 1
-            && !sections.is_empty()
-            && !sections[0].past_eof
-            && sections[0].body_start_idx < lines.len()
-            && body_cap > lines[0].len() + 17
-        {
-            let line_cap = body_cap.saturating_sub(lines[0].len() + 1);
-            let clipped = fit_head_utf8_fence_safe(lines[sections[0].body_start_idx], line_cap);
-            if !clipped.is_empty() {
-                body = format!("{}\n{}", lines[0], clipped);
+        // A section header fit but its first body line alone exceeds the budget (e.g. a minified
+        // 10 KB line 1): dropping the orphan header would emit 0 body bytes plus a self-referential
+        // `continue: slice file:1-N` cursor that can never make progress. Clip that line instead
+        // and point the cursor past it.
+        let clipped_first = sections
+            .iter()
+            .find(|s| {
+                eff_kept == s.header_idx
+                    && kept_raw == s.body_start_idx
+                    && !s.past_eof
+                    && s.body_end_idx > s.body_start_idx
+                    && s.body_start_idx < lines.len()
+            })
+            .and_then(|sec| {
+                let prefix = lines[..sec.body_start_idx].join("\n");
+                let line_cap = body_cap.checked_sub(prefix.len() + 1)?;
+                if line_cap < 16 {
+                    return None;
+                }
+                let clipped = fit_head_utf8_fence_safe(lines[sec.body_start_idx], line_cap);
+                if clipped.is_empty() {
+                    return None;
+                }
                 let (_, next_cursor) =
-                    build_slice_cursor(&sections, sections[0].body_start_idx + 1, cursor_cap);
-                cursor = if next_cursor.is_empty() {
-                    format!(
-                        "[truncated mid-line at {}:L{}]",
-                        sections[0].file, sections[0].start_line
-                    )
-                } else {
-                    next_cursor
+                    build_slice_cursor(&sections, sec.body_start_idx + 1, cursor_cap);
+                let next_cursor = match next_cursor.strip_prefix('[') {
+                    Some(rest) => format!("[L{} clipped mid-line; {rest}", sec.start_line),
+                    None => format!("[truncated mid-line at {}:L{}]", sec.file, sec.start_line),
                 };
-            }
+                Some((format!("{prefix}\n{clipped}"), next_cursor))
+            });
+        if let Some((clipped_body, next_cursor)) = clipped_first {
+            body = clipped_body;
+            cursor = next_cursor;
         } else if eff_kept < kept_raw {
             // Trim orphan trailing header & preceding blank separator line.
             let mut trimmed_kept = eff_kept;
@@ -1818,17 +1833,17 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
             let (_, rebuilt) = take_lossless_line_prefix(&lines[..trimmed_kept], body_cap);
             body = rebuilt;
         }
+        if body.is_empty() {
+            // Never return just a cursor pointing back to the original range.
+            break;
+        }
         let mut footer = String::new();
         if !cursor.is_empty() {
             footer.push('\n');
             footer.push_str(&cursor);
         }
         footer.push_str(&spill_footer);
-        let candidate = if body.is_empty() {
-            footer.trim_start_matches('\n').to_string()
-        } else {
-            format!("{body}{footer}")
-        };
+        let candidate = format!("{body}{footer}");
         if candidate.len() <= budget {
             // If we left noticeable slack because initial reserve was conservative, tighten once.
             let slack = budget - candidate.len();
@@ -1846,6 +1861,21 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
     } else {
         format!("[slice output truncated]{spill_footer}")
     };
+    if footer.len() >= budget {
+        // Do not advertise a truncated, unusable spill path.
+        if let JumpHint::SpillFile { path, is_batch: false } = hint {
+            let short = format!("[truncated: {path}]");
+            if short.len() <= budget {
+                return short;
+            }
+        }
+        for note in ["[slice truncated; increase budget]", "[truncated]"] {
+            if note.len() <= budget {
+                return note.into();
+            }
+        }
+        return ".".repeat(budget.min(3));
+    }
     BudgetFrame {
         header: "",
         body: text.trim_end_matches('\n'),
@@ -4296,6 +4326,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(rendered.len() <= 1024, "exceeded budget: {}", rendered.len());
         assert!(rendered.contains("==> minified.js:1-2"), "missing header: {rendered}");
         assert!(rendered.contains("aaaaaaaaaa"), "missing clipped line content: {rendered}");
+        assert!(rendered.contains("clipped mid-line"), "missing clip marker: {rendered}");
         assert!(
             !rendered.contains("continue: slice minified.js:1-2"),
             "self-referential cursor: {rendered}"
@@ -4304,6 +4335,47 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             rendered.contains("continue: slice minified.js:2-2"),
             "expected continuation at line 2: {rendered}"
         );
+
+        // Same oversized first line in a later section: earlier sections stay intact and the
+        // cursor advances past the clipped line instead of re-requesting it.
+        let text2 = format!(
+            "==> a.txt:1-1 (of 1) <==\nshort\n\n==> b.js:1-3 (of 3) <==\n{huge_line}\nx\ny\n"
+        );
+        let rendered2 = format_slice_overflow(&text2, 1024, &JumpHint::None);
+        assert!(rendered2.len() <= 1024, "exceeded budget: {}", rendered2.len());
+        assert!(rendered2.contains("short"), "lost earlier section: {rendered2}");
+        assert!(rendered2.contains("aaaaaaaaaa"), "missing clipped content: {rendered2}");
+        assert!(
+            !rendered2.contains("b.js:1-3]") && rendered2.contains("continue: slice b.js:2-3"),
+            "cursor must advance past clipped line: {rendered2}"
+        );
+
+        // Single-line slice: nothing left to continue, so mark the mid-line truncation.
+        let text3 = format!("==> one.js:1-1 (of 1) <==\n{huge_line}\n");
+        let rendered3 = format_slice_overflow(&text3, 1024, &JumpHint::None);
+        assert!(rendered3.len() <= 1024, "exceeded budget: {}", rendered3.len());
+        assert!(rendered3.contains("aaaaaaaaaa"), "{rendered3}");
+        assert!(rendered3.contains("[truncated mid-line at one.js:L1]"), "{rendered3}");
+        let hint = JumpHint::SpillFile { path: "full.txt".into(), is_batch: false };
+        for budget in [1, 8, 16, 32, 48, 128, 136] {
+            let tiny = format_slice_overflow(&text, budget, &hint);
+            assert!(!tiny.is_empty() && tiny.len() <= budget, "{budget}: {tiny}");
+            assert!(!tiny.contains("continue: slice minified.js:1-2"), "{tiny}");
+            if budget >= 32 {
+                assert!(tiny.contains("full.txt"), "{tiny}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_session_output_keeps_the_owned_allocation() {
+        let text = "ready 中文\n".repeat(128);
+        let ptr = text.as_ptr();
+        let len = text.len();
+        let capped = cap_mcp_output(text, len);
+        assert_eq!(capped.as_ptr(), ptr);
+        assert_eq!(capped.len(), len);
+        assert_eq!(cap_mcp_output("\x1b[32mready\x1b[0m".into(), 5), "ready");
     }
 
     #[test]
