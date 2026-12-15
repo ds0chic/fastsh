@@ -5006,7 +5006,7 @@ fn check_flat_glob_within_root(
         .find(['*', '?', '['])
         .unwrap_or(pattern_text.len());
     let after_glob = &pattern_text[first_glob..];
-    if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
+    if pattern_text.split(std::path::is_separator).any(|seg| seg == "..") {
         return Err(
             "[blocked by --root: parent traversal inside glob is not allowed under --root]"
                 .to_string(),
@@ -5025,7 +5025,7 @@ fn check_flat_glob_within_root(
         }
         return Ok(());
     }
-    let dir_prefix = match static_prefix.rfind(['/', '\\']) {
+    let dir_prefix = match static_prefix.rfind(std::path::is_separator) {
         Some(idx) => &static_prefix[..=idx],
         None => ".",
     };
@@ -5681,7 +5681,7 @@ fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
 }
 
 fn text_has_dot_glob(s: &str) -> bool {
-    s.split(['/', '\\']).any(|seg| {
+    s.split(std::path::is_separator).any(|seg| {
         seg.starts_with('.') && seg.chars().any(|c| matches!(c, '?' | '*' | '['))
     })
 }
@@ -5758,13 +5758,29 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
     }
 }
 
-pub(super) fn rewrite_shell_words_into(list: &mut SequentialList, table: &RewriteTable) {
+/// Rooted expansion uses the checked walker for both literal patterns and
+/// unquoted values that may expand to patterns.
+fn word_needs_bash_eval_for_root(w: &parser::Word, under_root: bool) -> bool {
+    word_needs_bash_eval(w)
+        || (under_root && w.parts().iter().any(|part| match part {
+            WordPart::Variable(_) | WordPart::Command(_) => true,
+            WordPart::Text(s) => s != "[" && s.contains(['*', '?', '[']),
+            WordPart::Brace(words) => words.iter().any(|word| word_needs_bash_eval_for_root(word, true)),
+            _ => false,
+        }))
+}
+
+pub(super) fn rewrite_shell_words_into(
+    list: &mut SequentialList,
+    table: &RewriteTable,
+    under_root: bool,
+) {
     for item in &mut list.items {
-        rewrite_words_sequence(&mut item.sequence, table);
+        rewrite_words_sequence(&mut item.sequence, table, under_root);
     }
 }
 
-fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool) {
     match seq {
         Sequence::ShellVar(ev) => {
             if word_needs_assign_eval(&ev.value) {
@@ -5779,29 +5795,32 @@ fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
                 .into();
             }
         }
-        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table),
+        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table, under_root),
         Sequence::BooleanList(b) => {
-            rewrite_words_sequence(&mut b.current, table);
-            rewrite_words_sequence(&mut b.next, table);
+            rewrite_words_sequence(&mut b.current, table, under_root);
+            rewrite_words_sequence(&mut b.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool) {
     match inner {
-        PipelineInner::Command(c) => rewrite_words_command(c, table),
+        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root),
         PipelineInner::PipeSequence(ps) => {
-            rewrite_words_command(&mut ps.current, table);
-            rewrite_words_pipeline(&mut ps.next, table);
+            rewrite_words_command(&mut ps.current, table, under_root);
+            rewrite_words_pipeline(&mut ps.next, table, under_root);
         }
     }
 }
 
-fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
             let redir_needs = cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval);
-            let cmd_needs = simple.args.iter().any(word_needs_bash_eval)
+            let cmd_needs = simple
+                .args
+                .iter()
+                .any(|w| word_needs_bash_eval_for_root(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs;
             if cmd_needs {
@@ -5822,7 +5841,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
             }
         }
         CommandInner::Subshell(sub) => {
-            rewrite_shell_words_into(sub, table);
+            rewrite_shell_words_into(sub, table, under_root);
         }
     }
 }

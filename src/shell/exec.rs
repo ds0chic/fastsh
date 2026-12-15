@@ -39,7 +39,8 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
+    blocked_root_err, canonicalize_clean, check_path_within_clean_root,
+    check_path_within_root_access, is_reparse_or_symlink,
     normalize_windows_path, resolve_arg_path, resolve_cwd_cached, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
@@ -1456,10 +1457,14 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
     out
 }
 
-fn expand_unquoted_glob(
+/// Glob-expands one unquoted word. The no-glob fast path stays inline; the
+/// directory walk (and the `--root` checks) run on the blocking pool so the
+/// LocalSet never touches the filesystem (AGENTS.md invariant #6).
+async fn expand_unquoted_glob(
     state: &ShellState,
     text_parts: Vec<EvalTextPart>,
     no_glob: bool,
+    root: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     if no_glob
         || !text_parts.iter().any(|p| match p {
@@ -1498,9 +1503,110 @@ fn expand_unquoted_glob(
         }
     }
 
-    let is_abs = Path::new(&current_text).is_absolute();
-    let cwd = state.cwd();
+    let cwd = state.cwd().clone();
     let options = state.shell_options();
+    let root = root.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        glob_expand_blocking(current_text, &cwd, options, root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("glob: expansion task failed: {e}"))?
+}
+
+/// `--root` pre-check for an unquoted glob pattern: no `..` segment, and the
+/// static directory prefix (everything up to the last separator before the
+/// first glob metachar) must resolve inside the root. The separator is kept,
+/// so `/*` checks the drive root and `C:/*` checks `C:/`, never the cwd or the
+/// drive-relative `C:`. `clean_root` must already be canonical.
+fn check_glob_pattern_within_root(
+    pattern_text: &str,
+    cwd: &Path,
+    clean_root: &Path,
+) -> Result<PathBuf, String> {
+    if pattern_text.split(std::path::is_separator).any(|seg| seg == "..") {
+        return Err(format!(
+            "[blocked by --root: glob pattern '{pattern_text}' traverses a parent directory]"
+        ));
+    }
+    let first_glob = pattern_text.find(['*', '?', '[']).unwrap_or(pattern_text.len());
+    let static_part = &pattern_text[..first_glob];
+    let base = match static_part.rfind(std::path::is_separator) {
+        Some(idx) => resolve_arg_path(cwd, &static_part[..=idx]),
+        None => cwd.to_path_buf(),
+    };
+    check_path_within_clean_root(clean_root, &base, PathAccess::Read)?;
+    Ok(base)
+}
+
+/// The recursive glob iterator follows links before yielding matches. For
+/// rooted walks, check each directory before opening and each result before
+/// returning it. Single-file grants never authorize enumeration.
+fn rooted_glob(
+    pattern: &str,
+    base: &Path,
+    root: &Path,
+    opts: glob::MatchOptions,
+) -> Result<Vec<PathBuf>, glob::PatternError> {
+    let first = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+    let start = pattern[..first].rfind(std::path::is_separator).map_or(0, |n| n + 1);
+    let parts = pattern[start..]
+        .split(std::path::is_separator)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|part| glob::Pattern::new(part).map(|p| (part == "**", p)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dir_only = pattern.ends_with(std::path::is_separator);
+    let mut pending = vec![(base.to_path_buf(), 0_usize)];
+    let mut visited = std::collections::HashSet::new();
+    let mut matches = Vec::new();
+    while let Some((dir, index)) = pending.pop() {
+        let Some((recursive, matcher)) = parts.get(index) else {
+            continue;
+        };
+        if !visited.insert((dir.clone(), index))
+            || check_path_within_clean_root(root, &dir, PathAccess::Read).is_err()
+        {
+            continue;
+        }
+        let last = index + 1 == parts.len();
+        if *recursive && !last {
+            pending.push((dir.clone(), index + 1));
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if (*recursive && opts.require_literal_leading_dot && name.starts_with('.'))
+                || (!*recursive && !matcher.matches_with(name, opts))
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let subdir = meta.is_dir() && !is_reparse_or_symlink(&meta);
+            let path = entry.path();
+            if last && ((!dir_only && !*recursive) || subdir)
+                && check_path_within_clean_root(root, &path, PathAccess::Read).is_ok()
+            {
+                matches.push(path.clone());
+            }
+            if subdir && (*recursive || !last) {
+                pending.push((path, if *recursive { index } else { index + 1 }));
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    Ok(matches)
+}
+
+fn glob_expand_blocking(
+    current_text: String,
+    cwd: &Path,
+    options: ShellOptions,
+    root: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let is_abs = Path::new(&current_text).is_absolute();
     let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
         let mut res = current_text.clone();
         while res.contains("**") {
@@ -1512,7 +1618,7 @@ fn expand_unquoted_glob(
     };
     let mut has_glob_seg = false;
     let mut all_glob_segs_dot = true;
-    for seg in pattern_text.split(['/', '\\']) {
+    for seg in pattern_text.split(std::path::is_separator) {
         if seg.chars().any(|c| matches!(c, '?' | '*' | '[')) {
             has_glob_seg = true;
             if !seg.starts_with('.') {
@@ -1522,21 +1628,26 @@ fn expand_unquoted_glob(
         }
     }
     let pattern = if is_abs {
-        pattern_text
+        pattern_text.clone()
     } else {
-        format!("{}/{}", cwd.display(), pattern_text)
+        format!("{}/{}", glob::Pattern::escape(&cwd.to_string_lossy()), pattern_text)
     };
     let opts = glob::MatchOptions {
-        case_sensitive: false,
+        case_sensitive: cfg!(unix),
         require_literal_separator: true,
         // `glob 0.3.4` drops all dotfiles whenever `require_literal_leading_dot` is true, even for
         // patterns that explicitly start with `.` (like `.*` or `.g*`). Disable it only when every
         // glob segment explicitly begins with `.`.
         require_literal_leading_dot: !(has_glob_seg && all_glob_segs_dot),
     };
-    match glob::glob_with(&pattern, opts) {
+    let paths = if let Some(clean_root) = root {
+        let base = check_glob_pattern_within_root(&pattern_text, cwd, clean_root)?;
+        rooted_glob(&pattern_text, &base, clean_root, opts)
+    } else {
+        glob::glob_with(&pattern, opts).map(|paths| paths.filter_map(Result::ok).collect())
+    };
+    match paths {
         Ok(paths) => {
-            let paths: Vec<PathBuf> = paths.into_iter().filter_map(Result::ok).collect();
             if paths.is_empty() {
                 if options.contains(ShellOptions::FAILGLOB) {
                     Err(format!("glob: no matches found '{pattern}'"))
@@ -1597,12 +1708,13 @@ fn execute_sub_raw<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
         let is_arith = is_arith_subst_list(&list);
         uppercase_var_names(&mut list);
-        rewrite_shell_words_into(&mut list, table);
+        rewrite_shell_words_into(&mut list, table, root.is_some());
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
         let out_handle = tokio::task::spawn_blocking(move || {
@@ -1633,6 +1745,7 @@ fn eval_param_sub_snippet<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1651,6 +1764,20 @@ fn eval_param_sub_snippet<'a>(
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
+        // Run the same checks on nested parameter snippets as on the outer
+        // command. The walk can touch the filesystem.
+        if let Some(r) = root {
+            let cwd = state.cwd().clone();
+            let root = r.to_path_buf();
+            let table = table.clone();
+            parsed = tokio::task::spawn_blocking(move || {
+                let mut info = AstWalkInfo::default();
+                collect_ast_commands(&parsed, &cwd, Some(&root), &table, &mut info)?;
+                Ok::<_, String>(parsed)
+            })
+            .await
+            .map_err(|e| format!("parameter expansion root check failed: {e}"))??;
+        }
         let Some(first_item) = parsed.items.pop() else {
             return Ok(String::new());
         };
@@ -1676,6 +1803,7 @@ fn eval_param_sub_snippet<'a>(
             stdin,
             stderr,
             table,
+            root,
             depth + 1,
         )
         .await?;
@@ -1710,6 +1838,7 @@ fn eval_param_word_str<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1806,6 +1935,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1824,6 +1954,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1844,6 +1975,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1875,6 +2007,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1940,6 +2073,7 @@ fn eval_param_body<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
@@ -1972,6 +2106,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -1990,6 +2125,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2013,6 +2149,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -2036,6 +2173,7 @@ fn eval_param_body<'a>(
                             stdin,
                             stderr,
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
@@ -2054,6 +2192,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2070,6 +2209,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2091,6 +2231,7 @@ fn eval_word_parts_inner_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2133,11 +2274,13 @@ fn eval_word_parts_inner_bash<'a>(
                             stdin.clone(),
                             stderr.clone(),
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
                     } else {
-                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table).await?
+                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table, root)
+                            .await?
                     };
                     Some(val)
                 }
@@ -2152,6 +2295,7 @@ fn eval_word_parts_inner_bash<'a>(
                         stdin.clone(),
                         stderr.clone(),
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2177,30 +2321,42 @@ fn eval_word_parts_inner_bash<'a>(
                     let (fields, leading_ws, trailing_ws) = split_ifs_fields(&lossy);
                     if fields.is_empty() {
                         if leading_ws && !current_text.is_empty() {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                         continue;
                     }
                     if leading_ws && !current_text.is_empty() {
-                        result.extend(expand_unquoted_glob(
-                            state,
-                            std::mem::take(&mut current_text),
-                            no_glob,
-                        )?);
+                        result.extend(
+                            expand_unquoted_glob(
+                                state,
+                                std::mem::take(&mut current_text),
+                                no_glob,
+                                root,
+                            )
+                            .await?,
+                        );
                     }
                     let n = fields.len();
                     for (idx, f) in fields.into_iter().enumerate() {
                         current_text.push(EvalTextPart::Text(f.into()));
                         if idx + 1 < n || trailing_ws {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                     }
                 }
@@ -2210,7 +2366,7 @@ fn eval_word_parts_inner_bash<'a>(
             if in_quotes || no_word_split {
                 result.push(text_parts_concat(current_text));
             } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob)?);
+                result.extend(expand_unquoted_glob(state, current_text, no_glob, root).await?);
             }
         }
         Ok(result)
@@ -2238,6 +2394,7 @@ fn eval_word_parts_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2258,6 +2415,7 @@ fn eval_word_parts_bash<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                root,
                 depth,
             )
             .await?;
@@ -2378,6 +2536,7 @@ impl ShellCommand for ParamCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let (outer_dq, body) = match decode_param_payload(&hex) {
                 Ok(b) => b,
@@ -2396,6 +2555,7 @@ impl ShellCommand for ParamCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             )
             .await
@@ -2441,6 +2601,7 @@ impl ShellCommand for SetVarCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
@@ -2453,6 +2614,7 @@ impl ShellCommand for SetVarCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             ))
             .await;
@@ -2511,6 +2673,7 @@ async fn apply_redirect_specs_async(
                     orig_stdin.clone(),
                     orig_stderr.clone(),
                     table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await?;
@@ -2743,6 +2906,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -2801,6 +2965,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -5140,7 +5305,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     if has_async {
         rewrite_top_level_exit(&mut list);
     }
-    rewrite_shell_words_into(&mut list, &rewrite_table);
+    // Under --root, unquoted `$VAR` / `$(...)` words go through WordExec so
+    // their glob expansion is root-checked (deno's own globbing is not).
+    rewrite_shell_words_into(&mut list, &rewrite_table, root_owned.is_some());
     rewrite_dynamic_commands(&mut list);
     if has_async {
         append_fg_done_sentinel(&mut list);
@@ -5913,6 +6080,23 @@ mod tests {
 
         let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    #[test]
+    fn rooted_glob_preserves_case_and_matches_recursive_components() {
+        let path = std::env::temp_dir().join(format!("fastsh_glob_{}", std::process::id()));
+        std::fs::create_dir_all(path.join("child")).unwrap();
+        for file in ["one.txt", "child/two.txt", "other.TXT"] {
+            std::fs::write(path.join(file), "sample").unwrap();
+        }
+        let root = canonicalize_clean(&path).unwrap();
+        let set = glob_expand_blocking(
+            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root),
+        ).unwrap();
+        assert!(set.contains(&OsString::from("one.txt")));
+        assert!(set.contains(&Path::new("child").join("two.txt").into_os_string()));
+        assert_eq!(set.contains(&OsString::from("other.TXT")), cfg!(windows));
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
