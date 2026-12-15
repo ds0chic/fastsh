@@ -10,7 +10,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 | Tool | Use | Key Parameters & Defaults |
 | --- | --- | --- |
-| `run` | Single POSIX/bash command | `cmd`, `cwd?`, `timeout_ms?`, `compact?` (`false`), `max_output_bytes?` (`8800` Antigravity/unknown, `16384` Claude/Codex/Cursor) |
+| `run` | Single POSIX/bash command | `cmd`, `cwd?`, `timeout_ms?`, `compact?` (`false`), `max_output_bytes?` (`16384` Claude Code/Desktop, Codex and Cursor; `8800` all others including unknown clients) |
 | `run_batch` | Parallel (`cmds`) or DAG (`jobs`: `id`, `after`, `after_any`, `$OUT_<id>`, `$FILE_<id>`) | Default budget **`8,800 B`** (`%TEMP%\fastsh-out-*.txt` spill if exceeded) |
 | `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill\|list`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`) |
 

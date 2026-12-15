@@ -203,7 +203,7 @@ Host attribution prefers the client's name or title. Inherited CLI settings alon
 | --- | --- | --- |
 | `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
 | `FASTSH_NO_BUILTIN` | Select external `PATH` tools for eligible commands only without a root | `awk,jq` |
-| `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
+| `FASTSH_MAX_OUTPUT_BYTES` | Override MCP output defaults (`0` disables the cap). `run` and `session`: `16,384 B` for Claude Code/Desktop, Codex and Cursor; `8,800 B` for all other clients, including unknown clients. `run_batch`: `8,800 B` for all clients. Explicit `max_output_bytes` takes precedence where supported. | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
 | `FASTSH_QUIET` | Suppress interactive CLI `fastsh run` timing footnote on stderr (`1`/`true`/`yes`; pipes/redirects are always clean) | `1` |
