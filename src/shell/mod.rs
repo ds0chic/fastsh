@@ -454,6 +454,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rooted_assignments_keep_patterns_literal() {
+        let dir = std::env::temp_dir().join(format!("fastsh_pattern_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("one.txt"), "sample").unwrap();
+        for command in [
+            r#"FASTSH_PATTERN=*.txt; echo "$FASTSH_PATTERN""#,
+            "FASTSH_PATTERN=*.txt printenv FASTSH_PATTERN",
+        ] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert_eq!(out.stdout.trim(), "*.txt");
+        }
+        workspace_cache::global().unwatch_root(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn recursive_ls_lists_links_without_descending() {
         let dir = std::env::temp_dir().join(format!("fastsh_ls_tree_{}", std::process::id()));
         fs::create_dir_all(dir.join("docs")).unwrap();

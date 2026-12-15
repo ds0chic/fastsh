@@ -5606,6 +5606,7 @@ pub(super) enum RewriteEntry {
 
 #[derive(Clone, Default)]
 pub(super) struct RewriteTable {
+    pub(super) walk_budget: Option<(super::ExecCtx, Option<std::time::Instant>)>,
     entries: std::sync::Arc<parking_lot::Mutex<Vec<RewriteEntry>>>,
 }
 
@@ -5731,7 +5732,13 @@ fn word_needs_bash_eval(w: &parser::Word) -> bool {
 }
 
 fn word_needs_assign_eval(w: &parser::Word) -> bool {
-    parts_contain_expansion(w.parts())
+    // Assignments are a single literal value after substitution. In particular
+    // an unquoted pattern must not enumerate files, even without a variable.
+    parts_contain_expansion(w.parts()) || w.parts().iter().any(|part| match part {
+        WordPart::Text(text) => text.contains(['*', '?', '[']),
+        WordPart::Brace(words) => words.iter().any(word_needs_assign_eval),
+        _ => false,
+    })
 }
 
 fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {

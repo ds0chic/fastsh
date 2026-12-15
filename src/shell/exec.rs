@@ -1465,6 +1465,7 @@ async fn expand_unquoted_glob(
     text_parts: Vec<EvalTextPart>,
     no_glob: bool,
     root: Option<&Path>,
+    table: &RewriteTable,
 ) -> Result<Vec<OsString>, String> {
     if no_glob
         || !text_parts.iter().any(|p| match p {
@@ -1506,8 +1507,11 @@ async fn expand_unquoted_glob(
     let cwd = state.cwd().clone();
     let options = state.shell_options();
     let root = root.map(Path::to_path_buf);
+    let budget = table.walk_budget.clone();
     tokio::task::spawn_blocking(move || {
-        glob_expand_blocking(current_text, &cwd, options, root.as_deref())
+        glob_expand_blocking(current_text, &cwd, options, root.as_deref(), || {
+            budget.as_ref().is_some_and(|(ctx, deadline)| ctx.abort_before_start(None, *deadline))
+        })
     })
     .await
     .map_err(|e| format!("glob: expansion task failed: {e}"))?
@@ -1546,6 +1550,7 @@ fn rooted_glob(
     base: &Path,
     root: &Path,
     opts: glob::MatchOptions,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<PathBuf>, glob::PatternError> {
     let first = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
     let start = pattern[..first].rfind(std::path::is_separator).map_or(0, |n| n + 1);
@@ -1555,48 +1560,71 @@ fn rooted_glob(
         .map(|part| glob::Pattern::new(part).map(|p| (part == "**", p)))
         .collect::<Result<Vec<_>, _>>()?;
     let dir_only = pattern.ends_with(std::path::is_separator);
-    let mut pending = vec![(base.to_path_buf(), 0_usize)];
-    let mut visited = std::collections::HashSet::new();
+    // Carry all active pattern positions through one read per directory.
+    // A recursive component may consume a directory or advance without
+    // consuming one. Fold those alternatives before enumerating entries.
+    let mut pending = vec![(base.to_path_buf(), vec![0_usize])];
     let mut matches = Vec::new();
-    while let Some((dir, index)) = pending.pop() {
-        let Some((recursive, matcher)) = parts.get(index) else {
-            continue;
-        };
-        if !visited.insert((dir.clone(), index))
-            || check_path_within_clean_root(root, &dir, PathAccess::Read).is_err()
-        {
+    while let Some((dir, mut positions)) = pending.pop() {
+        if cancelled() {
+            break;
+        }
+        if check_path_within_clean_root(root, &dir, PathAccess::Read).is_err() {
             continue;
         }
-        let last = index + 1 == parts.len();
-        if *recursive && !last {
-            pending.push((dir.clone(), index + 1));
+        let mut pos = 0;
+        while pos < positions.len() {
+            let index = positions[pos];
+            if parts[index].0 && index + 1 < parts.len() && !positions.contains(&(index + 1)) {
+                positions.push(index + 1);
+            }
+            pos += 1;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if (*recursive && opts.require_literal_leading_dot && name.starts_with('.'))
-                || (!*recursive && !matcher.matches_with(name, opts))
-            {
+            let mut next = Vec::new();
+            let mut include = false;
+            let mut include_dir = false;
+            for &index in &positions {
+                let (recursive, matcher) = &parts[index];
+                let last = index + 1 == parts.len();
+                if *recursive {
+                    if !opts.require_literal_leading_dot || !name.starts_with('.') {
+                        next.push(index);
+                        include_dir |= last;
+                    }
+                } else if matcher.matches_with(name, opts) {
+                    if last {
+                        include = true;
+                    } else {
+                        next.push(index + 1);
+                    }
+                }
+            }
+            if !include && next.is_empty() {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
             let subdir = meta.is_dir() && !is_reparse_or_symlink(&meta);
             let path = entry.path();
-            if last && ((!dir_only && !*recursive) || subdir)
+            if ((include && !dir_only) || (subdir && (include || include_dir)))
                 && check_path_within_clean_root(root, &path, PathAccess::Read).is_ok()
             {
                 matches.push(path.clone());
             }
-            if subdir && (*recursive || !last) {
-                pending.push((path, if *recursive { index } else { index + 1 }));
+            if subdir && !next.is_empty() {
+                next.sort_unstable();
+                next.dedup();
+                pending.push((path, next));
             }
         }
     }
     matches.sort_unstable();
-    matches.dedup();
     Ok(matches)
 }
 
@@ -1605,7 +1633,11 @@ fn glob_expand_blocking(
     cwd: &Path,
     options: ShellOptions,
     root: Option<&Path>,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Vec<OsString>, String> {
+    if cancelled() {
+        return Err("glob: cancelled".into());
+    }
     let is_abs = Path::new(&current_text).is_absolute();
     let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
         let mut res = current_text.clone();
@@ -1633,7 +1665,8 @@ fn glob_expand_blocking(
         format!("{}/{}", glob::Pattern::escape(&cwd.to_string_lossy()), pattern_text)
     };
     let opts = glob::MatchOptions {
-        case_sensitive: cfg!(unix),
+        // Preserve the existing unrooted shell engine's matching contract.
+        case_sensitive: root.is_some() && cfg!(unix),
         require_literal_separator: true,
         // `glob 0.3.4` drops all dotfiles whenever `require_literal_leading_dot` is true, even for
         // patterns that explicitly start with `.` (like `.*` or `.g*`). Disable it only when every
@@ -1642,10 +1675,15 @@ fn glob_expand_blocking(
     };
     let paths = if let Some(clean_root) = root {
         let base = check_glob_pattern_within_root(&pattern_text, cwd, clean_root)?;
-        rooted_glob(&pattern_text, &base, clean_root, opts)
+        rooted_glob(&pattern_text, &base, clean_root, opts, &cancelled)
     } else {
-        glob::glob_with(&pattern, opts).map(|paths| paths.filter_map(Result::ok).collect())
+        glob::glob_with(&pattern, opts).map(|paths| {
+            paths.take_while(|_| !cancelled()).filter_map(Result::ok).collect()
+        })
     };
+    if cancelled() {
+        return Err("glob: cancelled".into());
+    }
     match paths {
         Ok(paths) => {
             if paths.is_empty() {
@@ -2327,6 +2365,7 @@ fn eval_word_parts_inner_bash<'a>(
                                     std::mem::take(&mut current_text),
                                     no_glob,
                                     root,
+                                    table,
                                 )
                                 .await?,
                             );
@@ -2340,6 +2379,7 @@ fn eval_word_parts_inner_bash<'a>(
                                 std::mem::take(&mut current_text),
                                 no_glob,
                                 root,
+                                table,
                             )
                             .await?,
                         );
@@ -2354,6 +2394,7 @@ fn eval_word_parts_inner_bash<'a>(
                                     std::mem::take(&mut current_text),
                                     no_glob,
                                     root,
+                                    table,
                                 )
                                 .await?,
                             );
@@ -2366,7 +2407,7 @@ fn eval_word_parts_inner_bash<'a>(
             if in_quotes || no_word_split {
                 result.push(text_parts_concat(current_text));
             } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob, root).await?);
+                result.extend(expand_unquoted_glob(state, current_text, no_glob, root, table).await?);
             }
         }
         Ok(result)
@@ -5268,7 +5309,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let heredoc_cmd = super::preprocess::lower_quoted_heredocs(cmd);
     let here_str_cmd = super::preprocess::lower_here_strings(&heredoc_cmd);
     let normalized_cmd = preprocess_command(&here_str_cmd);
-    let rewrite_table = RewriteTable::default();
+    let mut rewrite_table = RewriteTable::default();
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
     let param_cmd =
@@ -5376,6 +5417,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         allowed_read_files,
     };
     ctx.record_fallback_from_env(&env_vars);
+    rewrite_table.walk_budget = Some((ctx.clone(), deadline));
     let ctx_for_decode = ctx.clone();
 
     let cancel_outer = cancel.clone();
@@ -6092,8 +6134,12 @@ mod tests {
         }
         let root = canonicalize_clean(&path).unwrap();
         let set = glob_expand_blocking(
-            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root),
+            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || false,
         ).unwrap();
+        let cancelled = glob_expand_blocking(
+            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || true,
+        );
+        assert_eq!(cancelled.unwrap_err(), "glob: cancelled");
         assert!(set.contains(&OsString::from("one.txt")));
         assert!(set.contains(&Path::new("child").join("two.txt").into_os_string()));
         assert_eq!(set.contains(&OsString::from("other.TXT")), cfg!(windows));
