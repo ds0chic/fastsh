@@ -4186,6 +4186,8 @@ mod tests {
         assert_eq!((zero.total_tokens, zero.preset_label, zero.blended), (0, "Gemini", false));
         let custom = cfg.estimate_for(&MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() }, &[], &[], Some(2.0));
         assert_eq!((custom.preset_label, custom.blended), ("Custom", false));
+        assert_eq!((zero.total_tokens, custom.total_tokens), (0, 1_000));
+        assert_eq!((zero.mapped_share, custom.mapped_share), (0.0, 0.0));
         assert!((custom.money_usd - 0.002).abs() < 1e-9);
         assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
     }

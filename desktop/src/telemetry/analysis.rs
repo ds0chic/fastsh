@@ -672,6 +672,50 @@ mod tests {
         )));
     }
 
+    // Same measured totals and rates as the CLI and tests/ui_estimates.test.mjs.
+    #[test]
+    fn shared_savings_fixture_checks_only_displayed_estimates() {
+        let row = |id: &str, preset_id, shell, web, turns| ClientRow {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            preset_id,
+            last_seen_ms: None,
+            commands: 1,
+            turns_avoided: turns,
+            bytes_saved: shell + web,
+            web_trimmed_b: web,
+            shell_trimmed_b: shell,
+            avg_ms: 0,
+            failed: 0,
+        };
+        let clients = [
+            row("claude-code", Some("claude"), 3_300, 4_200, 0),
+            row("antigravity", Some("gemini"), 3_300, 0, 1),
+            row("cursor", None, 3_300, 0, 0),
+        ];
+        let totals = MeasuredTotals {
+            shell_trimmed_b: 9_900, web_trimmed_b: 4_200, turns_avoided: 1,
+            builtin_jobs: 1, ..Default::default()
+        };
+        let auto = SavingsParams::default();
+        let mixed = compute_savings(&totals, &clients, &auto);
+        assert_eq!(mixed.total_tokens, 14_000);
+        assert!((mixed.rate_per_m - 1.5).abs() < 1e-9);
+        assert!((mixed.money_usd - 0.021).abs() < 1e-9);
+        assert!((mixed.low_usd - 0.021).abs() < 1e-9);
+        assert!((mixed.high_usd - 0.02275).abs() < 1e-9);
+        assert!((mixed.time_sec - 2.8).abs() < 1e-9);
+        let zero = compute_savings(&MeasuredTotals::default(), &[], &auto);
+        assert_eq!((zero.total_tokens, zero.money_usd), (0, 0.0));
+        let custom = compute_savings(
+            &MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() }, &[],
+            &SavingsParams { preset: PresetChoice::Custom, custom_rate_per_m: 2.0, ..auto },
+        );
+        assert_eq!(custom.total_tokens, 1_000);
+        assert!((custom.money_usd - 0.002).abs() < 1e-9);
+        assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
+    }
+
     #[test]
     fn long_client_rows_keep_the_same_ids_and_visible_codes_as_cli() {
         let a = "garden-inventory-weekly-reporting-host--ad2ea7c6";
