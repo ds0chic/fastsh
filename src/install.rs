@@ -2125,16 +2125,16 @@ pub fn run_install_filtered(
             for h in &hook_targets {
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
-                        if dry_run {
-                            out.push_str(&format!("  ✔ would update {}\n", path.display()));
-                        } else {
-                            match upsert_json_hook(path, *kind, &config_exe) {
-                                Ok(bak) => {
-                                    let note = if bak { " (backup saved)" } else { "" };
-                                    out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
-                                }
-                                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        match upsert_json_hook(path, *kind, &config_exe, dry_run) {
+                            Ok(None) => out.push_str(&format!(
+                                "  - skipped {} (user-owned or disabled hooks)\n", path.display()
+                            )),
+                            Ok(Some(_)) if dry_run => out.push_str(&format!("  ✔ would update {}\n", path.display())),
+                            Ok(Some(bak)) => {
+                                let note = if bak { " (backup saved)" } else { "" };
+                                out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
                             }
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                         }
                     }
                     HookTarget::Standalone {
@@ -2422,10 +2422,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
+    let hook_exe = homes.installed_binary();
+    #[cfg(windows)]
+    let hook_exe = msix_physical_path(homes, &hook_exe).unwrap_or(hook_exe);
     let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets, true)
         .into_iter()
         .filter(|h| match h {
-            HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
+            HookTarget::Json { path, kind, .. } => remove_json_hook(path, *kind, &hook_exe, true).unwrap_or(false),
             HookTarget::Standalone {
                 path,
                 marker,
@@ -2447,7 +2450,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                     if dry_run {
                         out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", path.display()));
                     } else {
-                        match remove_json_hook(&path, kind) {
+                        match remove_json_hook(&path, kind, &hook_exe, false) {
                             Ok(true) => out.push_str(&format!(
                                 "  ✔ removed fastsh hook from {}\n",
                                 path.display()
@@ -3733,209 +3736,182 @@ fn claude_code_hook_command(target_exe: &Path) -> String {
     command
 }
 
-fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
-    let cmd = h
-        .get("command")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !cmd.contains("fastsh") {
+fn antigravity_hook_slot(command: &str) -> Value {
+    json!({"PreToolUse": [{
+        "matcher": "run_command",
+        "hooks": [{"type": "command", "command": command, "timeout": 5}]
+    }]})
+}
+
+// Used only for two exact historical templates, never as a standalone
+// ownership signal. Current signatures require the actual install target.
+fn old_hook_windows_path(exe: &str) -> bool {
+    let bytes = exe.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':' || !matches!(bytes[2], b'/' | b'\\')
+    {
         return false;
     }
-    match kind {
-        JsonHookKind::Antigravity => true,
-        JsonHookKind::ClaudeCode => cmd.contains("hook claude-code"),
-        JsonHookKind::Zcode => {
-            cmd.contains("hook zcode")
-                || h.get("args")
-                    .and_then(|a| a.as_array())
-                    .is_some_and(|arr| {
-                        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                        strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
-                    })
-        }
+    let mut parts = exe[3..].rsplit(['/', '\\']);
+    parts.next() == Some("fastsh.exe") && parts.all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part.chars().all(|c| c.is_alphanumeric() || " ._()-".contains(c))
+    })
+}
+
+fn managed_antigravity_slot(slot: &Value, target: &Path) -> bool {
+    if *slot == antigravity_hook_slot(&antigravity_hook_command(target)) {
+        return true;
     }
-}
-
-fn is_fastsh_json_hook_entry(kind: JsonHookKind, entry: &Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| arr.iter().any(|h| is_fastsh_json_hook_item(kind, h)))
-}
-
-fn json_hook_has_fastsh(path: &Path, kind: JsonHookKind) -> bool {
-    let Ok(val) = read_json_object_or_empty(path) else {
+    let Some((exe, _)) = slot["PreToolUse"][0]["hooks"][0]["command"].as_str()
+        .and_then(|cmd| cmd.strip_prefix("if exist \""))
+        .and_then(|cmd| cmd.split_once('"'))
+    else {
         return false;
     };
-    let arr_path: &[&str] = match kind {
-        JsonHookKind::Antigravity => return val.get("fastsh-enforce").is_some(),
-        JsonHookKind::ClaudeCode => &["hooks", "PreToolUse"],
-        JsonHookKind::Zcode => &["hooks", "events", "PreToolUse"],
-    };
-    json_get_path(&val, arr_path)
-        .and_then(|p| p.as_array())
-        .is_some_and(|arr| arr.iter().any(|e| is_fastsh_json_hook_entry(kind, e)))
+    old_hook_windows_path(exe) && *slot == antigravity_hook_slot(&format!(
+        "if exist \"{exe}\" (\"{exe}\" hook antigravity) else (echo {{\"decision\":\"ask\"}})"
+    ))
 }
 
-fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
-    let mut root_val = read_json_object_or_empty(path)?;
-    let root_obj = root_val
-        .as_object_mut()
-        .ok_or_else(|| "top-level hooks JSON value must be an object".to_string())?;
-    if kind == JsonHookKind::Antigravity {
-        root_obj.insert(
-            "fastsh-enforce".to_string(),
-            json!({
-                "PreToolUse": [{
-                    "matcher": "run_command",
-                    "hooks": [{
-                        "type": "command",
-                        "command": antigravity_hook_command(target_exe),
-                        "timeout": 5
-                    }]
-                }]
-            }),
-        );
-        return write_json_pretty(path, &root_val);
-    }
-
-    let (parent_path, hook_item) = match kind {
-        JsonHookKind::ClaudeCode => (
-            &["hooks"][..],
-            json!({
-                "type": "command",
-                "command": claude_code_hook_command(target_exe),
-                "timeout": 5
-            }),
-        ),
-        JsonHookKind::Zcode => {
-            let hooks_obj = json_ensure_obj_path(&mut root_val, &["hooks"])?;
-            hooks_obj.insert("enabled".to_string(), Value::Bool(true));
-            (
-                &["hooks", "events"][..],
-                json!({
-                    "type": "process",
-                    "command": target_exe.to_string_lossy(),
-                    "args": ["hook", "zcode"],
-                    "timeoutMs": 5000,
-                    "onError": "allow"
-                }),
-            )
-        }
+// The same operation is used for installation, dry-run, and removal. Delete
+// only recognized items, never a custom matcher, sibling, or decorated group.
+fn reconcile_json_hooks(
+    groups: &mut Vec<Value>,
+    kind: JsonHookKind,
+    target: &Path,
+    install: bool,
+) -> bool {
+    let claude = kind == JsonHookKind::ClaudeCode;
+    let (matcher, current) = match kind {
+        JsonHookKind::ClaudeCode => ("Bash|PowerShell", json!({
+            "type": "command", "command": claude_code_hook_command(target), "timeout": 5
+        })),
+        JsonHookKind::Zcode => ("Bash", json!({
+            "type": "process", "command": target.to_string_lossy(),
+            "args": ["hook", "zcode"], "timeoutMs": 5000, "onError": "allow"
+        })),
         JsonHookKind::Antigravity => unreachable!(),
     };
-
-    let parent_obj = json_ensure_obj_path(&mut root_val, parent_path)?;
-    let pre_arr = parent_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or_else(|| "`PreToolUse` must be a JSON array".to_string())?;
-
-    let default_matcher = match kind {
-        JsonHookKind::ClaudeCode => "Bash|PowerShell",
-        JsonHookKind::Zcode => "Bash",
-        JsonHookKind::Antigravity => unreachable!(),
-    };
-
-    if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
-        let mut sole_fastsh = false;
-        if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
-            let mut updated_first = false;
-            hooks.retain_mut(|item| {
-                if is_fastsh_json_hook_item(kind, item) {
-                    if !updated_first {
-                        *item = hook_item.clone();
-                        updated_first = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                }
-            });
-            sole_fastsh = hooks.len() == 1;
+    let previous = claude.then(|| {
+        let fwd = target.to_string_lossy().replace('\\', "/");
+        json!({"type": "command", "command": format!("\"{fwd}\" hook claude-code"), "timeout": 5})
+    });
+    let mut found = false;
+    groups.retain_mut(|group| {
+        if group.as_object().is_none_or(|o| o.len() != 2) {
+            return true;
         }
-        // Upgrade a fastsh-only Claude Code `"Bash"` entry to `"Bash|PowerShell"` without altering
-        // any shared user hook's matcher.
-        if kind == JsonHookKind::ClaudeCode
-            && sole_fastsh
-            && existing.get("matcher").and_then(|v| v.as_str()) == Some("Bash")
-        {
-            if let Some(obj) = existing.as_object_mut() {
-                obj.insert("matcher".to_string(), json!(default_matcher));
-            }
+        let bash = claude && group["matcher"] == "Bash";
+        if !bash && group["matcher"] != matcher {
+            return true;
         }
-    } else {
-        pre_arr.push(json!({
-            "matcher": default_matcher,
-            "hooks": [hook_item]
-        }));
-    }
-    write_json_pretty(path, &root_val)
-}
-
-fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let mut root_val = read_json_object_or_empty(path)?;
-    let Some(root_obj) = root_val.as_object_mut() else {
-        return Ok(false);
-    };
-    if kind == JsonHookKind::Antigravity {
-        if root_obj.remove("fastsh-enforce").is_none() {
-            return Ok(false);
-        }
-        let _ = write_json_pretty(path, &root_val)?;
-        return Ok(true);
-    }
-
-    let parent_path: &[&str] = match kind {
-        JsonHookKind::ClaudeCode => &["hooks"],
-        JsonHookKind::Zcode => &["hooks", "events"],
-        JsonHookKind::Antigravity => unreachable!(),
-    };
-    let Some(parent_obj) = json_get_obj_path_mut(&mut root_val, parent_path) else {
-        return Ok(false);
-    };
-    let Some(pre_arr) = parent_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut()) else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    pre_arr.retain_mut(|entry| {
-        let Some(hooks) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
             return true;
         };
-        let before = hooks.len();
-        hooks.retain(|h| !is_fastsh_json_hook_item(kind, h));
-        if hooks.len() == before {
-            true
-        } else {
-            changed = true;
-            !hooks.is_empty()
-        }
-    });
-    if !changed {
-        return Ok(false);
-    }
-    if kind == JsonHookKind::Zcode {
-        if pre_arr.is_empty() {
-            parent_obj.remove("PreToolUse");
-        }
-        if parent_obj.is_empty() {
-            if let Some(hooks_obj) = json_get_obj_path_mut(&mut root_val, &["hooks"]) {
-                if hooks_obj.keys().all(|k| k == "enabled" || k == "events") {
-                    if let Some(obj) = root_val.as_object_mut() {
-                        obj.remove("hooks");
-                    }
-                }
+        let was_empty = hooks.is_empty();
+        let mut updated_here = false;
+        hooks.retain_mut(|item| {
+            // A legacy Claude Bash-only item had exactly two fields and no timeout.
+            let legacy = bash && item.as_object().is_some_and(|o| o.len() == 2)
+                && item["type"] == "command"
+                && item["command"].as_str().and_then(|s| s.strip_prefix('"'))
+                    .and_then(|s| s.strip_suffix("\" hook claude-code"))
+                    .is_some_and(old_hook_windows_path);
+            if !legacy && *item != current && previous.as_ref() != Some(&*item) {
+                return true;
             }
+            let keep = install && !found;
+            found = true;
+            if keep {
+                *item = current.clone();
+                updated_here = true;
+            }
+            keep
+        });
+        let keep = was_empty || !hooks.is_empty();
+        if updated_here && bash && hooks.len() == 1 {
+            group["matcher"] = json!(matcher);
+        }
+        keep
+    });
+    if install && !found {
+        groups.push(json!({"matcher": matcher, "hooks": [current]}));
+    }
+    found
+}
+
+fn upsert_json_hook(
+    path: &Path,
+    kind: JsonHookKind,
+    target_exe: &Path,
+    dry_run: bool,
+) -> Result<Option<bool>, String> {
+    let mut root_val = read_json_object_or_empty(path)?;
+    if kind == JsonHookKind::Antigravity {
+        let root = root_val.as_object_mut()
+            .ok_or_else(|| "top-level hooks JSON value must be an object".to_string())?;
+        if root.get("fastsh-enforce").is_some_and(|slot| !managed_antigravity_slot(slot, target_exe)) {
+            return Ok(None);
+        }
+        root.insert("fastsh-enforce".to_string(),
+            antigravity_hook_slot(&antigravity_hook_command(target_exe)));
+    } else {
+        let parent = if kind == JsonHookKind::Zcode {
+            let hooks = json_ensure_obj_path(&mut root_val, &["hooks"])?;
+            if hooks.get("enabled").is_some_and(|value| value.as_bool() != Some(true)) {
+                return Ok(None);
+            }
+            hooks.entry("enabled").or_insert(Value::Bool(true));
+            json_ensure_obj_path(&mut root_val, &["hooks", "events"])?
+        } else {
+            json_ensure_obj_path(&mut root_val, &["hooks"])?
+        };
+        let groups = parent.entry("PreToolUse").or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut().ok_or_else(|| "`PreToolUse` must be a JSON array".to_string())?;
+        reconcile_json_hooks(groups, kind, target_exe, true);
+    }
+    if dry_run {
+        Ok(Some(false))
+    } else {
+        write_json_pretty(path, &root_val).map(Some)
+    }
+}
+
+fn remove_json_hook(
+    path: &Path,
+    kind: JsonHookKind,
+    target_exe: &Path,
+    dry_run: bool,
+) -> Result<bool, String> {
+    let mut root_val = read_json_object_or_empty(path)?;
+    if kind == JsonHookKind::Antigravity {
+        let Some(root) = root_val.as_object_mut() else { return Ok(false) };
+        if !root.get("fastsh-enforce").is_some_and(|slot| managed_antigravity_slot(slot, target_exe)) {
+            return Ok(false);
+        }
+        root.remove("fastsh-enforce");
+    } else {
+        let parent_path: &[&str] = if kind == JsonHookKind::Zcode {
+            &["hooks", "events"]
+        } else {
+            &["hooks"]
+        };
+        let Some(parent) = json_get_obj_path_mut(&mut root_val, parent_path) else { return Ok(false) };
+        let Some(groups) = parent.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
+            return Ok(false);
+        };
+        if !reconcile_json_hooks(groups, kind, target_exe, false) {
+            return Ok(false);
+        }
+        // The global Zcode hooks toggle is not ours to delete.
+        if kind == JsonHookKind::Zcode && groups.is_empty() {
+            parent.remove("PreToolUse");
         }
     }
-    let _ = write_json_pretty(path, &root_val)?;
+    if !dry_run {
+        write_json_pretty(path, &root_val)?;
+    }
     Ok(true)
 }
 
@@ -5596,6 +5572,47 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&empty_base);
+    }
+
+    #[test]
+    fn json_hooks_only_manage_complete_signatures() {
+        let (base, homes) = temp_homes("hook_ownership");
+        let path = base.join("hooks.json");
+        let target = homes.installed_binary();
+        let agy = JsonHookKind::Antigravity;
+        let custom = json!({"fastsh-enforce": {"PreToolUse": [], "team": "editor"}});
+        fs::write(&path, custom.to_string()).unwrap();
+        for dry in [true, false] {
+            assert_eq!(upsert_json_hook(&path, agy, &target, dry).unwrap(), None);
+            assert!(!remove_json_hook(&path, agy, &target, dry).unwrap());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom.to_string());
+        let claude = JsonHookKind::ClaudeCode;
+        let item = json!({"type":"command", "command":claude_code_hook_command(&target), "timeout":5});
+        let custom_item = json!({"type":"command", "command":"fastsh-team-style-check"});
+        let custom_match = json!({"matcher":"Edit","hooks":[item]});
+        let data = json!({"hooks":{"PreToolUse":[
+            custom_match, {"matcher":"Bash","hooks":[custom_item, item, item]},
+            {"matcher":"Bash|PowerShell","hooks":[item]}
+        ]}});
+        fs::write(&path, data.to_string()).unwrap();
+        for _ in 0..2 {
+            upsert_json_hook(&path, claude, &target, false).unwrap();
+        }
+        let installed = read_json_object_or_empty(&path).unwrap();
+        assert_eq!(installed["hooks"]["PreToolUse"], json!([
+            custom_match, {"matcher":"Bash","hooks":[custom_item, item]}
+        ]));
+        assert!(remove_json_hook(&path, claude, &target, false).unwrap());
+        let kept = read_json_object_or_empty(&path).unwrap();
+        assert_eq!(kept["hooks"]["PreToolUse"], json!([
+            custom_match, {"matcher":"Bash","hooks":[custom_item]}
+        ]));
+        let disabled = json!({"hooks":{"enabled":false}});
+        fs::write(&path, disabled.to_string()).unwrap();
+        assert_eq!(upsert_json_hook(&path, JsonHookKind::Zcode, &target, false).unwrap(), None);
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), disabled);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
