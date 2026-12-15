@@ -38,7 +38,18 @@ const WEB_CACHE_GC_TTL_SECS: u64 = 24 * 3600;
 const WEB_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const WEB_CACHE_GC_SCAN_CAP: usize = 4096;
 
-static WEB_CACHE_LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
+const WEB_CACHE_GC_INTERVAL_SECS: u64 = 300;
+const WEB_CACHE_GC_BURST_WRITES: u64 = 32;
+const WEB_CACHE_GC_STAMP: &str = ".gc-stamp";
+
+#[derive(Default)]
+struct DirectoryGc {
+    writes: u64,
+    last_scan_secs: u64,
+}
+
+type GcGates = HashMap<PathBuf, Arc<Mutex<DirectoryGc>>>;
+static WEB_CACHE_GC_GATES: OnceLock<Mutex<GcGates>> = OnceLock::new();
 
 struct MemCacheEntry {
     ts: u64,
@@ -1111,29 +1122,73 @@ fn refresh_cache_meta_only(
     insert_mem_cache(rt, key, now, rec.clone());
 }
 
-fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
-    // Fast in-process gate: at most one stamp check per 300s per process.
-    let last = WEB_CACHE_LAST_GC_SECS.load(Ordering::Relaxed);
-    if last != 0 && now_secs.saturating_sub(last) < 300 {
-        return;
+fn gc_stamp_is_recent(stamp: u64, now: u64) -> bool {
+    stamp != 0 && stamp <= now && now - stamp < WEB_CACHE_GC_INTERVAL_SECS
+}
+
+fn read_gc_stamp_secs(dir: &Path) -> u64 {
+    use std::io::Read;
+
+    let path = dir.join(WEB_CACHE_GC_STAMP);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32) {
+        return 0;
     }
-    // Cross-process gate: a stamp file in the cache dir records the last
-    // scan across processes, so one-shot CLI invocations do not rescan the
-    // whole cache dir on their first write. One stat per write (after the
-    // in-process gate expires); stamp races only delay eviction.
-    let stamp_path = cache_dir.join(".gc-stamp");
-    let stamp_secs = fs::symlink_metadata(&stamp_path)
+    let mut value = String::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(33).read_to_string(&mut value))
         .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if stamp_secs != 0 && now_secs.saturating_sub(stamp_secs) < 300 {
-        WEB_CACHE_LAST_GC_SECS.store(stamp_secs.min(now_unix_secs()), Ordering::Relaxed);
+        .filter(|&read| read <= 32)
+        .and_then(|_| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn gc_gate_for(dir: &Path) -> Arc<Mutex<DirectoryGc>> {
+    // Do not acquire a directory lock or access disk under the global map.
+    let mut gates = WEB_CACHE_GC_GATES.get_or_init(Mutex::default).lock();
+    if let Some(gate) = gates.get(dir) {
+        return Arc::clone(gate);
+    }
+    if gates.len() >= 64 {
+        let idle = gates.iter().find(|(_, gate)| Arc::strong_count(gate) == 1);
+        if let Some((path, _)) = idle {
+            let path = path.clone();
+            gates.remove(&path);
+        } else {
+            // All slots are in use. The cross-process stamp still applies.
+            return Arc::default();
+        }
+    }
+    Arc::clone(gates.entry(dir.to_path_buf()).or_default())
+}
+
+fn gc_gate_allows_scan(dir: &Path, now: u64) -> bool {
+    let shared = gc_gate_for(dir);
+    let mut gate = shared.lock();
+    let prior = gate.writes;
+    gate.writes = prior.wrapping_add(1);
+    // First write consults the stamp. With uninterrupted tracking the
+    // forced scans are writes 33, 65, ... (not 32, 64).
+    if prior == 0 || !prior.is_multiple_of(WEB_CACHE_GC_BURST_WRITES) {
+        if gc_stamp_is_recent(gate.last_scan_secs, now) {
+            return false;
+        }
+        let stamp = read_gc_stamp_secs(dir);
+        if gc_stamp_is_recent(stamp, now) {
+            gate.last_scan_secs = stamp;
+            return false;
+        }
+    }
+    gate.last_scan_secs = now;
+    let _ = atomic_fs::write_atomic_safe(
+        &dir.join(WEB_CACHE_GC_STAMP), now.to_string().as_bytes(), None, false,
+    );
+    true
+}
+
+fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
+    if !gc_gate_allows_scan(cache_dir, now_secs) {
         return;
     }
-    WEB_CACHE_LAST_GC_SECS.store(now_secs.min(now_unix_secs()), Ordering::Relaxed);
-    let _ = fs::write(&stamp_path, now_secs.to_string());
     gc_web_cache_with_limits(
         cache_dir,
         now_secs,
@@ -5127,6 +5182,30 @@ mod tests {
     }
 
     #[test]
+    fn independent_cache_dirs_force_checks_after_32_and_64_prior_writes() {
+        let root = std::env::temp_dir().join(format!("fastsh-gates-{}", std::process::id()));
+        let (a, b) = (root.join("reports"), root.join("guides"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let now = 1_900_000_000u64;
+        fs::write(a.join(WEB_CACHE_GC_STAMP), now.to_string()).unwrap();
+        fs::write(b.join(WEB_CACHE_GC_STAMP), (now + 1).to_string()).unwrap();
+        for write in 1..=65 {
+            assert_eq!(gc_gate_allows_scan(&a, now), matches!(write, 33 | 65));
+            if write == 12 {
+                assert!(gc_gate_allows_scan(&b, now));
+                assert_eq!(read_gc_stamp_secs(&b), now);
+            }
+        }
+        assert!(!gc_gate_allows_scan(&b, now + 299));
+        assert!(gc_gate_allows_scan(&b, now + 300));
+        assert_eq!(read_gc_stamp_secs(&b), now + 300);
+        assert!(gc_gate_allows_scan(&b, now - 1));
+        assert_eq!(read_gc_stamp_secs(&b), now - 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn gc_stamp_file_gates_the_scan_across_processes() {
         let dir = std::env::temp_dir().join(format!("fastsh_gc_stamp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -5136,9 +5215,9 @@ mod tests {
         fs::write(&orphan, b"orphan-without-meta").unwrap();
         let now = now_unix_secs();
 
-        // Fresh stamp (mtime ~= now): the scan is gated at now+120 even
+        // Fresh decimal timestamp gates other processes at now+120 even
         // though the orphan would be collectable (age > 60s, no meta).
-        fs::write(dir.join(".gc-stamp"), b"1").unwrap();
+        fs::write(dir.join(WEB_CACHE_GC_STAMP), now.to_string()).unwrap();
         maybe_gc_web_cache(&dir, now + 120, None);
         assert!(orphan.exists(), "fresh stamp must gate the scan");
 
