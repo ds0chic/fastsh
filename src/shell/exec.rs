@@ -1057,7 +1057,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 
 /// Process-level availability for standalone command suggestions.
 pub(crate) fn is_builtin_enabled(name: &str) -> bool {
-    lookup_builtin(name).is_some_and(|spec| !is_builtin_opted_out_env(spec, None))
+    lookup_builtin(name).is_some_and(|spec| !is_builtin_opted_out_env(spec, None, false))
 }
 
 pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
@@ -1097,11 +1097,14 @@ pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str)
         .map(|(_, v)| v)
 }
 
+/// A rooted command always keeps its registered built-in. This policy does
+/// not restrict unrelated external commands, or change standalone suggestions.
 fn is_builtin_opted_out_env(
     spec: &BuiltinSpec,
     env: Option<&HashMap<OsString, OsString>>,
+    rooted: bool,
 ) -> bool {
-    if spec.control_flow {
+    if rooted || spec.control_flow {
         return false;
     }
     let val_opt = match env {
@@ -1111,8 +1114,8 @@ fn is_builtin_opted_out_env(
     val_opt.is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
 }
 
-fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState) -> bool {
-    if spec.control_flow {
+fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState, rooted: bool) -> bool {
+    if rooted || spec.control_flow {
         return false;
     }
     state
@@ -1255,7 +1258,7 @@ fn resolve_safe_external_fallback(
 impl ShellCommand for OptOutBuiltinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.record_fallback_from_env(context.state.env_vars());
-        if is_builtin_opted_out_state(self.spec, &context.state) {
+        if is_builtin_opted_out_state(self.spec, &context.state, self.ctx.root.is_some()) {
             ExternalWinCommand {
                 command_name: self.spec.name.to_string(),
                 ctx: self.ctx.clone(),
@@ -4855,12 +4858,13 @@ fn eligible_direct_builtin(
     name: &str,
     args: &[String],
     instant_only: bool,
+    rooted: bool,
 ) -> bool {
     spec.direct_tier != DirectTier::None
         && (!instant_only || spec.direct_tier == DirectTier::Instant)
         && !(spec.case_sensitive_deno && name != spec.name)
         && !(spec.name == "pwd" && args.iter().any(|a| a.starts_with('-')))
-        && !is_builtin_opted_out_env(spec, None)
+        && !is_builtin_opted_out_env(spec, None, rooted)
 }
 
 struct DirectRun<'a> {
@@ -4893,7 +4897,7 @@ impl DirectRun<'_> {
     ) -> anyhow::Result<Option<RunOutput>> {
         let lower = name.to_ascii_lowercase();
         let builtin = if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-            if !eligible_direct_builtin(spec, &name, &args, instant_only) {
+            if !eligible_direct_builtin(spec, &name, &args, instant_only, self.root.is_some()) {
                 return Ok(None);
             }
             let Some(dispatch) = spec.direct_dispatch else {
@@ -5566,7 +5570,7 @@ pub(crate) fn dispatch_subcommand(
     let lower = cmd_name.to_ascii_lowercase();
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if !is_builtin_opted_out_env(spec, Some(env)) {
+        if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             if is_unsupported_flag_fallback_allowed(&lower, ctx)
                 && check_unsupported_flag_for_fallback(&lower, args).is_some()
             {
@@ -5912,11 +5916,21 @@ mod tests {
     }
 
     #[test]
+    fn rooted_dispatch_keeps_registered_builtins() {
+        let spec = lookup_builtin("cat").unwrap();
+        for choice in ["cat", "grep,cat", "*"] {
+            let env = HashMap::from([(OsString::from("FASTSH_NO_BUILTIN"), OsString::from(choice))]);
+            assert!(!is_builtin_opted_out_env(spec, Some(&env), true));
+            assert!(is_builtin_opted_out_env(spec, Some(&env), false));
+        }
+    }
+
+    #[test]
     fn trivial_gate_accepts_plain_instant_tokens() {
         for cmd in ["true", "basename in.txt", "echo hi", "pwd", ":", "basename\tin.txt"] {
             let (name, args) = trivial_micro_command(cmd).unwrap_or_else(|| panic!("{cmd}"));
             let spec = lookup_builtin(&name).unwrap();
-            assert!(eligible_direct_builtin(spec, &name, &args, true), "{cmd}");
+            assert!(eligible_direct_builtin(spec, &name, &args, true, false), "{cmd}");
         }
     }
 
@@ -5937,7 +5951,7 @@ mod tests {
         ] {
             if let Some((name, args)) = trivial_micro_command(cmd) {
                 let eligible = lookup_builtin(&name)
-                    .is_some_and(|spec| eligible_direct_builtin(spec, &name, &args, true));
+                    .is_some_and(|spec| eligible_direct_builtin(spec, &name, &args, true, false));
                 assert!(!eligible, "{cmd}");
             }
         }
