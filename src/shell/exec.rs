@@ -2484,10 +2484,11 @@ async fn open_output_redirect_async(
     is_append: bool,
     root: Option<PathBuf>,
 ) -> Result<(ShellPipeWriter, Option<(PathBuf, bool)>), String> {
-    if raw_path == "/dev/null" || (cfg!(windows) && raw_path.eq_ignore_ascii_case("NUL")) {
+    if super::fence::is_null_device(&raw_path) {
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
+        super::preprocess::check_output_redirect_target_safe(&raw_path)?;
         let norm = normalize_windows_path(&raw_path);
         let resolved = if norm.is_absolute() {
             norm
@@ -6097,6 +6098,16 @@ mod tests {
         assert!(set.contains(&Path::new("child").join("two.txt").into_os_string()));
         assert_eq!(set.contains(&OsString::from("other.TXT")), cfg!(windows));
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn redirect_targets_use_native_path_rules() {
+        use crate::shell::preprocess::check_output_redirect_target_safe as check;
+        for name in ["report.txt", "中文 数据/ready.txt", "/dev/null", "NUL"] {
+            assert!(check(name).is_ok(), "{name}");
+        }
+        assert_eq!(check("summary.").is_ok(), cfg!(unix));
+        assert_eq!(check("meeting:notes").is_ok(), cfg!(unix));
     }
 
     #[test]

@@ -11,7 +11,8 @@ use crate::args::{ArgType, FlagSpec, ParseOptions, PosixArgParser};
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
-    normalize_windows_path, resolve_arg_path, PathAccess,
+    is_null_device, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
+    resolve_arg_path, validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 use super::search::{GREP_FLAGS, RG_FLAGS};
@@ -4786,7 +4787,7 @@ pub(super) struct AstWalkInfo {
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
+        if raw.is_empty() || is_null_device(&raw) {
             return;
         }
         let p = normalize_windows_path(&raw);
@@ -4817,12 +4818,38 @@ fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWal
     }
 }
 
+/// Validate user-provided Win32 components at both parse and open time.
+/// Unix names are kept verbatim. The caller handles null streams separately.
+pub(super) fn check_output_redirect_target_safe(raw: &str) -> Result<(), String> {
+    if !cfg!(windows) || raw.is_empty() || is_null_device(raw) {
+        return Ok(());
+    }
+    if let Some(bad) = raw_win32_trailing_dot_or_space_segment(raw) {
+        return Err(format!("redirect: invalid Win32 path component '{bad}'"));
+    }
+    validate_safe_write_path_components(&normalize_windows_path(raw), false)
+        .map_err(|e| format!("redirect: {raw}: {e}"))
+}
+
+fn check_output_redirect_word_safe(w: &parser::Word) -> Result<(), String> {
+    if let Some(raw) = literal_word_text(w) {
+        check_output_redirect_target_safe(&raw)?;
+    }
+    Ok(())
+}
+
 fn check_redirect_within_root(
     redirect: &Option<parser::Redirect>,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
 ) -> Result<(), String> {
-    let (Some(redir), Some(r)) = (redirect.as_ref(), root) else {
+    let Some(redir) = redirect.as_ref() else {
+        return Ok(());
+    };
+    if let (parser::RedirectOp::Output(_), IoFile::Word(w)) = (&redir.op, &redir.io_file) {
+        check_output_redirect_word_safe(w)?;
+    }
+    let Some(r) = root else {
         return Ok(());
     };
     match &redir.io_file {
@@ -4857,7 +4884,7 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     }
-    if (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
+    if is_null_device(&raw) {
         return Ok(());
     }
     let p = normalize_windows_path(&raw);
@@ -5287,7 +5314,7 @@ fn check_export_pwd_under_root(
 }
 
 fn multiredir_target_openable(raw: &str, is_input: bool, sim_cwd: Option<&Path>) -> bool {
-    if (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
+    if is_null_device(raw) {
         return true;
     }
     let p = normalize_windows_path(raw);
@@ -5326,6 +5353,9 @@ fn collect_multiredir_inner(
     };
     for spec in &specs {
         if let Some(ref w) = spec.target {
+            if matches!(spec.op, MultiRedirOp::Output { .. }) {
+                check_output_redirect_word_safe(w)?;
+            }
             check_redirect_word_within_root(w, info.sim_cwd.as_deref(), root)?;
             collect_word_subcommands(w, cwd, root, table, info)?;
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
@@ -5710,13 +5740,8 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
             return true;
         }
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
-            let is_null = match w.parts().as_slice() {
-                [parser::WordPart::Text(s)] => {
-                    s == "/dev/null" || (cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
-                }
-                _ => false,
-            };
-            return !is_null;
+            // Open every output ourselves, including explicit null sinks.
+            return true;
         }
     }
     false

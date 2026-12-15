@@ -14,6 +14,16 @@ pub(crate) enum PathAccess {
     Unlink,
 }
 
+/// Only stream consumers and explicit output sinks use this classification.
+/// It does not authorize filesystem mutation or change path resolution.
+pub(crate) fn is_null_device(raw: &str) -> bool {
+    raw == "/dev/null"
+        || (cfg!(windows)
+            && (raw.eq_ignore_ascii_case("NUL")
+                || raw.eq_ignore_ascii_case(r"\\.\NUL")
+                || raw.eq_ignore_ascii_case(r"\\?\NUL")))
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
