@@ -51,6 +51,17 @@ enum SessionLaunch {
     CmdRaw(String),
 }
 
+const MAX_OUTPUT_CONSUMERS: usize = 64;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum CloseReason {
+    #[default]
+    Open,
+    Killed,
+    Reaped,
+}
+
+#[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
     base_offset: u64,
@@ -59,9 +70,95 @@ struct SessionOutputState {
     stdout_eof: bool,
     stderr_eof: bool,
     generation: u64,
+    consumers: VecDeque<u64>,
+    next_ticket: u64,
+    closed: CloseReason,
+}
+
+type SharedOutput = Arc<(Mutex<SessionOutputState>, Condvar)>;
+
+/// Only the front ticket may scan or drain output. Input-only writes take
+/// no ticket: they can wake a reader that is waiting for the child.
+struct ConsumerTurn {
+    shared: SharedOutput,
+    ticket: u64,
+}
+
+impl ConsumerTurn {
+    fn reserve(shared: &SharedOutput, state: &mut SessionOutputState) -> Self {
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.consumers.push_back(ticket);
+        Self { shared: shared.clone(), ticket }
+    }
+
+    fn acquire(
+        shared: &SharedOutput,
+        deadline: Instant,
+        once: bool,
+        writing: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        let (lock, cv) = &**shared;
+        let busy = || if writing {
+            "session output is busy; input not sent".to_string()
+        } else {
+            "session output is busy; nothing consumed".to_string()
+        };
+        let mut state = lock_unpoisoned(lock);
+        check_session_cancel(cancel)?;
+        if state.consumers.len() >= MAX_OUTPUT_CONSUMERS {
+            return Err(busy());
+        }
+        let turn = Self::reserve(shared, &mut state);
+        loop {
+            let now = Instant::now();
+            let error = if is_cancelled(cancel) {
+                SESSION_CANCELLED.to_string()
+            } else if state.killed() {
+                "session was killed".to_string()
+            } else if writing && state.closed == CloseReason::Reaped {
+                "session exited; input not sent".to_string()
+            } else if !once && now >= deadline {
+                busy()
+            } else if state.consumers.front() == Some(&turn.ticket) {
+                return Ok(turn);
+            } else if once {
+                busy()
+            } else {
+                let remaining = deadline.saturating_duration_since(now);
+                let step = if cancel.is_some() {
+                    remaining.min(Duration::from_millis(10))
+                } else {
+                    remaining
+                };
+                (state, _) = wait_timeout_unpoisoned(cv, state, step);
+                continue;
+            };
+            // Drop the state lock before the ticket guard takes it to unlink.
+            drop(state);
+            return Err(error);
+        }
+    }
+}
+
+impl Drop for ConsumerTurn {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(&self.shared.0);
+        if let Some(index) = state.consumers.iter().position(|&ticket| ticket == self.ticket) {
+            state.consumers.remove(index);
+            if index == 0 {
+                self.shared.1.notify_all();
+            }
+        }
+    }
 }
 
 impl SessionOutputState {
+    fn killed(&self) -> bool {
+        self.closed == CloseReason::Killed
+    }
+
     fn is_fully_finished(&self) -> bool {
         self.exited && self.stdout_eof && self.stderr_eof
     }
@@ -227,7 +324,26 @@ impl Default for SessionManager {
     }
 }
 
+fn mark_closed(shared: &SharedOutput, reason: CloseReason) {
+    let mut state = lock_unpoisoned(&shared.0);
+    if state.closed == CloseReason::Open {
+        state.closed = reason;
+    }
+    shared.1.notify_all();
+}
+
+fn interrupted(shared: &SharedOutput) -> &'static str {
+    if lock_unpoisoned(&shared.0).killed() {
+        "session was killed"
+    } else {
+        SESSION_CANCELLED
+    }
+}
+
 fn shutdown_session(mut sess: Session) {
+    // A natural exit removed for capacity keeps its final output available
+    // to existing readers. Only explicit termination reserves the tail.
+    mark_closed(&sess.shared, CloseReason::Killed);
     // Stop the child before locking stdin so a writer blocked on a full pipe can finish.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
@@ -303,6 +419,7 @@ impl SessionManager {
         let mut reaped = Vec::with_capacity(exited_ids.len());
         for id in exited_ids {
             if let Some(sess) = guard.remove(&id) {
+                mark_closed(&sess.shared, CloseReason::Reaped);
                 reaped.push(sess);
             }
         }
@@ -471,7 +588,7 @@ impl SessionManager {
                 exit_code: None,
                 stdout_eof: false,
                 stderr_eof: false,
-                generation: 0,
+                ..Default::default()
             }),
             Condvar::new(),
         ));
@@ -567,7 +684,11 @@ impl SessionManager {
             pump_thread: Some(pump_thread),
         };
 
-        // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
+        // Reserve before publishing: a simultaneous poll cannot consume the
+        // banner while start is waiting. There are no other consumers yet.
+        let _turn = ConsumerTurn::reserve(&shared, &mut lock_unpoisoned(&shared.0));
+
+        // Register session before waiting so list/drop/capacity checks see it.
         let mut reaped_for_cap = Vec::new();
         let rejected_session: Option<Session> = {
             let mut guard = lock_unpoisoned(&self.sessions);
@@ -600,11 +721,10 @@ impl SessionManager {
             wait_until_output_or_exit(&shared, cap_ms, cancel)
         };
         // A cancelled start must not leave a process whose id the caller never received.
-        let Some((initial_output, exited, exit_code, matched)) =
-            waited.filter(|_| !is_cancelled(cancel))
-        else {
+        let Some((initial_output, exited, exit_code, matched)) = waited else {
+            let reason = interrupted(&shared);
             let _ = self.kill(&id);
-            return Err(SESSION_CANCELLED.into());
+            return Err(reason.into());
         };
 
         let ms = t0.elapsed().as_millis();
@@ -679,14 +799,19 @@ impl SessionManager {
             sess.shared.clone()
         };
 
-        let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
+        let cap_ms = if wait_spec.is_some() {
+            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
         } else {
-            let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap, cancel)
+            wait_ms.or(timeout_ms).unwrap_or(0).min(10_000)
+        };
+        let deadline = t0 + Duration::from_millis(cap_ms);
+        let _turn = ConsumerTurn::acquire(&shared, deadline, cap_ms == 0, false, cancel)?;
+        let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
+            wait_for_session_condition_until(&shared, spec, deadline, None, cancel)
+        } else {
+            wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
         }
-        .ok_or(SESSION_CANCELLED)?;
+        .ok_or_else(|| interrupted(&shared))?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -770,9 +895,18 @@ impl SessionManager {
         };
         let deadline = wait_cap.map(|ms| t0 + Duration::from_millis(ms));
         let once = wait_cap == Some(0);
+        let _turn = deadline
+            .map(|end| ConsumerTurn::acquire(&shared, end, once, true, cancel))
+            .transpose()?;
         let start_cursor = {
             let stdin_guard = match deadline {
                 Some(deadline) => lock_stdin_until(&stdin_arc, deadline, once, cancel)?,
+                None if cancel.is_some() => loop {
+                    check_session_cancel(cancel)?;
+                    if let Some(guard) = stdin_arc.try_lock_for(Duration::from_millis(10)) {
+                        break guard;
+                    }
+                },
                 None => stdin_arc.lock(),
             };
             let stdin_h = stdin_guard
@@ -780,7 +914,13 @@ impl SessionManager {
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
             // Capture the cursor under the stdin lock. After admission to the
             // native write, timeout/cancellation can no longer say "input not sent".
-            let cursor = lock_unpoisoned(&shared.0).end_offset();
+            let cursor = {
+                let state = lock_unpoisoned(&shared.0);
+                if state.closed != CloseReason::Open || state.exited {
+                    return Err(format!("session '{id}' is closed; input not sent"));
+                }
+                state.end_offset()
+            };
             check_session_cancel(cancel)?;
             if !once && deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(STDIN_NOT_SENT.into());
@@ -803,7 +943,7 @@ impl SessionManager {
         } else {
             wait_for_output_until(lock_unpoisoned(&shared.0), &shared.1, deadline, cancel)
         }
-        .ok_or(SESSION_CANCELLED)?;
+        .ok_or_else(|| format!("{} after input was sent", interrupted(&shared)))?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -834,9 +974,9 @@ impl SessionManager {
         let t0 = Instant::now();
         let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
-            guard
-                .remove(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?
+            let removed = guard.remove(id).ok_or_else(|| format!("unknown session '{id}'"))?;
+            mark_closed(&removed.shared, CloseReason::Killed);
+            removed
         };
 
         let pid = sess.pid;
@@ -973,14 +1113,14 @@ fn check_session_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
     Ok(())
 }
 
-/// None means cancelled. Decide under the output lock before consuming anything;
+/// None means cancelled or killed. Decide under the output lock before consuming anything;
 /// rechecking after the drain could discard output that the caller never receives.
 fn finish_wait(
     mut guard: MutexGuard<'_, SessionOutputState>,
     cancel: Option<&AtomicBool>,
     matched: bool,
 ) -> Option<(String, bool, Option<i32>, bool)> {
-    if is_cancelled(cancel) {
+    if guard.killed() || is_cancelled(cancel) {
         return None;
     }
     Some((guard.drain_string(), guard.exited, guard.exit_code, matched))
@@ -991,9 +1131,9 @@ fn drain_eof_grace<'a>(
     cvar: &Condvar,
     cancel: Option<&AtomicBool>,
 ) -> std::sync::MutexGuard<'a, SessionOutputState> {
-    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+    if guard.exited && !guard.killed() && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
         let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-        while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+        while !(guard.stdout_eof && guard.stderr_eof) && !guard.killed() && !is_cancelled(cancel) {
             let now = Instant::now();
             if now >= drain_dl {
                 break;
@@ -1025,7 +1165,7 @@ fn wait_for_output_until(
     deadline: Instant,
     cancel: Option<&AtomicBool>,
 ) -> Option<(String, bool, Option<i32>, bool)> {
-    while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
+    while guard.buf.is_empty() && !guard.is_fully_finished() && !guard.killed() && !is_cancelled(cancel) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -1074,7 +1214,7 @@ fn wait_for_session_condition_until(
                 // cannot match a pre-existing or external listener.
                 {
                     let guard = lock_unpoisoned(lock);
-                    if guard.exited {
+                    if guard.exited || guard.killed() {
                         break;
                     }
                 }
@@ -1086,7 +1226,10 @@ fn wait_for_session_condition_until(
                 let v4_ok = TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok();
                 let v6_ok = if !v4_ok && !is_cancelled(cancel) {
                     let rem_v6 = deadline.saturating_duration_since(Instant::now());
-                    let exited = lock_unpoisoned(lock).exited;
+                    let exited = {
+                        let state = lock_unpoisoned(lock);
+                        state.exited || state.killed()
+                    };
                     if exited || rem_v6.is_zero() {
                         false
                     } else {
@@ -1098,7 +1241,7 @@ fn wait_for_session_condition_until(
                 };
                 if v4_ok || v6_ok {
                     let guard = lock_unpoisoned(lock);
-                    if !guard.exited {
+                    if !guard.exited && !guard.killed() {
                         connected = true;
                     }
                     break;
@@ -1109,7 +1252,7 @@ fn wait_for_session_condition_until(
                 }
                 let next_probe = (now + Duration::from_millis(25)).min(deadline);
                 let mut guard = lock_unpoisoned(lock);
-                while !guard.exited && !is_cancelled(cancel) {
+                while !guard.exited && !guard.killed() && !is_cancelled(cancel) {
                     let cur = Instant::now();
                     if cur >= next_probe {
                         break;
@@ -1121,7 +1264,7 @@ fn wait_for_session_condition_until(
                         break;
                     }
                 }
-                if guard.exited || is_cancelled(cancel) || Instant::now() >= deadline {
+                if guard.exited || guard.killed() || is_cancelled(cancel) || Instant::now() >= deadline {
                     break;
                 }
             }
@@ -1137,7 +1280,7 @@ fn wait_for_session_condition_until(
             let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
-                if is_cancelled(cancel) {
+                if guard.killed() || is_cancelled(cancel) {
                     matched = false;
                     break;
                 }
@@ -1872,6 +2015,80 @@ mod tests {
     }
 
     #[test]
+    fn consumer_waits_share_one_deadline_and_release_queue_slots() {
+        let shared = SharedOutput::default();
+        let initial = ConsumerTurn::reserve(&shared, &mut lock_unpoisoned(&shared.0));
+        lock_unpoisoned(&shared.0).push_bytes(b"banner");
+        for writing in [false, true] {
+            let err = ConsumerTurn::acquire(&shared, Instant::now(), true, writing, None)
+                .err().unwrap();
+            assert!(err.contains(if writing { "input not sent" } else { "nothing consumed" }));
+            assert_eq!(lock_unpoisoned(&shared.0).consumers.len(), 1);
+        }
+        // Different sessions remain independent.
+        let other = SharedOutput::default();
+        let _other = ConsumerTurn::acquire(&other, Instant::now(), true, false, None).unwrap();
+        drop(initial);
+        assert!(ConsumerTurn::acquire(&shared, Instant::now(), false, false, None).is_err());
+        let _turn = ConsumerTurn::acquire(&shared, Instant::now(), true, false, None).unwrap();
+        assert_eq!(wait_until_output_or_exit(&shared, 0, None).unwrap().0, "banner");
+        assert!(wait_until_output_or_exit(&shared, 0, None).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn consumer_fifo_is_bounded_and_releases_cancelled_tickets() {
+        let shared = SharedOutput::default();
+        let mut held: VecDeque<_> = (0..MAX_OUTPUT_CONSUMERS)
+            .map(|_| ConsumerTurn::reserve(&shared, &mut lock_unpoisoned(&shared.0)))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(ConsumerTurn::acquire(&shared, deadline, false, false, None).is_err());
+        drop(held.remove(1));
+        let cancelled = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let next = scope.spawn(|| ConsumerTurn::acquire(
+                &shared, deadline, false, false, Some(&cancelled),
+            ));
+            while lock_unpoisoned(&shared.0).consumers.len() != MAX_OUTPUT_CONSUMERS {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            cancelled.store(true, Ordering::Release);
+            assert_eq!(next.join().unwrap().err().as_deref(), Some(SESSION_CANCELLED));
+        });
+        drop(held.pop_front());
+        assert_eq!(lock_unpoisoned(&shared.0).consumers.front().copied(), Some(2));
+        drop(held);
+        assert!(lock_unpoisoned(&shared.0).consumers.is_empty());
+    }
+
+    #[test]
+    fn explicit_kill_reserves_tail_but_reap_preserves_reader() {
+        for reason in [CloseReason::Killed, CloseReason::Reaped] {
+            let shared = SharedOutput::default();
+            {
+                let mut state = lock_unpoisoned(&shared.0);
+                state.push_bytes(b"done");
+                state.exited = true;
+                state.stdout_eof = true;
+                state.stderr_eof = true;
+                state.exit_code = Some(0);
+            }
+            mark_closed(&shared, reason);
+            let spec = parse_wait_for("done").unwrap();
+            let result = wait_for_session_condition(&shared, &spec, 100, None, None);
+            if reason == CloseReason::Killed {
+                assert!(result.is_none());
+                assert_eq!(lock_unpoisoned(&shared.0).drain_string(), "done");
+                assert!(wait_for_session_condition(&shared, &WaitForSpec::Port(1), 100, None, None).is_none());
+            } else {
+                assert_eq!(result.unwrap(), ("done".into(), true, Some(0), true));
+                assert!(wait_until_output_or_exit(&shared, 0, None).unwrap().0.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn session_waited_write_can_expire_before_sending_input() {
         let mgr = SessionManager::new();
         let started = mgr.start_with_root_opts(REPL, None, None, None, Some(50)).unwrap();
@@ -2154,7 +2371,7 @@ mod tests {
             exit_code: None,
             stdout_eof: false,
             stderr_eof: false,
-            generation: 0,
+            ..Default::default()
         };
 
         // Mix 2-byte (`é`), 3-byte (`漢`), 4-byte (`🚀`), and ASCII across tiny ring cap.
@@ -2199,7 +2416,7 @@ mod tests {
             exit_code: None,
             stdout_eof: false,
             stderr_eof: false,
-            generation: 0,
+            ..Default::default()
         };
 
         // 1. Push 256 KB of noise in 1 KB chunks; incremental window stays bounded O(1) per chunk.
@@ -2230,7 +2447,7 @@ mod tests {
                 exit_code: None,
                 stdout_eof: false,
                 stderr_eof: false,
-                generation: 0,
+                ..Default::default()
             }),
             Condvar::new(),
         ));
@@ -2329,7 +2546,7 @@ mod tests {
                 exit_code: None,
                 stdout_eof: false,
                 stderr_eof: false,
-                generation: 0,
+                ..Default::default()
             }),
             Condvar::new(),
         ));
