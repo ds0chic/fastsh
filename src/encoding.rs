@@ -408,6 +408,7 @@ fn decode_utf16_bom_body(body: &[u8], enc: &'static Encoding) -> Option<String> 
         src = &src[read..];
         match res {
             encoding_rs::DecoderResult::InputEmpty => break,
+            encoding_rs::DecoderResult::OutputFull if read == 0 => return None,
             encoding_rs::DecoderResult::OutputFull => continue,
             encoding_rs::DecoderResult::Malformed(_, _) => return None,
         }
@@ -875,7 +876,7 @@ fn is_valid_utf8_prefix(bytes: &[u8], complete: bool) -> bool {
     }
 }
 
-fn is_utf16_encoding(enc: &'static Encoding) -> bool {
+pub(crate) fn is_utf16_encoding(enc: &'static Encoding) -> bool {
     enc == UTF_16LE || enc == UTF_16BE
 }
 
