@@ -159,6 +159,10 @@ impl SessionOutputState {
         self.closed == CloseReason::Killed
     }
 
+    fn reap_priority(&self) -> Option<(bool, bool)> {
+        self.exited.then_some((self.is_fully_finished(), self.consumers.is_empty()))
+    }
+
     fn is_fully_finished(&self) -> bool {
         self.exited && self.stdout_eof && self.stderr_eof
     }
@@ -340,10 +344,21 @@ fn interrupted(shared: &SharedOutput) -> &'static str {
     }
 }
 
+// Called after removing the session from the global table. A child can exit
+// while either pipe still has buffered output to deliver. Give the pump one
+// bounded grace period before signalling abort; never drain a reader's bytes.
+fn prepare_shutdown(shared: &SharedOutput) {
+    let mut state = lock_unpoisoned(&shared.0);
+    if state.closed == CloseReason::Reaped {
+        drop(drain_eof_grace(state, &shared.1, None));
+    } else {
+        state.closed = CloseReason::Killed;
+        shared.1.notify_all();
+    }
+}
+
 fn shutdown_session(mut sess: Session) {
-    // A natural exit removed for capacity keeps its final output available
-    // to existing readers. Only explicit termination reserves the tail.
-    mark_closed(&sess.shared, CloseReason::Killed);
+    prepare_shutdown(&sess.shared);
     // Stop the child before locking stdin so a writer blocked on a full pipe can finish.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
@@ -403,51 +418,30 @@ impl SessionManager {
         Ok(WaitForSpec::Regex(matcher))
     }
 
-    fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
-        let exited_ids: Vec<String> = guard
-            .iter()
-            .filter_map(|(id, sess)| {
-                let (lock, _) = &*sess.shared;
-                let st = lock_unpoisoned(lock);
-                if st.exited {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut reaped = Vec::with_capacity(exited_ids.len());
-        for id in exited_ids {
-            if let Some(sess) = guard.remove(&id) {
-                mark_closed(&sess.shared, CloseReason::Reaped);
-                reaped.push(sess);
-            }
-        }
-        reaped
+    fn reap_for_slot(guard: &mut HashMap<String, Session>) -> Option<Session> {
+        // We need one slot, not every exited session's unread tail. Prefer
+        // complete streams, then sessions with no waiting consumers.
+        let id = guard.iter().filter_map(|(id, session)| {
+            let state = lock_unpoisoned(&session.shared.0);
+            state.reap_priority().map(|priority| (priority, id))
+        }).max_by_key(|(priority, _)| *priority)?.1.clone();
+        let session = guard.remove(&id)?;
+        mark_closed(&session.shared, CloseReason::Reaped);
+        Some(session)
     }
 
     fn ensure_capacity_before_spawn(&self) -> Result<(), String> {
-        let reaped = {
+        let session = {
             let mut guard = lock_unpoisoned(&self.sessions);
             if guard.len() < self.max_sessions {
                 return Ok(());
             }
-            let reaped = Self::reap_exited_locked(&mut guard);
-            if guard.len() >= self.max_sessions {
-                drop(guard);
-                for sess in reaped {
-                    shutdown_session(sess);
-                }
-                return Err(format!(
-                    "maximum active sessions ({}) reached; kill or wait for an existing session first",
-                    self.max_sessions
-                ));
-            }
-            reaped
+            Self::reap_for_slot(&mut guard).ok_or_else(|| format!(
+                "maximum active sessions ({}) reached; kill or wait for an existing session first",
+                self.max_sessions
+            ))?
         };
-        for sess in reaped {
-            shutdown_session(sess);
-        }
+        shutdown_session(session);
         Ok(())
     }
 
@@ -689,11 +683,11 @@ impl SessionManager {
         let _turn = ConsumerTurn::reserve(&shared, &mut lock_unpoisoned(&shared.0));
 
         // Register session before waiting so list/drop/capacity checks see it.
-        let mut reaped_for_cap = Vec::new();
+        let mut reaped_for_cap = None;
         let rejected_session: Option<Session> = {
             let mut guard = lock_unpoisoned(&self.sessions);
             if guard.len() >= self.max_sessions {
-                reaped_for_cap = Self::reap_exited_locked(&mut guard);
+                reaped_for_cap = Self::reap_for_slot(&mut guard);
             }
             if guard.len() >= self.max_sessions {
                 Some(session)
@@ -702,7 +696,7 @@ impl SessionManager {
                 None
             }
         };
-        for old_sess in reaped_for_cap {
+        if let Some(old_sess) = reaped_for_cap {
             shutdown_session(old_sess);
         }
         if let Some(rejected) = rejected_session {
@@ -2060,6 +2054,33 @@ mod tests {
         assert_eq!(lock_unpoisoned(&shared.0).consumers.front().copied(), Some(2));
         drop(held);
         assert!(lock_unpoisoned(&shared.0).consumers.is_empty());
+    }
+
+    #[test]
+    fn reaping_prefers_both_eofs_and_preserves_pending_tail() {
+        let shared = SharedOutput::default();
+        let mut state = lock_unpoisoned(&shared.0);
+        assert!(state.reap_priority().is_none());
+        state.exited = true;
+        state.stdout_eof = true;
+        state.closed = CloseReason::Reaped;
+        let pending = state.reap_priority();
+        state.push_bytes(b"ready ");
+        drop(state);
+        thread::scope(|scope| {
+            let pump = scope.spawn(|| {
+                let mut state = lock_unpoisoned(&shared.0);
+                state.push_bytes(b"done");
+                state.stderr_eof = true;
+                shared.1.notify_all();
+            });
+            prepare_shutdown(&shared);
+            pump.join().unwrap();
+        });
+        let mut state = lock_unpoisoned(&shared.0);
+        assert!(state.reap_priority() > pending);
+        assert!(!state.killed());
+        assert_eq!(state.drain_string(), "ready done");
     }
 
     #[test]
