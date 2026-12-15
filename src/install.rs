@@ -2126,11 +2126,12 @@ pub fn run_install_filtered(
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
                         match upsert_json_hook(path, *kind, &config_exe, dry_run) {
-                            Ok(None) => out.push_str(&format!(
+                            Ok(HookUpdate::Unchanged) => out.push_str(&format!("  - unchanged {}\n", path.display())),
+                            Ok(HookUpdate::Skipped) => out.push_str(&format!(
                                 "  - skipped {} (user-owned or disabled hooks)\n", path.display()
                             )),
-                            Ok(Some(_)) if dry_run => out.push_str(&format!("  ✔ would update {}\n", path.display())),
-                            Ok(Some(bak)) => {
+                            Ok(HookUpdate::Updated(_)) if dry_run => out.push_str(&format!("  ✔ would update {}\n", path.display())),
+                            Ok(HookUpdate::Updated(bak)) => {
                                 let note = if bak { " (backup saved)" } else { "" };
                                 out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
                             }
@@ -2428,7 +2429,15 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets, true)
         .into_iter()
         .filter(|h| match h {
-            HookTarget::Json { path, kind, .. } => remove_json_hook(path, *kind, &hook_exe, true).unwrap_or(false),
+            HookTarget::Json { path, kind, .. } => match remove_json_hook(path, *kind, &hook_exe, true) {
+                Ok(managed) => managed,
+                Err(e) => {
+                    let warn = format!("{}: hook preflight failed; file preserved: {e}", path.display());
+                    out.push_str(&format!("  ⚠ {warn}\n"));
+                    warnings.push(warn);
+                    false
+                }
+            },
             HookTarget::Standalone {
                 path,
                 marker,
@@ -3694,15 +3703,20 @@ fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, Str
 }
 
 fn read_json_object_or_empty(path: &Path) -> Result<Value, String> {
-    if !path.is_file() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Object(Map::new())),
+        Err(e) => return Err(format!("read error: {e}")),
+    };
     let trimmed = strip_bom(&raw).trim();
     if trimmed.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    parse_json_str(trimmed)
+    let value = parse_json_str(trimmed)?;
+    if !value.is_object() {
+        return Err("top-level JSON value must be an object".into());
+    }
+    Ok(value)
 }
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
@@ -3853,18 +3867,26 @@ fn reconcile_json_hooks(
     found
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum HookUpdate {
+    Skipped,
+    Unchanged,
+    Updated(bool),
+}
+
 fn upsert_json_hook(
     path: &Path,
     kind: JsonHookKind,
     target_exe: &Path,
     dry_run: bool,
-) -> Result<Option<bool>, String> {
-    let mut root_val = read_json_object_or_empty(path)?;
+) -> Result<HookUpdate, String> {
+    let previous = read_json_object_or_empty(path)?;
+    let mut root_val = previous.clone();
     if kind == JsonHookKind::Antigravity {
         let root = root_val.as_object_mut()
             .ok_or_else(|| "top-level hooks JSON value must be an object".to_string())?;
         if root.get("fastsh-enforce").is_some_and(|slot| !managed_antigravity_slot(slot, target_exe)) {
-            return Ok(None);
+            return Ok(HookUpdate::Skipped);
         }
         root.insert("fastsh-enforce".to_string(),
             antigravity_hook_slot(&antigravity_hook_command(target_exe)));
@@ -3872,7 +3894,7 @@ fn upsert_json_hook(
         let parent = if kind == JsonHookKind::Zcode {
             let hooks = json_ensure_obj_path(&mut root_val, &["hooks"])?;
             if hooks.get("enabled").is_some_and(|value| value.as_bool() != Some(true)) {
-                return Ok(None);
+                return Ok(HookUpdate::Skipped);
             }
             hooks.entry("enabled").or_insert(Value::Bool(true));
             json_ensure_obj_path(&mut root_val, &["hooks", "events"])?
@@ -3883,10 +3905,13 @@ fn upsert_json_hook(
             .as_array_mut().ok_or_else(|| "`PreToolUse` must be a JSON array".to_string())?;
         reconcile_json_hooks(groups, kind, target_exe, true);
     }
-    if dry_run {
-        Ok(Some(false))
+    if previous == root_val {
+        // Preserve the user's exact JSONC, formatting and backup history.
+        Ok(HookUpdate::Unchanged)
+    } else if dry_run {
+        Ok(HookUpdate::Updated(false))
     } else {
-        write_json_pretty(path, &root_val).map(Some)
+        write_json_pretty(path, &root_val).map(HookUpdate::Updated)
     }
 }
 
@@ -5587,6 +5612,31 @@ mod tests {
     }
 
     #[test]
+    fn hook_preflight_preserves_comments_and_reports_unreadable_json() {
+        let (base, homes) = temp_homes("hook_preflight");
+        let path = homes.claude_config_dir.join("settings.json");
+        fs::create_dir_all(&homes.claude_config_dir).unwrap();
+        let target = homes.installed_binary();
+        let kind = JsonHookKind::ClaudeCode;
+        upsert_json_hook(&path, kind, &target, false).unwrap();
+        let commented = format!("// local preferences\n{}", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &commented).unwrap();
+        for dry_run in [true, false] {
+            assert_eq!(upsert_json_hook(&path, kind, &target, dry_run).unwrap(), HookUpdate::Unchanged);
+            assert_eq!(fs::read_to_string(&path).unwrap(), commented);
+        }
+        let incomplete = "{\"hooks\":";
+        fs::write(&path, incomplete).unwrap();
+        for dry_run in [true, false] {
+            let result = run_uninstall_with_paths(&homes, dry_run);
+            let report = result.unwrap_or_else(|e| e);
+            assert!(report.contains("hook preflight failed; file preserved"), "{report}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), incomplete);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn json_hooks_only_manage_complete_signatures() {
         let (base, homes) = temp_homes("hook_ownership");
         let path = base.join("hooks.json");
@@ -5595,7 +5645,7 @@ mod tests {
         let custom = json!({"fastsh-enforce": {"PreToolUse": [], "team": "editor"}});
         fs::write(&path, custom.to_string()).unwrap();
         for dry in [true, false] {
-            assert_eq!(upsert_json_hook(&path, agy, &target, dry).unwrap(), None);
+            assert_eq!(upsert_json_hook(&path, agy, &target, dry).unwrap(), HookUpdate::Skipped);
             assert!(!remove_json_hook(&path, agy, &target, dry).unwrap());
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), custom.to_string());
@@ -5624,7 +5674,7 @@ mod tests {
         }
         let disabled = json!({"hooks":{"enabled":false}});
         fs::write(&path, disabled.to_string()).unwrap();
-        assert_eq!(upsert_json_hook(&path, JsonHookKind::Zcode, &target, false).unwrap(), None);
+        assert_eq!(upsert_json_hook(&path, JsonHookKind::Zcode, &target, false).unwrap(), HookUpdate::Skipped);
         assert_eq!(read_json_object_or_empty(&path).unwrap(), disabled);
         fs::remove_dir_all(base).unwrap();
     }
