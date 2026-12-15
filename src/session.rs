@@ -81,6 +81,8 @@ struct SessionOutputState {
     consumers: VecDeque<u64>,
     next_ticket: u64,
     closed: CloseReason,
+    #[cfg(test)]
+    before_eof_wait: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 type SharedOutput = Arc<(Mutex<SessionOutputState>, Condvar)>;
@@ -359,18 +361,19 @@ fn interrupted(shared: &SharedOutput) -> &'static str {
 // Called after removing the session from the global table. A child can exit
 // while either pipe still has buffered output to deliver. Give the pump one
 // bounded grace period before signalling abort; never drain a reader's bytes.
-fn prepare_shutdown(shared: &SharedOutput) {
+fn prepare_shutdown(shared: &SharedOutput) -> MutexGuard<'_, SessionOutputState> {
     let mut state = lock_unpoisoned(&shared.0);
     if state.closed == CloseReason::Reaped {
-        drop(drain_eof_grace(state, &shared.1, None));
+        drain_eof_grace(state, &shared.1, None)
     } else {
         state.closed = CloseReason::Killed;
         shared.1.notify_all();
+        state
     }
 }
 
 fn shutdown_session(mut sess: Session) {
-    prepare_shutdown(&sess.shared);
+    drop(prepare_shutdown(&sess.shared));
     // Stop the child before locking stdin so a writer blocked on a full pipe can finish.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
@@ -1166,6 +1169,10 @@ fn drain_eof_grace<'a>(
     cancel: Option<&AtomicBool>,
 ) -> std::sync::MutexGuard<'a, SessionOutputState> {
     if guard.exited && !guard.killed() && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+        #[cfg(test)]
+        if let Some(waiting) = guard.before_eof_wait.take() {
+            waiting.send(()).unwrap();
+        }
         let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
         while !(guard.stdout_eof && guard.stderr_eof) && !guard.killed() && !is_cancelled(cancel) {
             let now = Instant::now();
@@ -2133,15 +2140,22 @@ mod tests {
         state.closed = CloseReason::Reaped;
         let pending = state.reap_priority();
         state.push_bytes(b"ready ");
+        let (waiting, gate) = std::sync::mpsc::sync_channel(0);
+        state.before_eof_wait = Some(waiting);
         drop(state);
         thread::scope(|scope| {
-            let pump = scope.spawn(|| {
-                let mut state = lock_unpoisoned(&shared.0);
+            let output = shared.clone();
+            let pump = scope.spawn(move || {
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                let mut state = lock_unpoisoned(&output.0);
                 state.push_bytes(b"done");
                 state.stderr_eof = true;
-                shared.1.notify_all();
+                output.1.notify_all();
             });
-            prepare_shutdown(&shared);
+            let drained = prepare_shutdown(&shared);
+            assert!(drained.is_fully_finished());
+            assert_eq!(drained.snapshot_string(), "ready done");
+            drop(drained);
             pump.join().unwrap();
         });
         let mut state = lock_unpoisoned(&shared.0);
@@ -2227,7 +2241,12 @@ mod tests {
         assert!(!wait_for_session_condition_until(&shared, &missing, expired, None, None)
             .unwrap().3);
         let okay = platform_cmd("echo ADMITTED\r\n", "echo ADMITTED\n");
-        let immediate = mgr.write_opts(id, okay, Some(0), None, None).unwrap();
+        let immediate = match mgr.write_opts(id, okay, Some(0), None, None) {
+            Ok(output) => output,
+            Err(message) if message.contains("after input was sent") => String::new(),
+            Err(message) => panic!("{message}"),
+        };
+        // Once sent, retry only the read. Never resend a successful input.
         let rest = if immediate.contains("ADMITTED") {
             String::new()
         } else {
