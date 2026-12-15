@@ -1242,16 +1242,25 @@ fn system_time_epoch_secs(res: std::io::Result<SystemTime>) -> u64 {
 fn format_stat_line(
     fmt: &str,
     display_name: &str,
-    meta: &fs::Metadata,
+    meta: Option<&fs::Metadata>,
     is_symlink: bool,
 ) -> String {
+    // `meta == None` is the virtual null device (`/dev/null`, `NUL`): an empty
+    // world-writable character device, reported without touching the host FS.
+    let (len, is_dir, is_file, readonly) = match meta {
+        Some(m) => (m.len(), m.is_dir(), m.is_file(), m.permissions().readonly()),
+        None => (0, false, false, false),
+    };
+    let epoch = |f: fn(&fs::Metadata) -> std::io::Result<SystemTime>| {
+        meta.map_or(0, |m| system_time_epoch_secs(f(m)))
+    };
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '%' {
             match chars.next() {
                 Some('%') => out.push('%'),
-                Some('s') => out.push_str(&meta.len().to_string()),
+                Some('s') => out.push_str(&len.to_string()),
                 Some('n') => out.push_str(display_name),
                 Some('N') => {
                     out.push('\'');
@@ -1259,28 +1268,30 @@ fn format_stat_line(
                     out.push('\'');
                 }
                 Some('F') => {
-                    let desc = if is_symlink {
+                    let desc = if meta.is_none() {
+                        "character special file"
+                    } else if is_symlink {
                         "symbolic link"
-                    } else if meta.is_dir() {
+                    } else if is_dir {
                         "directory"
-                    } else if meta.is_file() {
+                    } else if is_file {
                         "regular file"
                     } else {
                         "other"
                     };
                     out.push_str(desc);
                 }
-                Some('Y') => out.push_str(&system_time_epoch_secs(meta.modified()).to_string()),
-                Some('X') => out.push_str(&system_time_epoch_secs(meta.accessed()).to_string()),
-                Some('Z') | Some('W') => {
-                    out.push_str(&system_time_epoch_secs(meta.created()).to_string())
-                }
-                Some('b') => out.push_str(&meta.len().div_ceil(512).to_string()),
+                Some('Y') => out.push_str(&epoch(fs::Metadata::modified).to_string()),
+                Some('X') => out.push_str(&epoch(fs::Metadata::accessed).to_string()),
+                Some('Z') | Some('W') => out.push_str(&epoch(fs::Metadata::created).to_string()),
+                Some('b') => out.push_str(&len.div_ceil(512).to_string()),
                 Some('B') => out.push_str("512"),
                 Some('a') => {
-                    let mode = if meta.permissions().readonly() {
+                    let mode = if meta.is_none() {
+                        "666"
+                    } else if readonly {
                         "444"
-                    } else if meta.is_dir() {
+                    } else if is_dir {
                         "755"
                     } else {
                         "644"
@@ -1288,15 +1299,17 @@ fn format_stat_line(
                     out.push_str(mode);
                 }
                 Some('A') => {
-                    let perm = if is_symlink {
+                    let perm = if meta.is_none() {
+                        "crw-rw-rw-"
+                    } else if is_symlink {
                         "lrwxrwxrwx"
-                    } else if meta.is_dir() {
-                        if meta.permissions().readonly() {
+                    } else if is_dir {
+                        if readonly {
                             "dr-xr-xr-x"
                         } else {
                             "drwxr-xr-x"
                         }
-                    } else if meta.permissions().readonly() {
+                    } else if readonly {
                         "-r--r--r--"
                     } else {
                         "-rw-r--r--"
@@ -1356,6 +1369,15 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
     let mut out = String::new();
     let mut err = String::new();
     for p in paths {
+        if crate::shell::fence::is_null_device(&p) {
+            // Never `symlink_metadata("NUL")` (`os error 1`) or fence-join it.
+            match custom_fmt {
+                Some(ref fmt) => out.push_str(&format_stat_line(fmt, &p, None, false)),
+                None if show_lines => out.push_str(&format!("{p}\tchar\t0\t0 lines\n")),
+                None => out.push_str(&format!("{p}\tchar\t0 bytes\n")),
+            }
+            continue;
+        }
         let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
@@ -1370,7 +1392,7 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
         match fs::metadata(&full) {
             Ok(meta) => {
                 if let Some(ref fmt) = custom_fmt {
-                    out.push_str(&format_stat_line(fmt, &p, &meta, is_symlink));
+                    out.push_str(&format_stat_line(fmt, &p, Some(&meta), is_symlink));
                 } else {
                     let kind = if meta.is_dir() {
                         "dir"
@@ -6071,6 +6093,9 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let (prog_src, files): (String, Vec<String>) = if !progfiles.is_empty() {
         let mut combined = String::new();
         for pf in progfiles {
+            if crate::shell::fence::is_null_device(&pf) {
+                continue;
+            }
             let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -6139,6 +6164,8 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     return 2;
                 }
                 Arc::new(raw)
+            } else if crate::shell::fence::is_null_device(&f) {
+                Arc::new(Vec::new())
             } else {
                 let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
                     Ok(p) => p,

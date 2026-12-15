@@ -535,6 +535,8 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
                     return 2;
                 }
                 b
+            } else if crate::shell::fence::is_null_device(&t) {
+                Vec::new()
             } else {
                 let full = match ctx.resolve_path(cwd, &t, PathAccess::Read) {
                     Ok(p) => p,
@@ -3422,6 +3424,9 @@ pub(crate) fn run_outline_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, String::new(), String::new());
         }
+        if crate::shell::fence::is_null_device(t) {
+            continue;
+        }
         let full = match ctx.resolve_path(cwd, t, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -3683,15 +3688,18 @@ fn merge_slice_ranges(ranges: &mut Vec<(usize, usize)>) {
 fn render_slice_file_streaming(
     file_str: &str,
     ranges: &[(usize, usize)],
-    full: &Path,
+    full: Option<&Path>,
     show_nums: bool,
     dedent: bool,
     max_cols: Option<usize>,
     ctx: &ExecCtx,
 ) -> Result<String, String> {
-    let bytes = workspace_cache::global()
-        .read_file_verified(full)
-        .map_err(|e| format!("slice: {file_str}: {e}"))?;
+    let bytes = match full {
+        Some(path) => workspace_cache::global()
+            .read_file_verified(path)
+            .map_err(|e| format!("slice: {file_str}: {e}"))?,
+        None => std::sync::Arc::new(Vec::new()),
+    };
     let pref = ctx.fallback_preference();
     let (enc_mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
     let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
@@ -3889,15 +3897,19 @@ pub(crate) fn run_slice_sync(
 
     let mut out = String::new();
     for (file_str, ranges) in requests {
-        let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
-            Ok(p) => p,
-            Err(msg) => {
-                err.push_str(&format!("{msg}\n"));
-                code = 1;
-                continue;
+        let full = if crate::shell::fence::is_null_device(file_str) {
+            None
+        } else {
+            match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
+                Ok(p) => Some(p),
+                Err(msg) => {
+                    err.push_str(&format!("{msg}\n"));
+                    code = 1;
+                    continue;
+                }
             }
         };
-        match render_slice_file_streaming(file_str, &ranges, &full, show_nums, dedent, max_cols, ctx) {
+        match render_slice_file_streaming(file_str, &ranges, full.as_deref(), show_nums, dedent, max_cols, ctx) {
             Ok(file_out) => {
                 if !out.is_empty() {
                     out.push('\n');

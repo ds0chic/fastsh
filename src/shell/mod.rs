@@ -478,6 +478,10 @@ mod tests {
             "echo line | uniq /dev/null",
             "echo line | sed -n p /dev/null",
             "echo line | cut -c 1 /dev/null",
+            "echo line | awk '{print}' /dev/null",
+            "awk -f /dev/null notes.txt",
+            "echo 1 | jq '.' /dev/null",
+            "outline /dev/null",
             "diff /dev/null /dev/null",
             "cat < /dev/null",
             "cat < '/dev/null'",
@@ -486,6 +490,16 @@ mod tests {
             let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
             assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
             assert!(out.stdout.is_empty(), "{command}: {}", out.stdout);
+        }
+        for (command, expected) in [
+            ("jq -cs '.' /dev/null", "[]"),
+            ("awk 'END {print NR}' /dev/null", "0"),
+            ("stat -c '%F %s' /dev/null", "character special file 0"),
+            ("slice /dev/null:1-3", "(of 0, past EOF)"),
+        ] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
+            assert!(out.stdout.contains(expected), "{command}: {}", out.stdout);
         }
         for command in ["wc -l /dev/null", "wc -l /dev/null notes.txt"] {
             let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
