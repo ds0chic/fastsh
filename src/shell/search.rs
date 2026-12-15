@@ -33,7 +33,7 @@ use crate::workspace_cache::{
 };
 
 use super::exec::dispatch_subcommand;
-use super::fence::{canonicalize_clean, path_starts_with_ci, ExecCtx, PathAccess};
+use super::fence::{canonicalize_clean, is_null_device, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
     arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
 };
@@ -1643,6 +1643,14 @@ fn build_searcher(
     b.build()
 }
 
+fn format_count_line(name: &str, count: usize, show_prefix: bool) -> String {
+    if show_prefix {
+        format!("{name}:{count}\n")
+    } else {
+        format!("{count}\n")
+    }
+}
+
 fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
     if had_error && !(quiet && found) {
         2
@@ -1773,11 +1781,7 @@ fn search_one_file(
         if files_with_matches {
             file_out = format!("{display}\n");
         } else if count_only {
-            file_out = if show_prefix {
-                format!("{display}:{count}\n")
-            } else {
-                format!("{count}\n")
-            };
+            file_out = format_count_line(display, count, show_prefix);
         } else if !text_mode && is_explicit {
             if let Some(off) = binary_offset {
                 file_out = if show_prefix {
@@ -2003,24 +2007,31 @@ pub(super) fn run_search_sync(
     }
     let path_args: Vec<String> = pos_iter.collect();
 
+    // Null operands are explicit empty files, not an implicit stdin or cwd.
+    // Resolve all other paths normally before entering the shared walk.
+    let use_stdin = !files_mode && path_args.is_empty() && has_stdin;
     let path_error_code = if is_rg { 2 } else { 1 };
+    let roots: Vec<PathBuf> = if use_stdin {
+        Vec::new()
+    } else if path_args.is_empty() {
+        vec![ctx
+            .resolve_path(cwd, ".", PathAccess::Read)
+            .map_err(|m| (path_error_code, m))?]
+    } else {
+        path_args
+            .iter()
+            .filter(|p| !is_null_device(p))
+            .map(|p| {
+                ctx.resolve_path(cwd, p, PathAccess::Read)
+                    .map_err(|m| (path_error_code, m))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    }
+    .into_iter()
+    .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
+    .collect();
+
     if files_mode {
-        let roots: Vec<PathBuf> = if path_args.is_empty() {
-            vec![ctx
-                .resolve_path(cwd, ".", PathAccess::Read)
-                .map_err(|m| (path_error_code, m))?]
-        } else {
-            path_args
-                .iter()
-                .map(|p| {
-                    ctx.resolve_path(cwd, p, PathAccess::Read)
-                        .map_err(|m| (path_error_code, m))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        .into_iter()
-        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
-        .collect();
         let walk_cfg = WalkConfig {
             roots: &roots,
             cwd,
@@ -2033,25 +2044,6 @@ pub(super) fn run_search_sync(
         };
         return run_rg_files(&walk_cfg, ctx);
     }
-
-    let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
-        Vec::new()
-    } else if path_args.is_empty() {
-        vec![ctx
-            .resolve_path(cwd, ".", PathAccess::Read)
-            .map_err(|m| (path_error_code, m))?]
-    } else {
-        path_args
-            .iter()
-            .map(|p| {
-                ctx.resolve_path(cwd, p, PathAccess::Read)
-                    .map_err(|m| (path_error_code, m))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    }
-    .into_iter()
-    .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
-    .collect();
 
     let fallback_enc = if encoding_mode == EncodingMode::Auto {
         fallback_encoding_from_env_map(env)
@@ -2088,7 +2080,7 @@ pub(super) fn run_search_sync(
             max_depth,
             &globs,
             &types,
-            has_stdin,
+            use_stdin,
             stdin,
             ctx,
         );
@@ -2114,7 +2106,7 @@ pub(super) fn run_search_sync(
     let bom_sniffing = encoding_mode.bom_sniffing();
 
     // Piped stdin search when no path arguments are given and stdin is connected
-    if path_args.is_empty() && has_stdin {
+    if use_stdin {
         let mut buf = Vec::new();
         if let Some(stdin) = stdin {
             crate::capture::read_piped_input(&mut PipeReadAdapter(stdin.clone()), &mut buf)
@@ -2168,8 +2160,10 @@ pub(super) fn run_search_sync(
         if quiet {
             return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
         }
-        if files_with_matches && match_count > 0 {
-            out = "(standard input)\n".to_string();
+        if files_with_matches {
+            if match_count > 0 {
+                out = "(standard input)\n".to_string();
+            }
         } else if count_only {
             out = format!("{match_count}\n");
         } else if !text_mode && match_count > 0 {
@@ -2184,7 +2178,8 @@ pub(super) fn run_search_sync(
         return Err((2, "grep: no input paths or stdin provided".to_string()));
     }
 
-    let single_file = roots.len() == 1 && roots[0].is_file();
+    let single_file = path_args.len() == 1 && roots.first().is_none_or(|r| r.is_file());
+    let show_zero = !is_rg && count_only && !files_with_matches && !quiet;
     let show_prefix = force_heading.unwrap_or(heading || !single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
@@ -2312,12 +2307,13 @@ pub(super) fn run_search_sync(
                 &stats.abort_flag,
             ) {
                 Ok(Some(chunk)) => ws.local.push((entry.rel_path.into_owned(), chunk)),
+                Ok(None) if show_zero => {
+                    let line = format_count_line(&entry.rel_path, 0, show_prefix);
+                    ws.local.push((entry.rel_path.into_owned(), line));
+                }
                 Ok(None) => {}
                 Err(err) => {
-                    if is_rg {
-                        ws.local_errs
-                            .push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
-                    }
+                    ws.local_errs.push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
                 }
             }
         },
@@ -2348,7 +2344,7 @@ pub(super) fn run_search_sync(
     let code = search_exit_code(
         found_any.load(Ordering::Relaxed),
         quiet,
-        is_rg && had_io_error,
+        had_io_error,
     );
     if quiet {
         let err_out = if is_rg { err_out } else { String::new() };
@@ -2356,6 +2352,11 @@ pub(super) fn run_search_sync(
     }
 
     let mut collected = results.into_inner();
+    if show_zero && roots.len() < path_args.len() {
+        for name in path_args.iter().filter(|name| is_null_device(name)) {
+            collected.push((name.clone(), format_count_line(name, 0, show_prefix)));
+        }
+    }
     collected.sort_by(|a, b| a.0.cmp(&b.0));
     let total_len: usize = collected.iter().map(|(_, chunk)| chunk.len()).sum();
     let mut out = String::with_capacity(total_len);

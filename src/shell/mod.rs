@@ -931,6 +931,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_counts_distinguish_empty_files_no_match_and_io_errors() {
+        let dir = std::env::temp_dir().join(format!("fastsh_grep_count_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "Needle\n").unwrap();
+        fs::write(dir.join("empty.txt"), "").unwrap();
+
+        for (cmd, code, expected) in [
+            ("grep -c absent notes.txt", 1, "0\n"),
+            ("grep -Hc absent notes.txt", 1, "notes.txt:0\n"),
+            ("grep -c Needle notes.txt empty.txt", 0, "empty.txt:0\nnotes.txt:1\n"),
+            ("grep -lc absent notes.txt", 1, ""),
+            ("grep -lc Needle notes.txt", 0, "notes.txt\n"),
+            ("grep -qc absent notes.txt", 1, ""),
+            ("grep -isc needle notes.txt", 1, "0\n"),
+            ("grep -sic needle notes.txt", 0, "1\n"),
+            ("grep -c absent /dev/null", 1, "0\n"),
+            ("echo Needle | grep -c Needle /dev/null", 1, "0\n"),
+            ("grep -c Needle < /dev/null", 1, "0\n"),
+            ("grep -lc Needle < /dev/null", 1, ""),
+            ("rg -c absent notes.txt", 1, ""),
+            ("rg -c Needle /dev/null", 1, ""),
+            ("rg --files /dev/null", 1, ""),
+            ("rg Needle < /dev/null", 1, ""),
+            ("echo Needle | rg --counts -e Needle /dev/null", 1, "Needle\t0\n"),
+        ] {
+            let r = run_command_with_root(cmd, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, code, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let mixed = run_command_with_root(
+            "grep -c Needle notes.txt '/dev/null'", dir.to_str(), None, Some(&dir),
+        ).await.unwrap();
+        assert_eq!(mixed.exit_code, 0, "{}", mixed.stderr);
+        assert_eq!(mixed.stdout, "/dev/null:0\nnotes.txt:1\n");
+
+        for (cmd, code, expected, report) in [
+            ("grep -c Needle missing.txt", 2, "", true),
+            ("grep -s Needle missing.txt", 2, "", true),
+            ("grep -c --no-messages Needle missing.txt", 2, "", false),
+            ("grep -c Needle missing.txt notes.txt", 2, "notes.txt:1\n", true),
+            ("grep -q Needle missing.txt notes.txt", 0, "", false),
+            ("grep -q absent missing.txt notes.txt", 2, "", false),
+        ] {
+            let r = run_command(cmd, dir.to_str(), None).await.unwrap();
+            assert_eq!(r.exit_code, code, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+            assert_eq!(r.stderr.contains("missing.txt"), report, "{cmd}: {}", r.stderr);
+        }
+        workspace_cache::global().unwatch_root(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn rg_distinguishes_read_errors_from_no_matches() {
         let base = std::env::temp_dir().join(format!("fastsh_rg_status_{}", std::process::id()));
         fs::create_dir_all(&base).unwrap();
@@ -996,6 +1050,8 @@ mod tests {
             "rg -q needle .",
             "rg needle locked.txt",
             "rg -q needle locked.txt",
+            "grep -c needle .",
+            "grep -c needle locked.txt",
         ] {
             let r = run_command(cmd, Some(&cwd), None).await.unwrap();
             assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
