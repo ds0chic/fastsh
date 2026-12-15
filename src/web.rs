@@ -48,7 +48,8 @@ struct DirectoryGc {
     last_scan_secs: u64,
 }
 
-type GcGates = HashMap<PathBuf, Arc<Mutex<DirectoryGc>>>;
+const MAX_GC_GATES: usize = 64;
+type GcGates = HashMap<PathBuf, (Instant, Arc<Mutex<DirectoryGc>>)>;
 static WEB_CACHE_GC_GATES: OnceLock<Mutex<GcGates>> = OnceLock::new();
 
 struct MemCacheEntry {
@@ -1142,27 +1143,38 @@ fn read_gc_stamp_secs(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn gc_gate_for(dir: &Path) -> Arc<Mutex<DirectoryGc>> {
-    // Do not acquire a directory lock or access disk under the global map.
-    let mut gates = WEB_CACHE_GC_GATES.get_or_init(Mutex::default).lock();
-    if let Some(gate) = gates.get(dir) {
+fn gc_gate_for(gates: &mut GcGates, dir: &Path, now: Instant) -> Arc<Mutex<DirectoryGc>> {
+    // Prune idle directories on the next write. Keep active handles intact,
+    // even when a slow disk operation outlives the interval.
+    gates.retain(|_, (used, gate)| {
+        now.saturating_duration_since(*used).as_secs() < WEB_CACHE_GC_INTERVAL_SECS
+            || Arc::strong_count(gate) > 1
+    });
+    if let Some((used, gate)) = gates.get_mut(dir) {
+        *used = now;
         return Arc::clone(gate);
     }
-    if gates.len() >= 64 {
-        let idle = gates.iter().find(|(_, gate)| Arc::strong_count(gate) == 1);
-        if let Some((path, _)) = idle {
-            let path = path.clone();
+    if gates.len() >= MAX_GC_GATES {
+        let oldest = gates.iter()
+            .filter(|(_, (_, gate))| Arc::strong_count(gate) == 1)
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(path, _)| path.clone());
+        if let Some(path) = oldest {
             gates.remove(&path);
         } else {
             // All slots are in use. The cross-process stamp still applies.
             return Arc::default();
         }
     }
-    Arc::clone(gates.entry(dir.to_path_buf()).or_default())
+    let gate = Arc::new(Mutex::new(DirectoryGc::default()));
+    gates.insert(dir.to_path_buf(), (now, Arc::clone(&gate)));
+    gate
 }
 
 fn gc_gate_allows_scan(dir: &Path, now: u64) -> bool {
-    let shared = gc_gate_for(dir);
+    // The global lock protects only this short table operation, not IO.
+    let gates = WEB_CACHE_GC_GATES.get_or_init(Mutex::default);
+    let shared = gc_gate_for(&mut gates.lock(), dir, Instant::now());
     let mut gate = shared.lock();
     let prior = gate.writes;
     gate.writes = prior.wrapping_add(1);
@@ -3276,9 +3288,11 @@ fn is_bare_anchor_label(label: &str) -> bool {
     matches!(label.trim(), "§" | "¶" | "#" | "🔗")
 }
 
-fn normalize_site_host(host: &str) -> String {
-    let lower = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    lower.trim_start_matches("www.").to_owned()
+fn site_host(mut host: &str) -> &str {
+    while host.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www.")) {
+        host = &host[4..];
+    }
+    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Display-only comparison. Scan ordinary HTTP(S) hostnames; leave ports,
@@ -3293,10 +3307,11 @@ fn url_host_is_same_site(url_only: &str, base_host_norm: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
-        return normalize_site_host(authority) == base_host_norm;
+        return site_host(authority).eq_ignore_ascii_case(base_host_norm);
     }
-    Url::parse(url_only).ok().and_then(|url| url.host_str().map(normalize_site_host))
-        .is_some_and(|host| host == base_host_norm)
+    Url::parse(url_only).ok().is_some_and(|url| {
+        url.host_str().is_some_and(|host| site_host(host).eq_ignore_ascii_case(base_host_norm))
+    })
 }
 
 fn is_bulky_action_url(u: &str) -> bool {
@@ -3311,7 +3326,7 @@ fn strip_doc_links_for_display(
 ) -> String {
     let base_host_norm = base_url
         .and_then(|b| b.host_str())
-        .map(normalize_site_host)
+        .map(site_host)
         .unwrap_or_default();
     rewrite_links_in_md(md, |label, url_only| {
         if keep_links {
@@ -3327,7 +3342,7 @@ fn strip_doc_links_for_display(
             if is_bulky_action_url(url_only) {
                 return label.to_string();
             }
-            if url_host_is_same_site(url_only, &base_host_norm) {
+            if url_host_is_same_site(url_only, base_host_norm) {
                 return label.to_string();
             }
             format!("[{label}]({url_only})")
@@ -5179,6 +5194,23 @@ mod tests {
         assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Miss));
         assert!(read_cached_display_body(url, false, false, Some(&path)).is_none());
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn cache_gate_tracking_is_bounded_and_retires_inactive_entries() {
+        let mut gates = GcGates::new();
+        let now = Instant::now();
+        let active = gc_gate_for(&mut gates, Path::new("current"), now);
+        for i in 1..=MAX_GC_GATES {
+            let dir = PathBuf::from(format!("reports-{i}"));
+            let _ = gc_gate_for(&mut gates, &dir, now + Duration::from_millis(i as u64));
+        }
+        assert_eq!(gates.len(), MAX_GC_GATES);
+        assert!(!gates.contains_key(Path::new("reports-1")));
+        let later = now + Duration::from_secs(WEB_CACHE_GC_INTERVAL_SECS + 1);
+        let same = gc_gate_for(&mut gates, Path::new("current"), later);
+        assert!(Arc::ptr_eq(&active, &same));
+        assert_eq!(gates.len(), 1);
     }
 
     #[test]
