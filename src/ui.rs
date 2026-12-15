@@ -1776,6 +1776,22 @@ mod tests {
     }
 
     #[test]
+    fn host_row_tooltip_keeps_the_full_display_name_and_existing_metrics() {
+        assert!(UI_HTML_TEMPLATE.contains(
+            r#"data-client-row="${esc(c.id)}" title="${esc(c.name || c.id)} · ${esc(tip)}""#
+        ));
+    }
+
+    #[test]
+    fn ui_html_localizes_replaceable_external_alert_in_every_builtin_locale() {
+        // en, ja, zh each carry both keys; the retired ratio-based strings are gone.
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.title\":").count(), 3);
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.detail\":").count(), 3);
+        assert!(!UI_HTML_TEMPLATE.contains("alert.externalDrag."));
+        assert!(UI_HTML_TEMPLATE.contains("p.replaceable != null && p.executed_jobs != null"));
+    }
+
+    #[test]
     fn custom_locales_loader_enforces_limits_schema_and_script_escaping() {
         let dir = std::env::temp_dir().join(format!("fastsh-locales-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1825,6 +1841,29 @@ mod tests {
         assert!(!rendered.contains("</script><img"));
         assert!(rendered.contains("\\u003c/script\\u003e"));
         assert!(!rendered.contains(&dir.to_string_lossy().into_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locale_pack_text_is_not_re_substituted_as_savings_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-locales-placeholder-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("fr.json"),
+            r#"{"name":"Placeholder","locale":"fr-FR","strings":{"hdr.share":"__FASTSH_SAVINGS_CONFIG__"}}"#,
+        )
+        .unwrap();
+
+        let rendered = render_ui_html("tok", &dir);
+        // The user-authored pack value survives verbatim inside the locales JSON...
+        assert!(rendered.contains(r#""hdr.share":"__FASTSH_SAVINGS_CONFIG__""#));
+        // ...and the real savings slot is still filled exactly once.
+        assert_eq!(rendered.matches("\"shell_bytes_per_token\":3.3").count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

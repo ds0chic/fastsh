@@ -2568,7 +2568,7 @@
         failed: fmtInt(c.failed)
       });
       return `
-        <div class="prop-row${selected ? " selected" : ""}" data-client-row="${esc(c.id)}" title="${esc(tip)}">
+        <div class="prop-row${selected ? " selected" : ""}" data-client-row="${esc(c.id)}" title="${esc(c.name || c.id)} · ${esc(tip)}">
           <div class="prop-fill" style="width:${fillPct}%"></div>
           <div class="prop-left">
             <span class="dot ${cls}"></span>
