@@ -68,7 +68,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 Built-in `grep` uses basic-regexp operator escaping by default. Write `\(...\)` for groups, `grep -E` for extended patterns like `(a|b)+`, or `grep -F` for literal text. Unlike GNU `grep`, fastsh keeps `-s` as `--case-sensitive` for compatibility with its `rg` flags. For ordinary content searches, `--no-messages` silences file errors without changing the exit status. This does not apply to `--files`.
 
-Built-in `jq` supports `--arg`, `--argjson`, interpolation, dynamic keys, `tojson`, `fromjson`, `ltrimstr` and `rtrimstr`. Use `$name` for identifiers and `$ARGS.named` for arbitrary names; the first binding wins. Missing argument pairs or invalid JSON for `--argjson` return status 2 before the built-in reads stdin or considers external fallback. Known unsupported features may use external jq only without a root. Syntax errors stay local.
+Built-in `jq` supports `--arg`, `--argjson`, interpolation, dynamic keys, `tojson`, `fromjson`, `ltrimstr` and `rtrimstr`. Use `$name` for identifiers and `$ARGS.named` for arbitrary names; the first binding wins. Missing argument pairs or invalid JSON for `--argjson` return status 2 before the built-in reads stdin or considers external fallback. With built-in options, filter syntax errors stay local. After checking bindings, a recognized external-only option may select fallback before filter parsing. Known unsupported features can use external jq only without a root.
 
 For multi-range `slice`, follow the continuation after a clipped line. Very small response budgets can leave no room for a path or continuation. Batch jobs share the existing response budget.
 
