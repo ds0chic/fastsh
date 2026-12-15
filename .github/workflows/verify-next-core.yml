@@ -1,0 +1,118 @@
+name: fastsh next core verification
+
+on:
+  push:
+    branches: [verify/fastsh-next-core-b364a4d]
+
+permissions:
+  contents: read
+
+env:
+  CORE_SHA: b364a4db621a5b2523f98a6012adb226afe14343
+  CORE_TREE: 1b67e5351c6748d23af61f1e4efccb911f8fbbaa
+
+jobs:
+  native:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    name: Core b364a4d / ${{ matrix.host }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            host: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.CORE_SHA }}
+          persist-credentials: false
+
+      - name: Verify pinned source and native host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CORE_TREE"
+          test -z "$(git status --porcelain)"
+          echo "workflow=$GITHUB_SHA source=$CORE_SHA tree=$CORE_TREE"
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: ${{ matrix.host }}'
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+
+      - name: Unit and integration tests
+        run: cargo test --locked --no-fail-fast
+      - name: Strict Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build native CLI
+        run: cargo build --release --locked
+
+      - name: Verify the same CLI and stdio MCP server
+        timeout-minutes: 2
+        shell: python
+        env:
+          FASTSH_NO_METRICS: "1"
+        run: |
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          def require(ok, detail):
+              if not ok:
+                  raise RuntimeError(detail)
+
+          subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True)
+          exe = Path("target/release", "fastsh.exe" if os.name == "nt" else "fastsh").resolve(strict=True)
+          digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+          with tempfile.TemporaryDirectory(prefix="fastsh-core-") as tmp:
+              def cli(*args):
+                  return subprocess.check_output([exe, *args], cwd=tmp, timeout=15, encoding="utf-8").strip()
+
+              require(cli("--version") == "fastsh 1.5.6", "version mismatch")
+              require(cli("run", "-q", "echo core-cli-ok > report.txt && cat report.txt") == "core-cli-ok", "CLI")
+              require(Path(tmp, "report.txt").read_text().strip() == "core-cli-ok", "output mismatch")
+              proc = subprocess.Popen([exe, "mcp", "--root", tmp], cwd=tmp,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+
+              def rpc(index, method, params):
+                  frame = {"jsonrpc": "2.0", "method": method, "params": params}
+                  if index is not None:
+                      frame["id"] = index
+                  proc.stdin.write(json.dumps(frame) + "\n")
+                  proc.stdin.flush()
+                  if index is not None:
+                      for line in proc.stdout:
+                          response = json.loads(line)
+                          if "id" in response:
+                              require(response["id"] == index and "result" in response, response)
+                              return response["result"]
+                      raise RuntimeError("MCP closed on " + method)
+
+              def call(index, name, **arguments):
+                  result = rpc(index, "tools/call", {"name": name, "arguments": arguments})
+                  require(not result.get("isError"), result)
+                  return "\n".join(c["text"] for c in result["content"])
+
+              try:
+                  rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                        "clientInfo": {"name": "fastsh-core-ci", "version": "1"}})
+                  rpc(None, "notifications/initialized", {})
+                  names = sorted(t["name"] for t in rpc(2, "tools/list", {})["tools"])
+                  require(names == ["run", "run_batch", "session"], names)
+                  output = call(3, "run", cmd='REPORT_PATTERN=*.txt; echo "$REPORT_PATTERN"')
+                  require("*.txt" in output.splitlines(), output)
+                  batch = call(4, "run_batch", cmds=["echo first-ok", "echo second-ok"])
+                  lines = batch.splitlines()
+                  require(lines.count("first-ok") == 1 and lines.count("second-ok") == 1, batch)
+                  # A partly failed batch is not an MCP error. Require the success-only footer.
+                  require(re.fullmatch(r"\[\d+ms \u00b7 2 jobs \u00b7 2 built-in\]", lines[-1]), batch)
+                  require("no active sessions" in call(5, "session", action="list"), "session list")
+                  proc.stdin.close()
+                  require(proc.wait(timeout=10) == 0, "MCP exit")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+              require(hashlib.sha256(exe.read_bytes()).hexdigest() == digest, "executable changed")
+              print("PASS CLI, MCP run/run_batch/session", os.environ["CORE_SHA"], "sha256=" + digest)
