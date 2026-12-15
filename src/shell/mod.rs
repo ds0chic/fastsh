@@ -454,6 +454,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recursive_ls_lists_links_without_descending() {
+        let dir = std::env::temp_dir().join(format!("fastsh_ls_tree_{}", std::process::id()));
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/guide.txt"), "guide").unwrap();
+        let linked = make_directory_link(&dir.join("docs"), &dir.join("alias"));
+        let out = run_command_with_root("ls -R .", dir.to_str(), None, Some(&dir)).await.unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.matches("guide.txt").count(), 1);
+        if linked {
+            assert!(out.stdout.contains("alias"));
+            assert!(!out.stdout.contains("alias:"));
+            let alias = run_command_with_root("ls -R alias", dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!(alias.exit_code, 0, "{}", alias.stderr);
+            assert!(!alias.stdout.contains("guide.txt"));
+        }
+        workspace_cache::global().unwatch_root(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn glue_builtins_sort_uniq_sed_diff_work() {
         let base = std::env::temp_dir().join(format!("fastsh_glue_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

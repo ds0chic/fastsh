@@ -609,6 +609,23 @@ pub(super) fn run_ls_sync(
                 continue;
             }
         };
+        if opts.recursive {
+            // resolve_path can return the canonical target. Inspect the original
+            // operand too so explicit links are listed, not descended into.
+            let operand = resolve_arg_path(cwd, t);
+            match fs::symlink_metadata(&operand) {
+                Ok(meta) if is_reparse_or_symlink(&meta) => {
+                    files.push((t.clone(), operand, meta, true));
+                    continue;
+                }
+                Err(e) => {
+                    err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
+                    exit_code = 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match fs::metadata(&resolved) {
             Ok(meta) => {
                 if opts.dir_only || !meta.is_dir() {
@@ -652,6 +669,7 @@ pub(super) fn run_ls_sync(
             opts,
             show_headers,
             &mut visited,
+            ctx,
         );
     }
 
@@ -668,14 +686,34 @@ fn list_dir_recursive(
     opts: LsOpts,
     show_header: bool,
     visited: &mut HashSet<PathBuf>,
+    ctx: &ExecCtx,
 ) {
+    if ctx.stats.abort_flag.load(Ordering::Acquire) {
+        *exit_code = 124;
+        return;
+    }
     if opts.recursive {
-        if let Ok(canon) = canonicalize_clean(dir_path) {
-            #[cfg(windows)]
-            let canon = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
-            if !visited.insert(canon) {
+        let checked = match ctx.root.as_deref() {
+            Some(root) => check_path_within_clean_root(root, dir_path, PathAccess::Read),
+            None => canonicalize_clean(dir_path).map_err(|e| e.to_string()),
+        };
+        let canon = match checked {
+            Ok(path) => path,
+            Err(msg) => {
+                err.push_str(&format!("ls: cannot open '{display}': {msg}\n"));
+                *exit_code = 1;
                 return;
             }
+        };
+        if !fs::symlink_metadata(dir_path).is_ok_and(|m| m.is_dir() && !is_reparse_or_symlink(&m)) {
+            err.push_str(&format!("ls: cannot descend into '{display}'\n"));
+            *exit_code = 1;
+            return;
+        }
+        #[cfg(windows)]
+        let canon = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
+        if !visited.insert(canon) {
+            return;
         }
     }
     if show_header {
@@ -698,7 +736,11 @@ fn list_dir_recursive(
                 .unwrap_or(false);
             entries.push((".".to_string(), dir_path.to_path_buf(), m, is_sym));
         }
-        if let Some(parent) = dir_path.parent() {
+        if let Some(parent) = dir_path.parent().filter(|p| {
+            ctx.root.as_deref().is_none_or(|r| {
+                check_path_within_clean_root(r, p, PathAccess::Read).is_ok()
+            })
+        }) {
             if let Ok(m) = fs::metadata(parent) {
                 let is_sym = fs::symlink_metadata(parent)
                     .map(|sm| is_reparse_or_symlink(&sm))
@@ -725,7 +767,7 @@ fn list_dir_recursive(
     let mut subdirs = Vec::new();
     for (name, path, meta, is_sym) in &entries {
         format_ls_entry(out, name, meta, *is_sym, opts);
-        if opts.recursive && meta.is_dir() && name != "." && name != ".." {
+        if opts.recursive && !*is_sym && meta.is_dir() && name != "." && name != ".." {
             let sub_disp = if display == "." {
                 name.clone()
             } else {
@@ -737,7 +779,7 @@ fn list_dir_recursive(
 
     for (sub_disp, sub_path) in subdirs {
         out.push('\n');
-        list_dir_recursive(out, err, exit_code, &sub_disp, &sub_path, opts, true, visited);
+        list_dir_recursive(out, err, exit_code, &sub_disp, &sub_path, opts, true, visited, ctx);
     }
 }
 
