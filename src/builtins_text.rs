@@ -1484,7 +1484,64 @@ fn normalize_drive_upper_path(p: &Path) -> PathBuf {
     }
 }
 
+// The serial walker is depth-first. Only displayed directories need open
+// frames: files below -d N charge their nearest displayed ancestor directly.
+// Each directory subtotal rolls up once, not once per file per ancestor.
+#[derive(Default)]
+struct DuTotals {
+    root_bytes: u64,
+    open: Vec<(usize, PathBuf, u64)>,
+    rows: Vec<(PathBuf, u64)>,
+}
+
+impl DuTotals {
+    fn add(&mut self, bytes: u64) {
+        if let Some((_, _, subtotal)) = self.open.last_mut() {
+            *subtotal += bytes;
+        } else {
+            self.root_bytes += bytes;
+        }
+    }
+
+    fn close_to(&mut self, depth: usize) {
+        while self.open.last().is_some_and(|(d, _, _)| *d >= depth) {
+            let (_, path, bytes) = self.open.pop().expect("checked non-empty");
+            self.add(bytes);
+            self.rows.push((path, bytes));
+        }
+    }
+}
+
+fn du_size(bytes: u64, human: bool) -> String {
+    if human {
+        crate::web::format_bytes(bytes as usize)
+    } else {
+        bytes.div_ceil(1024).to_string()
+    }
+}
+
 pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    run_du_with(
+        args,
+        cwd,
+        ctx,
+        |root| WalkBuilder::new(root).standard_filters(false).build(),
+        |entry| entry.metadata().map(|m| m.len()),
+    )
+}
+
+// Injectable I/O lets tests exercise a failing directory read and a disappearing
+// file on every platform, including administrators whose ACLs allow all reads.
+fn run_du_with<I>(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    walk: impl Fn(&Path) -> I,
+    file_size: impl Fn(&ignore::DirEntry) -> Result<u64, ignore::Error>,
+) -> (i32, String, String)
+where
+    I: IntoIterator<Item = Result<ignore::DirEntry, ignore::Error>>,
+{
     let parsed = match PosixArgParser::parse("du", DU_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
@@ -1535,22 +1592,26 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         };
         if !meta.is_dir() {
-            let sz = meta.len();
-            let disp = if human {
-                crate::web::format_bytes(sz as usize)
-            } else {
-                format!("{}", sz.div_ceil(1024))
-            };
-            out.push_str(&format!("{disp}\t{p_disp}\n"));
+            out.push_str(&format!("{}\t{p_disp}\n", du_size(meta.len(), human)));
             continue;
         }
 
-        let mut totals: HashMap<PathBuf, u64> = HashMap::new();
-        totals.insert(root.clone(), 0);
-        for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+        let limit = if summarize { 0 } else { max_depth.unwrap_or(usize::MAX) };
+        let mut totals = DuTotals::default();
+        for result in walk(&root) {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, String::new(), String::new());
             }
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(e) => {
+                    err.push_str(&format!("du: {p_disp}: {e}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
+            let depth = entry.depth();
+            totals.close_to(depth);
             if ctx.root.is_some()
                 && entry.path_is_symlink()
                 && ctx
@@ -1559,46 +1620,35 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             {
                 continue;
             }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                totals.entry(normalize_drive_upper_path(entry.path())).or_insert(0);
-            } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let mut cur = entry.path().parent();
-                while let Some(dir) = cur {
-                    let dir_norm = normalize_drive_upper_path(dir);
-                    *totals.entry(dir_norm.clone()).or_insert(0) += sz;
-                    if dir_norm == root {
-                        break;
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                if depth > 0 && depth <= limit {
+                    totals.open.push((depth, normalize_drive_upper_path(entry.path()), 0));
+                }
+            } else if entry.file_type().is_some_and(|t| t.is_file()) {
+                match file_size(&entry) {
+                    Ok(bytes) => totals.add(bytes),
+                    Err(e) => {
+                        err.push_str(&format!("du: {}: {e}\n", entry.path().display()));
+                        code = 1;
                     }
-                    cur = dir.parent();
                 }
             }
         }
+        totals.close_to(0);
         if summarize {
-            let tot = totals.get(&root).copied().unwrap_or(0);
-            let disp = if human {
-                crate::web::format_bytes(tot as usize)
-            } else {
-                format!("{}", tot.div_ceil(1024))
-            };
-            out.push_str(&format!("{disp}\t{p_disp}\n"));
+            out.push_str(&format!("{}\t{p_disp}\n", du_size(totals.root_bytes, human)));
         } else {
-            let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            for (dir, sz) in rows {
-                let depth = dir.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0);
-                if max_depth.map(|m| depth <= m).unwrap_or(true) {
-                    let disp = if human {
-                        crate::web::format_bytes(sz as usize)
-                    } else {
-                        format!("{}", sz.div_ceil(1024))
-                    };
-                    let rel = normalize_drive_upper_str(&format_path_display(cwd, &dir));
-                    let label = if rel.is_empty() { "." } else { &rel };
-                    out.push_str(&format!("{disp}\t{label}\n"));
-                }
+            totals.rows.push((root, totals.root_bytes));
+            totals.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (dir, bytes) in totals.rows {
+                let rel = normalize_drive_upper_str(&format_path_display(cwd, &dir));
+                let label = if rel.is_empty() { "." } else { &rel };
+                out.push_str(&format!("{}\t{label}\n", du_size(bytes, human)));
             }
         }
+    }
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return (124, String::new(), String::new());
     }
     (code, out, err)
 }
@@ -6299,6 +6349,100 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DuFixture(PathBuf);
+
+    impl DuFixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("fastsh_du_{name}_{}_{}",
+                std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn ctx(&self) -> ExecCtx {
+            ExecCtx {
+                stats: Arc::new(ExecStats::default()),
+                root: None,
+                abort_event: None,
+                allowed_read_files: Arc::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Drop for DuFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn du_visible_subtotals_labels_and_links() {
+        let base = DuFixture::new("totals");
+        let data = base.0.join("data");
+        fs::create_dir_all(data.join("a/deep")).unwrap();
+        fs::create_dir_all(data.join("b")).unwrap();
+        fs::write(data.join("a/deep/x"), [0; 1024]).unwrap();
+        fs::hard_link(data.join("a/deep/x"), data.join("other-name")).unwrap();
+        fs::write(data.join("r"), [0; 1]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a/deep", data.join("linked")).unwrap();
+        let ctx = base.ctx();
+        let run = |args: &[&str]| {
+            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let (code, out, err) = run_du_sync(&args, &base.0, &ctx);
+            assert_eq!((code, err.as_str()), (0, ""));
+            out
+        };
+        assert_eq!(run(&["data"]), "3\tdata\n1\tdata/a\n1\tdata/a/deep\n0\tdata/b\n");
+        assert_eq!(run(&["-d", "1", "data"]), "3\tdata\n1\tdata/a\n0\tdata/b\n");
+        let abs = data.to_str().unwrap();
+        assert_eq!(run(&["-s", abs]), format!("3\t{}\n",
+            normalize_drive_upper_str(&crate::shell::display_separators(abs))));
+        assert_eq!(run(&["-d", "0", abs]), "3\tdata\n");
+        assert_eq!(run(&["-s", "data/r", "data"]), "1\tdata/r\n3\tdata\n");
+    }
+
+    #[test]
+    fn du_walk_and_metadata_failures_keep_partial_totals() {
+        let base = DuFixture::new("errors");
+        fs::write(base.0.join("good"), [0; 1025]).unwrap();
+        fs::write(base.0.join("vanished"), [0; 2048]).unwrap();
+        let ctx = base.ctx();
+        for flags in [vec!["-s".into(), ".".into()], vec!["-d".into(), "0".into(), ".".into()], vec![".".into()]] {
+            let (code, out, err) = run_du_with(&flags, &base.0, &ctx,
+                |root| {
+                    let denied = ignore::Error::WithPath {
+                        path: root.join("unreadable"),
+                        err: Box::new(ignore::Error::Io(std::io::ErrorKind::PermissionDenied.into())),
+                    };
+                    std::iter::once(Err(denied)).chain(WalkBuilder::new(root).standard_filters(false).build())
+                },
+                |entry| {
+                    if entry.file_name() == "vanished" {
+                        Err(ignore::Error::Io(std::io::ErrorKind::NotFound.into()))
+                    } else {
+                        entry.metadata().map(|m| m.len())
+                    }
+                },
+            );
+            assert_eq!((code, out.as_str()), (1, "2\t.\n"));
+            assert!(err.contains("unreadable") && err.contains("vanished"), "{err}");
+        }
+        // Cancel inside the last metadata read; no remaining entry checks the flag.
+        let reads = std::cell::Cell::new(0);
+        let (code, out, err) = run_du_with(&[], &base.0, &ctx,
+            |root| WalkBuilder::new(root).standard_filters(false).build(),
+            |entry| {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+                }
+                entry.metadata().map(|m| m.len())
+            });
+        assert_eq!(reads.get(), 2);
+        assert_eq!((code, out.as_str(), err.as_str()), (124, "", ""));
+    }
 
     #[test]
     fn printf_formatting_reuse_and_no_arg_unescaping() {
