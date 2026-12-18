@@ -9,7 +9,7 @@ assert r["head_sha"]==e["SOURCE_SHA"] and r["head_repository"]["full_name"]=="ds
 assert r["path"]==(".github/workflows/release.yml" if e["RUNNER_OS"]=="Windows" else ".github/workflows/unix-native.yml")
 for i in range(37):
     j=api("jobs/"+job)
-    assert j["run_id"]==int(run) and j["head_sha"]==e["SOURCE_SHA"] and j["run_attempt"]==1
+    assert j["run_id"]==int(run) and j["head_sha"]==e["SOURCE_SHA"] and j["run_attempt"]==int(e.get("CLI_RUN_ATTEMPT","1"))
     if j["status"]=="completed": break
     if i==36: raise RuntimeError("Exact CLI producer still pending; do not substitute another engine")
     time.sleep(50)
