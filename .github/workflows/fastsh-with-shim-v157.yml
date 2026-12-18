@@ -14,7 +14,7 @@ env:
   CARGO_INCREMENTAL: '0'
 jobs:
   bundle:
-    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    if: github.repository == 'ds0chic/fastsh'
     name: Verified CLI and shim / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
