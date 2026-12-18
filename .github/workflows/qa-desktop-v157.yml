@@ -1,0 +1,234 @@
+name: Verify v1.5.7 Windows x64 Desktop (build only)
+on:
+  push:
+    branches: [qa/fastsh-v1.5.7-desktop-20261218]
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SOURCE_SHA: 4e54ad8446fcd043c740d18a0804cd5877c9c786
+  SOURCE_TREE: 68bec9cf9034fbeec365759b05bd736adaff5bbb
+  DESKTOP_TARGET: x86_64-pc-windows-msvc
+  RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+
+jobs:
+  desktop:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    runs-on: windows-2025
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify exact source tree and pinned native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+          echo "source=$SOURCE_SHA tree=$SOURCE_TREE workflow=$GITHUB_SHA"
+      - name: Pin the Windows SDK resource compiler
+        env:
+          FASTSH_WINDOWS_SDK: 10.0.26100.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin\$env:FASTSH_WINDOWS_SDK\x64"
+          $rc = Join-Path $sdk 'rc.exe'
+          if (-not (Test-Path $rc -PathType Leaf)) { throw "Missing Windows SDK resource compiler: $rc" }
+          "FASTSH_DESKTOP_RC=$rc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build the Windows Desktop binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
+      - name: Desktop Clippy
+        run: cargo clippy --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings
+
+      - name: Verify the exact release fixture job and its artifact ID and digest
+        shell: pwsh
+        timeout-minutes: 21
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runId = 50259434110
+          $jobId = 155014134768
+          $api = 'repos/ds0chic/fastsh/actions'
+          function apiRead([string]$path) {
+            $output = gh api $path
+            if ($LASTEXITCODE -ne 0) { throw "Could not read $path" }
+            return ($output | ConvertFrom-Json)
+          }
+          $run = apiRead "$api/runs/$runId"
+          if ($run.head_sha -cne $env:SOURCE_SHA -or $run.head_repository.full_name -cne 'ds0chic/fastsh' -or
+              $run.head_branch -cne 'release-source/fastsh-v1.5.7' -or $run.path -cne '.github/workflows/release.yml') { throw 'Producer source mismatch' }
+          $deadline = [datetime]::UtcNow.AddMinutes(20)
+          do {
+            $job = apiRead "$api/jobs/$jobId"
+            if ($job.head_sha -cne $env:SOURCE_SHA -or $job.run_id -ne $runId -or $job.run_attempt -ne 1) { throw 'Producer job mismatch' }
+            if ($job.status -eq 'completed') { break }
+            Start-Sleep -Seconds 25
+          } while ([datetime]::UtcNow -lt $deadline)
+          if ($job.conclusion -ne 'success') { throw 'Fixture CLI producer did not pass' }
+          $page = apiRead "$api/runs/$runId/artifacts?per_page=100"
+          $match = @($page.artifacts | Where-Object { -not $_.expired -and $_.name -ceq 'fastsh-windows-amd64' })
+          if ($match.Count -ne 1 -or $match[0].digest -notmatch '^sha256:[a-f0-9]{64}$' -or
+              $match[0].workflow_run.id -ne $runId -or $match[0].workflow_run.head_sha -cne $env:SOURCE_SHA) { throw 'Ambiguous fixture artifact' }
+          "ARTIFACT_ID=$($match[0].id)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "CLI_ARTIFACT_DIGEST=$($match[0].digest)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Fixture: run=$runId job=$jobId artifact=$($match[0].id) digest=$($match[0].digest)"
+      - name: Download only the verified release CLI artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: ds0chic/fastsh
+          github-token: ${{ github.token }}
+          run-id: "50259434110"
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: fixture-cli
+      - name: Check CLI contents, verify PE identity and exercise live stdio
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -LiteralPath fixture-cli -Force)
+          $expectedNames = @('fastsh-windows-x86_64.exe','SHA256SUMS-amd64.txt','THIRD_PARTY_LICENSES-amd64.txt')
+          if ($files.Count -ne 3 -or ($files | Where-Object { $_.PSIsContainer -or $_.Name -cnotin $expectedNames })) { throw 'Unexpected CLI files' }
+          $sums = (Get-Content fixture-cli/SHA256SUMS-amd64.txt -Raw).Trim()
+          if ($sums -cnotmatch '^([a-f0-9A-F]{64})\s+\*?fastsh-windows-x86_64\.exe$') { throw 'Unexpected CLI manifest' }
+          $sum = $Matches[1].ToLowerInvariant()
+          $exe = Resolve-Path fixture-cli/fastsh-windows-x86_64.exe
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $sum) { throw 'Release fixture hash mismatch' }
+          & ./scripts/verify-release.ps1 -ExePath $exe -ShaSumsPath fixture-cli/SHA256SUMS-amd64.txt -ExpectedVersion 1.5.7 -CheckTag v1.5.7 -ExpectedArch x86_64
+          if ($LASTEXITCODE -ne 0) { throw 'Release CLI failed direct verification' }
+          "CLI_EXE=$exe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "VERIFIED_CLI_SHA256=$sum" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Emit the synthetic Desktop ledger with the verified release CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path $env:CLI_EXE
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($exeHash -ne $env:VERIFIED_CLI_SHA256) { throw 'CLI changed after smoke' }
+          $fixture = Join-Path $env:RUNNER_TEMP ("fastsh-desktop-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $fixture | Out-Null
+          $ledger = Join-Path $fixture 'metrics.jsonl'
+          $syntheticHome = Join-Path $fixture 'profile'
+          $env:USERPROFILE = $syntheticHome
+          $env:HOME = $syntheticHome
+          $env:LOCALAPPDATA = Join-Path $syntheticHome 'AppData/Local'
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+          "FASTSH_DESKTOP_TEST_HOME=$syntheticHome" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:FASTSH_METRICS_PATH = $ledger
+          "DESKTOP_TARGET=x86_64-pc-windows-msvc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item Env:FASTSH_NO_METRICS -ErrorAction SilentlyContinue
+          & $exe run --quiet 'echo desktop-contract-fixture'
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ledger -PathType Leaf)) { throw 'CLI did not write the synthetic metrics fixture' }
+          "FASTSH_DESKTOP_CLI_FIXTURE=$ledger" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Desktop tests and CLI-to-desktop ledger contract
+        shell: pwsh
+        run: |
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE '.cargo' }
+          if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE '.rustup' }
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
+          cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop tests failed' }
+          $fixtureTest = cargo test --manifest-path desktop/Cargo.toml --target $env:DESKTOP_TARGET --locked telemetry::reader::tests::reads_packaged_cli_ledger -- --ignored --exact
+          $fixtureExit = $LASTEXITCODE
+          $fixtureTest | Write-Host
+          if ($fixtureExit -ne 0 -or ($fixtureTest -join ' ') -notmatch 'running 1 test') { throw 'Packaged CLI ledger contract did not execute and pass' }
+      - name: Package Desktop with locked notices and verify only the new ZIP
+        shell: pwsh
+        env:
+          FASTSH_WINDOWS_SDK: 10.0.26100.0
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = Join-Path $env:RUNNER_TEMP 'fastsh-desktop-cargo-metadata.json'
+          $data = cargo metadata --manifest-path desktop/Cargo.toml --format-version 1 --filter-platform $env:DESKTOP_TARGET --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inventory locked desktop dependencies' }
+          $data | Set-Content $metadata -Encoding utf8
+          $binary = "desktop/target/$env:DESKTOP_TARGET/release/fastsh-desktop.exe"
+          python desktop/scripts/package-windows.py --exe $binary --metadata $metadata --out desktop-dist
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop packaging or license checks failed' }
+          $archive = 'desktop-dist/fastsh-desktop-windows-x86_64.zip'
+          $expected = ((Get-Content desktop-dist/SHA256SUMS-desktop.txt -Raw) -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Desktop ZIP checksum mismatch' }
+          Expand-Archive $archive desktop-verify
+          $exe = Resolve-Path desktop-verify/fastsh-desktop.exe
+          $build = Get-Content desktop-verify/BUILD.json -Raw | ConvertFrom-Json
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $build.executable.sha256 -or $hash -ne (Get-FileHash $binary -Algorithm SHA256).Hash) { throw 'Desktop executable changed' }
+          if ($build.source_commit -ne $env:SOURCE_SHA -or $build.workflow_commit -ne $env:GITHUB_SHA -or
+              $build.github_run_id -ne $env:GITHUB_RUN_ID -or $build.github_run_attempt -ne $env:GITHUB_RUN_ATTEMPT -or
+              $build.target -ne $env:DESKTOP_TARGET -or $build.windows_sdk -ne $env:FASTSH_WINDOWS_SDK -or
+              $build.release_version -ne '1.5.7' -or $build.desktop_version -ne '0.1.0') { throw 'Desktop build provenance mismatch' }
+          Write-Host "Desktop zip=$expected source=$env:SOURCE_SHA exe=$hash"
+      - name: Launch the packaged Desktop window with the synthetic ledger
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked sources changed' }
+          $exe = Resolve-Path desktop-verify/fastsh-desktop.exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Desktop source=$env:SOURCE_SHA sha256=$hash"
+          $env:USERPROFILE = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:HOME = $env:FASTSH_DESKTOP_TEST_HOME
+          $env:LOCALAPPDATA = Join-Path $env:FASTSH_DESKTOP_TEST_HOME 'AppData/Local'
+          $ledgerArg = '"' + $env:FASTSH_DESKTOP_CLI_FIXTURE + '"'
+          $app = Start-Process -FilePath $exe -ArgumentList @('--ledger', $ledgerArg) -PassThru
+          try {
+            $deadline = [datetime]::UtcNow.AddSeconds(35)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop quit before creating a window ($($app.ExitCode))" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 300
+            } while ([datetime]::UtcNow -lt $deadline)
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'No desktop window appeared' }
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Desktop window did not remain open' }
+            Write-Host 'Desktop GUI created a window with synthetic input; pixels and interactions were not inspected.'
+          } finally {
+            if (-not $app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (-not $app.WaitForExit(8000)) { Stop-Process -Id $app.Id -Force }
+            }
+          }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $hash) { throw 'Desktop executable changed during smoke' }
+          $asset = Get-Item 'desktop-dist/fastsh-desktop-windows-x86_64.zip'
+          $record = [ordered]@{
+            tested_utc = [datetime]::UtcNow.ToString("o")
+            filename = $asset.Name
+            size = $asset.Length
+            sha256 = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            binary_sha256 = $hash
+            fixture_cli_sha256 = $env:VERIFIED_CLI_SHA256
+            fixture_cli_run = '50259434110'
+            fixture_cli_job = '155014134768'
+            fixture_cli_artifact = $env:ARTIFACT_ID
+            fixture_cli_artifact_digest = $env:CLI_ARTIFACT_DIGEST
+          }
+          $record | ConvertTo-Json | Set-Content desktop-dist/VERIFIED.json -Encoding utf8
+      - name: Retain verified Desktop input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v157-input-desktop
+          path: desktop-dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
