@@ -1,0 +1,91 @@
+name: Isolated fork CLI and old shim QA
+
+on:
+  push:
+    branches: [qa/fork-du-mcp-progress-20261218]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'ds0chic/fastsh'
+    name: Native QA (${{ matrix.host }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            host: x86_64-pc-windows-msvc
+            arch: X64
+          - os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+            arch: X64
+          - os: macos-15
+            host: aarch64-apple-darwin
+            arch: ARM64
+    env:
+      FASTSH_NO_METRICS: '1'
+      RUSTUP_TOOLCHAIN: 1.100.1
+      BASE_SHA: 65b146f0468af6ac1a4106fd6ca3b8c9cc903abf
+      EXPECT_HOST: ${{ matrix.host }}
+      EXPECT_ARCH: ${{ matrix.arch }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: candidate
+    steps:
+      - name: Check out QA commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Check out immutable dev.1 sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - name: Verify native runner, locked trees and Rust toolchain
+        id: setup
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C ../base rev-parse HEAD)" = "$BASE_SHA"
+          test "$RUNNER_ARCH" = "$EXPECT_ARCH"
+          for path in Cargo.lock rust-toolchain.toml; do cmp "$path" "../base/$path"; done
+          test "$(git rev-parse HEAD:mcp-shim)" = "$(git -C ../base rev-parse HEAD:mcp-shim)"
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx "host: $EXPECT_HOST"
+      - name: Candidate tests
+        run: cargo test --locked --no-fail-fast
+      - name: Candidate strict lint
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build candidate release
+        id: build
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        run: cargo build --locked --release
+      - name: Build original shim and original engine from separate checkout
+        id: basebuild
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        working-directory: base
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --manifest-path mcp-shim/Cargo.toml
+          cargo build --locked --release
+      - name: Live MCP progress, cancellation and idle handoff
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.basebuild.outcome == 'success'"
+        run: |
+          set -euo pipefail
+          ext=""; py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; py=python; fi
+          "$py" -u .github/qa/fork-du-mcp-progress.py "target/release/fastsh$ext" \
+            "../base/mcp-shim/target/release/fastsh-mcp-shim$ext" --second "../base/target/release/fastsh$ext"
+      - name: Windows paired du timing and output checks
+        if: "!cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' && steps.basebuild.outcome == 'success'"
+        run: python -u .github/qa/fork-du-paired.py ../base/target/release/fastsh.exe target/release/fastsh.exe
