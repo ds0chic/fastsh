@@ -1,7 +1,7 @@
-name: Native fastsh v1.5.7 ARM64 shim bundles (build only)
+name: Native fastsh v1.5.7 Windows ARM64 shim bundle (build only)
 on:
   push:
-    branches: [qa/fastsh-v1.5.7-shim-arm64-verified-20261218]
+    branches: [qa/fastsh-v1.5.7-shim-winarm-rss-20261219]
 permissions:
   contents: read
   actions: read
@@ -34,18 +34,6 @@ jobs:
             artifact: fastsh-windows-arm64
             id: '17211020303'
             sha: 'sha256:0d3678cb943c96a037db9392902e96d854a7e80931fef3f681f7f2d32542b384'
-          - runner: macos-15
-            native_os: macOS
-            arch: ARM64
-            target: aarch64-apple-darwin
-            platform: macos-arm64
-            ext: tar.gz
-            run: "50259439285"
-            job: "155037452238"
-            attempt: "3"
-            artifact: fastsh-macos-arm64
-            id: '17212404094'
-            sha: 'sha256:aeb1e2c49061d641c804c8b587ea5b8ead21968b2ce4a1fca224bce3e8bff6bd'
     env:
       NATIVE_TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
@@ -76,9 +64,9 @@ jobs:
           test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           test "$(git -C source rev-parse HEAD:mcp-shim)" = "$SHIM_TREE"
           test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 4ca83ef0389fdf0891ef75c07385a9d3133f438b"
+          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 93e4a73b6cb5f08a03c9fbc5e2877fe537c2dbc5"
           git -C recipe diff-tree --no-commit-id --name-status -r HEAD | tr -d '\r' > "$RUNNER_TEMP/recipe-paths.txt"
-          printf 'M\t%s\n' .github/workflows/fastsh-with-shim-v157.yml | diff - "$RUNNER_TEMP/recipe-paths.txt"
+          printf 'A\t%s\nM\t%s\n' .github/fastsh-with-shim/prepare_winarm_acceptance.py .github/workflows/fastsh-with-shim-v157.yml | diff - "$RUNNER_TEMP/recipe-paths.txt"
           test -z "$(git -C source status --porcelain)"
           test "$RUNNER_OS:$RUNNER_ARCH" = "${{ matrix.native_os }}:${{ matrix.arch }}"
           if [[ "$RUNNER_OS" == macOS ]]; then echo MACOSX_DEPLOYMENT_TARGET=11.0 >> "$GITHUB_ENV"; fi
@@ -121,9 +109,6 @@ jobs:
         run: |
           set -euo pipefail
           py=python3; suffix=""; if [[ "$RUNNER_OS" == Windows ]]; then py=python; suffix=.exe; fi
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            powershell.exe -NoLogo -NoProfile -NonInteractive -Command 'if ((Get-Process -Id $PID).WorkingSet64 -le 0) { exit 1 }'
-          fi
           "$py" recipe/.github/fastsh-with-shim/verify_cli.py
           cd source
           "$py" ../recipe/.github/fastsh-with-shim/package.py "$NATIVE_TARGET"
@@ -134,9 +119,12 @@ jobs:
             otool -L ../package-check/fastsh-mcp-shim
             xcrun vtool -show-build ../package-check/fastsh-mcp-shim
           fi
-          "$py" -u mcp-shim/tests/acceptance.py "../package-check/fastsh-mcp-shim$suffix" "mcp-shim/target/debug/examples/engine_fixture$suffix" "mcp-shim/target/release/examples/engine_fixture$suffix" "../package-check/engine/fastsh$suffix" "target/debug/fastsh$suffix" | tee "$RUNNER_TEMP/shim-acceptance.txt"
+          test "$(git rev-parse HEAD:mcp-shim/tests/acceptance.py)" = "97c2d945c9e40a2fbb19f8648c65c2e4088d2a96"
+          "$py" ../recipe/.github/fastsh-with-shim/prepare_winarm_acceptance.py mcp-shim/tests/acceptance.py "$RUNNER_TEMP/winarm-acceptance.py"
+          "$py" -u "$RUNNER_TEMP/winarm-acceptance.py" "../package-check/fastsh-mcp-shim$suffix" "mcp-shim/target/debug/examples/engine_fixture$suffix" "mcp-shim/target/release/examples/engine_fixture$suffix" "../package-check/engine/fastsh$suffix" "target/debug/fastsh$suffix" | tee "$RUNNER_TEMP/shim-acceptance.txt"
           test "$(grep -c '^PASS ' "$RUNNER_TEMP/shim-acceptance.txt")" = 11
           if [[ "$RUNNER_OS" == Windows ]]; then
+            test "$(grep -Ec '^WIN32_CHILD_WORKING_SET pid=[1-9][0-9]* image=fastsh-mcp-shim\.exe bytes=[1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt")" = 3
             grep -Eq '^SHIM_WARM_RSS_SNAPSHOT_BYTES [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
             grep -Eq '^SHIM_RSS_SNAPSHOT_BYTES [1-9][0-9]* [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
           fi
