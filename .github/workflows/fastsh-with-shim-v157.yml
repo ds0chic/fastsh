@@ -1,7 +1,7 @@
-name: Native fastsh v1.5.7 with missing shim bundles (build only)
+name: Native fastsh v1.5.7 ARM64 shim bundles (build only)
 on:
   push:
-    branches: [qa/fastsh-v1.5.7-shim-missing-20261218]
+    branches: [qa/fastsh-v1.5.7-shim-arm64-verified-20261218]
 permissions:
   contents: read
   actions: read
@@ -14,7 +14,7 @@ env:
   CARGO_INCREMENTAL: '0'
 jobs:
   bundle:
-    if: github.repository == 'ds0chic/fastsh'
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
     name: Verified CLI and shim / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
@@ -32,6 +32,8 @@ jobs:
             job: "155014135172"
             attempt: "1"
             artifact: fastsh-windows-arm64
+            id: '17211020303'
+            sha: 'sha256:0d3678cb943c96a037db9392902e96d854a7e80931fef3f681f7f2d32542b384'
           - runner: macos-15
             native_os: macOS
             arch: ARM64
@@ -42,46 +44,70 @@ jobs:
             job: "155037452238"
             attempt: "3"
             artifact: fastsh-macos-arm64
+            id: '17212404094'
+            sha: 'sha256:aeb1e2c49061d641c804c8b587ea5b8ead21968b2ce4a1fca224bce3e8bff6bd'
+    env:
+      NATIVE_TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      CLI_RUN: ${{ matrix.run }}
+      CLI_RUN_ATTEMPT: ${{ matrix.attempt }}
+      CLI_JOB: ${{ matrix.job }}
+      CLI_ARTIFACT: ${{ matrix.artifact }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Check exact source and shim trees
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          repository: ds0chic/fastsh
+          ref: ${{ github.sha }}
+          path: recipe
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
           ref: ${{ env.SOURCE_SHA }}
           path: source
           persist-credentials: false
-      - name: Check exact recipe commit
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: ds0chic/fastsh
-          path: recipe
-          persist-credentials: false
-      - name: Pin trees
-        shell: bash
+      - name: Verify source, shim, recipe, host and compiler
         run: |
           set -euo pipefail
           test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
-          test "$(git -C source rev-parse 'HEAD:mcp-shim')" = "$SHIM_TREE"
-      - name: Set up native Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - name: Select exact CLI producer
+          test "$(git -C source rev-parse HEAD:mcp-shim)" = "$SHIM_TREE"
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 4ca83ef0389fdf0891ef75c07385a9d3133f438b"
+          git -C recipe diff-tree --no-commit-id --name-status -r HEAD | tr -d '\r' > "$RUNNER_TEMP/recipe-paths.txt"
+          printf 'M\t%s\n' .github/workflows/fastsh-with-shim-v157.yml | diff - "$RUNNER_TEMP/recipe-paths.txt"
+          test -z "$(git -C source status --porcelain)"
+          test "$RUNNER_OS:$RUNNER_ARCH" = "${{ matrix.native_os }}:${{ matrix.arch }}"
+          if [[ "$RUNNER_OS" == macOS ]]; then echo MACOSX_DEPLOYMENT_TARGET=11.0 >> "$GITHUB_ENV"; fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustc -vV | tr -d '\r' | grep -Fx "host: $NATIVE_TARGET"
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+      - name: Native locked shim format, tests, Clippy and release build
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path mcp-shim/Cargo.toml --check
+          cargo test --manifest-path mcp-shim/Cargo.toml --locked --all-targets --no-fail-fast
+          cargo clippy --manifest-path mcp-shim/Cargo.toml --locked --all-targets -- -D warnings
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --release --bins --examples
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --example engine_fixture
+          cargo build --locked --bin fastsh
+      - name: Select the exact already-tested release CLI producer
         env:
           GH_TOKEN: ${{ github.token }}
-          CLI_RUN: ${{ matrix.run }}
-          CLI_JOB: ${{ matrix.job }}
-          CLI_RUN_ATTEMPT: ${{ matrix.attempt }}
-          CLI_ARTIFACT: ${{ matrix.artifact }}
-        shell: bash
         run: |
           set -euo pipefail
           py=python3; if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
           "$py" recipe/.github/fastsh-with-shim/select_cli.py
-      - name: Download exact verified CLI artifact
-        uses: actions/download-artifact@fa0a91b85d4f404e4445949e8be79b52701b5840
+      - name: Require the exact retained artifact ID and digest
+        run: |
+          set -euo pipefail
+          test "$CLI_ARTIFACT_ID" = "${{ matrix.id }}"
+          test "$CLI_ARTIFACT_SHA" = "${{ matrix.sha }}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           repository: ds0chic/fastsh
           github-token: ${{ github.token }}
@@ -92,20 +118,28 @@ jobs:
           path: cli-input
       - name: Verify actual CLI, package with notices, run native extracted acceptance
         timeout-minutes: 15
-        shell: bash
         run: |
           set -euo pipefail
-          py=python3; suffix=""; if [[ "$RUNNER_OS" == Windows ]]; then py=python; suffix=.exe; powershell.exe -NoProfile -NonInteractive -Command "1" >/dev/null || true; fi
+          py=python3; suffix=""; if [[ "$RUNNER_OS" == Windows ]]; then py=python; suffix=.exe; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoLogo -NoProfile -NonInteractive -Command 'if ((Get-Process -Id $PID).WorkingSet64 -le 0) { exit 1 }'
+          fi
           "$py" recipe/.github/fastsh-with-shim/verify_cli.py
           cd source
-          "$py" ../recipe/.github/fastsh-with-shim/package.py "${{ matrix.target }}"
+          "$py" ../recipe/.github/fastsh-with-shim/package.py "$NATIVE_TARGET"
           test "$(../package-check/fastsh-mcp-shim$suffix --version | tr -d '\r')" = "fastsh-mcp-shim 0.1.0"
-          if [[ "$RUNNER_OS" == macOS ]]; then
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            ldd "../package-check/fastsh-mcp-shim$suffix" | tee "$RUNNER_TEMP/shim-ldd"; ! grep -F 'not found' "$RUNNER_TEMP/shim-ldd"
+          elif [[ "$RUNNER_OS" == macOS ]]; then
             otool -L ../package-check/fastsh-mcp-shim
             xcrun vtool -show-build ../package-check/fastsh-mcp-shim
           fi
           "$py" -u mcp-shim/tests/acceptance.py "../package-check/fastsh-mcp-shim$suffix" "mcp-shim/target/debug/examples/engine_fixture$suffix" "mcp-shim/target/release/examples/engine_fixture$suffix" "../package-check/engine/fastsh$suffix" "target/debug/fastsh$suffix" | tee "$RUNNER_TEMP/shim-acceptance.txt"
           test "$(grep -c '^PASS ' "$RUNNER_TEMP/shim-acceptance.txt")" = 11
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            grep -Eq '^SHIM_WARM_RSS_SNAPSHOT_BYTES [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
+            grep -Eq '^SHIM_RSS_SNAPSHOT_BYTES [1-9][0-9]* [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
+          fi
           git diff --exit-code HEAD --
       - name: Keep only verified release bundle and its checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
