@@ -57,6 +57,12 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Forward stdin even when an attached pipe has no data yet.
+        #[arg(long, conflicts_with = "no_stdin")]
+        stdin: bool,
+        /// Do not forward stdin.
+        #[arg(long)]
+        no_stdin: bool,
         /// Suppress the timing footnote (also honors FASTSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
@@ -1025,7 +1031,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cmd,
             cwd,
             timeout_ms,
-            quiet,
+            quiet, stdin, no_stdin,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let effective_cwd = if resolved_root.is_some() {
@@ -1034,11 +1040,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
-            let mut out = shell::run_cli_command_with_root(
+            let mut out = shell::run_cli(
                 &cmd,
                 effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
+                if stdin { Some(true) } else if no_stdin { Some(false) } else { None },
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);

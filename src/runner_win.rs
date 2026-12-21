@@ -982,7 +982,14 @@ fn create_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
     Ok((OwnedHandle(read_h), OwnedHandle(write_h)))
 }
 
-fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), String> {
+enum PipeDirection { Inbound, Outbound }
+
+fn create_overlapped_pipe_pair(direction: PipeDirection) -> Result<(OwnedHandle, OwnedHandle, String), String> {
+    use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::{FILE_WRITE_ATTRIBUTES, PIPE_ACCESS_OUTBOUND}};
+    let (access, client_access) = match direction {
+        PipeDirection::Inbound => (PIPE_ACCESS_INBOUND, GENERIC_WRITE),
+        PipeDirection::Outbound => (PIPE_ACCESS_OUTBOUND, GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+    };
     let pid = std::process::id();
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let rand = RandomState::new().build_hasher().finish();
@@ -997,7 +1004,7 @@ fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), S
     let server_raw = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
@@ -1021,7 +1028,7 @@ fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), S
     let client_raw = unsafe {
         CreateFileW(
             pipe_w.as_ptr(),
-            GENERIC_WRITE,
+            client_access,
             0,
             &sa_client,
             OPEN_EXISTING,
@@ -1548,9 +1555,10 @@ impl ManagedChild {
         args: &[OsString],
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
     ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env)
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode)
     }
 
     pub(crate) fn spawn_cmd_raw(
@@ -1559,7 +1567,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env)
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session)
     }
 
     fn spawn_inner(
@@ -1567,6 +1575,7 @@ impl ManagedChild {
         cmdline_w: Vec<u16>,
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -1597,9 +1606,15 @@ impl ManagedChild {
             ));
         }
 
-        let (stdin_read, stdin_write) = create_pipe_pair()?;
-        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair()?;
-        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair()?;
+        let (stdin_read, stdin_write) = match mode {
+            ChildMode::OneShot => create_pipe_pair()?,
+            ChildMode::Session => {
+                let (writer, reader, _) = create_overlapped_pipe_pair(PipeDirection::Outbound)?;
+                (reader, writer)
+            }
+        };
+        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
 
         if unsafe { CreateIoCompletionPort(stdout_read.raw(), iocp.raw(), IOCP_KEY_STDOUT, 0) }
             .is_null()
@@ -2005,6 +2020,135 @@ fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
         .count()
 }
 
+/// Session stdin is overlapped; one-shot child forwarding still uses a synchronous pipe.
+pub(crate) struct SessionInput {
+    handle: OwnedHandle,
+    desynced: bool,
+}
+
+impl From<OwnedHandle> for SessionInput {
+    fn from(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            desynced: false,
+        }
+    }
+}
+
+impl SessionInput {
+    pub(crate) fn deliver(
+        &mut self,
+        data: &[u8],
+        end: Instant,
+        cancel: Option<&AtomicBool>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        use windows_sys::Win32::{Foundation::ERROR_IO_PENDING, System::Threading::ResetEvent};
+        if self.desynced {
+            return Err("session stdin may contain partial input; read or kill the session before starting a new one".into());
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let event = create_manual_reset_event()?;
+        let mut written = 0;
+        let stopped = || {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Some("cancelled")
+            } else if shutdown.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Some("session stopped")
+            } else if Instant::now() >= end {
+                Some("timed out")
+            } else {
+                None
+            }
+        };
+        let (reason, uncertain) = loop {
+            if let Some(reason) = stopped() {
+                break (reason.to_string(), false);
+            }
+            if unsafe { ResetEvent(event.raw()) } == 0 {
+                break (std::io::Error::last_os_error().to_string(), false);
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+            let bytes = &data[written..];
+            // ov, the event and the borrowed buffer stay alive until completion is collected.
+            let ok = unsafe {
+                WriteFile(
+                    self.handle.raw(),
+                    bytes.as_ptr(),
+                    bytes.len().min(8192) as u32,
+                    null_mut(),
+                    &mut ov,
+                )
+            };
+            let mut abort = None;
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    break (
+                        std::io::Error::from_raw_os_error(err as i32).to_string(),
+                        false,
+                    );
+                }
+                loop {
+                    match unsafe {
+                        WaitForSingleObject(
+                            event.raw(),
+                            end.saturating_duration_since(Instant::now())
+                                .as_millis()
+                                .min(20) as u32,
+                        )
+                    } {
+                        WAIT_OBJECT_0 => break,
+                        WAIT_TIMEOUT_WIN32 if stopped().is_none() => continue,
+                        _ => {
+                            abort = Some(stopped().unwrap_or("wait failed"));
+                            unsafe {
+                                CancelIoEx(self.handle.raw(), &ov);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut done = 0;
+            let complete =
+                unsafe { GetOverlappedResult(self.handle.raw(), &ov, &mut done, 1) } != 0;
+            if complete {
+                written += done as usize;
+            }
+            if complete && written == data.len() {
+                return Ok(());
+            }
+            if let Some(reason) = abort {
+                break (reason.to_string(), !complete);
+            }
+            if !complete {
+                break (std::io::Error::last_os_error().to_string(), true);
+            }
+            if done == 0 {
+                break ("zero-byte write".into(), false);
+            }
+        };
+        // Appending to a partial shell command, or closing its stdin, can execute unintended input.
+        // Keep the handle open; read and kill still work, and a fresh session starts clean.
+        self.desynced = uncertain || written > 0;
+        let status = if self.desynced {
+            "possibly incomplete; do not resend; further writes disabled"
+        } else {
+            "input not sent"
+        };
+        Err(format!(
+            "session stdin {reason} ({written}/{} bytes confirmed, {status})",
+            data.len()
+        ))
+    }
+}
+
 /// Writes bytes to a Win32 pipe handle.
 pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), String> {
     while !data.is_empty() {
@@ -2120,7 +2264,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
         });
     }
 
-    let mut child = ManagedChild::spawn(program, args, cwd, env)?;
+    let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
     let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
@@ -2407,9 +2551,22 @@ mod tests {
     }
 
     #[test]
+    fn session_input_stops_at_deadline_and_never_replays_partial_writes() {
+        let (writer, _reader, _) = create_overlapped_pipe_pair(PipeDirection::Outbound).unwrap();
+        let mut input = SessionInput::from(writer);
+        let cancelled = AtomicBool::new(true);
+        let future = || Instant::now() + Duration::from_millis(500);
+        assert!(input.deliver(b"x", future(), Some(&cancelled), None).unwrap_err().contains("input not sent"));
+        input.deliver(b"small", future(), None, None).unwrap();
+        let error = input.deliver(&vec![b'x'; 1024 * 1024], future(), None, None).unwrap_err();
+        assert!(error.contains("timed out") && error.contains("do not resend"), "{error}");
+        assert!(input.deliver(b"later", future(), None, None).unwrap_err().contains("partial input"));
+    }
+
+    #[test]
     fn overlapped_named_pipe_is_unique_and_single_instance() {
-        let (s1, c1, name1) = create_overlapped_pipe_pair().unwrap();
-        let (s2, c2, name2) = create_overlapped_pipe_pair().unwrap();
+        let (s1, c1, name1) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
+        let (s2, c2, name2) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
         assert!(name1.starts_with(r"\\.\pipe\fastsh-"));
         assert!(name2.starts_with(r"\\.\pipe\fastsh-"));
         assert_ne!(name1, name2);

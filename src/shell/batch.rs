@@ -119,7 +119,8 @@ fn needs_file(cmd: &str, id: &str) -> bool {
 
 /// OUT_<id> receives a trimmed UTF-8 prefix, not a copy of the full file payload.
 fn dependency_value(stdout: &str) -> &str {
-    let trimmed = stdout.trim_end();
+    let trimmed = stdout.trim_end_matches(['\r', '\n']);
+    let trimmed = trimmed.split_once('\0').map_or(trimmed, |(before, _)| before);
     &trimmed[..output::floor_char_boundary(trimmed, 16_384)]
 }
 
@@ -190,14 +191,6 @@ fn resolve_ready_deps(
     DepResolution::Ready {
         dep_env,
         dep_allowed_files,
-    }
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -352,22 +345,6 @@ pub(crate) async fn run_batch_borrowed(
     let sem = Arc::new(tokio::sync::Semaphore::new(conc));
     let notify = Arc::new(tokio::sync::Notify::new());
     let aborted = Arc::new(AtomicBool::new(false));
-    let batch_cancel = CancelHandle::new();
-    let _parent_cancel_guard = if fail_fast {
-        cancel.as_ref().map(|parent| {
-            if parent.is_cancelled() {
-                batch_cancel.cancel();
-            }
-            let parent = parent.clone();
-            let child = batch_cancel.clone();
-            AbortOnDrop(tokio::spawn(async move {
-                parent.cancelled().await;
-                child.cancel();
-            }))
-        })
-    } else {
-        None
-    };
     let id_map: Arc<HashMap<String, usize>> = Arc::new(
         jobs.iter()
             .enumerate()
@@ -391,7 +368,6 @@ pub(crate) async fn run_batch_borrowed(
         let sem = sem.clone();
         let notify = notify.clone();
         let aborted = aborted.clone();
-        let batch_cancel = batch_cancel.clone();
         let cancel = cancel.clone();
         let id_map = id_map.clone();
         let file_referenced_ids = &file_referenced_ids;
@@ -403,14 +379,6 @@ pub(crate) async fn run_batch_borrowed(
             let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
             let mut skip_reason: Option<String> = None;
             let has_after_any = !job.after_any.is_empty();
-            let job_cancel = if has_after_any {
-                cancel.clone()
-            } else if fail_fast {
-                Some(batch_cancel.clone())
-            } else {
-                cancel.clone()
-            };
-
             if !job.after.is_empty() || has_after_any {
                 loop {
                     let mut notified = std::pin::pin!(notify.notified());
@@ -442,21 +410,11 @@ pub(crate) async fn run_batch_borrowed(
                         skip_reason = Some("skipped: fail_fast aborted batch".to_string());
                         break;
                     }
-                    if let Some(ref c) = job_cancel {
+                    if let Some(ref c) = cancel {
                         tokio::select! {
                             _ = notified => {}
                             _ = c.cancelled() => {
-                                skip_reason = Some(
-                                    if !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
-                                        && fail_fast
-                                        && !has_after_any
-                                        && aborted.load(Ordering::Acquire)
-                                    {
-                                        "skipped: fail_fast aborted batch".to_string()
-                                    } else {
-                                        "cancelled".to_string()
-                                    },
-                                );
+                                skip_reason = Some("cancelled".to_string());
                                 break;
                             }
                         }
@@ -466,14 +424,16 @@ pub(crate) async fn run_batch_borrowed(
                 }
             }
 
-            let res: Result<RunOutput, String> = if let Some(reason) = skip_reason {
+            // Publish failure before releasing capacity to a queued sibling.
+            let mut held = None;
+            let mut res: Result<RunOutput, String> = if let Some(reason) = skip_reason {
                 Err(reason)
             } else if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                 Err("cancelled".to_string())
             } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                 Err("skipped: fail_fast aborted batch".to_string())
             } else {
-                let maybe_permit = match job_cancel.as_ref() {
+                let maybe_permit = match cancel.as_ref() {
                     Some(jc) => {
                         tokio::select! {
                             p = sem.acquire() => Some(p.map_err(|e| format!("semaphore error: {e}"))?),
@@ -486,7 +446,8 @@ pub(crate) async fn run_batch_borrowed(
                             .map_err(|e| format!("semaphore error: {e}"))?,
                     ),
                 };
-                if let Some(_permit) = maybe_permit {
+                if let Some(permit) = maybe_permit {
+                    held = Some(permit);
                     if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                         Err("cancelled".to_string())
                     } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
@@ -499,13 +460,11 @@ pub(crate) async fn run_batch_borrowed(
                             root,
                             if dep_env.is_empty() { None } else { Some(&dep_env) },
                             dep_allowed_files,
-                            job_cancel.clone(),
+                            cancel.clone(),
                         )
                         .await
                         .map_err(|e| e.to_string())
                     }
-                } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
-                    Err("skipped: fail_fast aborted batch".to_string())
                 } else {
                     Err("cancelled".to_string())
                 }
@@ -514,14 +473,24 @@ pub(crate) async fn run_batch_borrowed(
             let ok = res.as_ref().is_ok_and(|run| !run.failed());
             if fail_fast && !ok {
                 aborted.store(true, Ordering::Release);
-                batch_cancel.cancel();
+                notify.notify_waiters();
             }
 
+            drop(held);
             if let Some(idx) = my_idx {
-                let out_val = res
-                    .as_ref()
-                    .map(|run| dependency_value(&run.stdout).to_owned())
-                    .unwrap_or_default();
+                let out_val = res.as_mut().map(|run| {
+                    let full = run.stdout.trim_end_matches(['\r', '\n']);
+                    let prefix = dependency_value(full);
+                    if prefix.len() < full.len() || run.stdout_truncated {
+                        let id = job.id.as_deref().expect("assigned job id");
+                        let note = format!("$OUT_{id} is incomplete; use $FILE_{id} for captured output");
+                        run.hint = Some(match run.hint.take() {
+                            Some(h) if !h.is_empty() => format!("{h} · {note}"),
+                            _ => note,
+                        });
+                    }
+                    prefix.to_owned()
+                }).unwrap_or_default();
                 let file = if file_referenced_ids.contains(&idx) {
                     match &res {
                         Ok(run) => DependencyFile::save(run.stdout.clone()).await,
@@ -533,8 +502,6 @@ pub(crate) async fn run_batch_borrowed(
                     DependencyFile::NotRequested
                 };
                 done_states.lock()[idx] = Some(JobDone { ok, out_val, file });
-                notify.notify_waiters();
-            } else if fail_fast && !ok {
                 notify.notify_waiters();
             }
 
@@ -626,9 +593,30 @@ mod tests {
         assert_eq!(dep_env[&OsString::from("OUT_a")], "payload");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fail_fast_spares_admitted_jobs_but_caller_cancel_does_not() {
+        let job = |cmd: &str| BatchJob {
+            cmd: cmd.to_owned(), id: None, cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![],
+        };
+        let jobs = [job("sleep 0.2 && echo completed"), job("false"), job("echo queued")];
+        let batch = run_batch_borrowed(&jobs, Some(2), None, true, None).await;
+        assert_eq!(batch.results[0].as_ref().unwrap().stdout.trim(), "completed");
+        assert!(batch.results[1].as_ref().unwrap().failed());
+        assert!(batch.results[2].as_ref().unwrap_err().contains("skipped"));
+        let jobs = [job("sleep 3 && echo unexpected"), job("echo queued")];
+        let cancel = CancelHandle::new();
+        let run = run_batch_borrowed(&jobs, Some(1), None, true, Some(cancel.clone()));
+        let stop = async { tokio::time::sleep(std::time::Duration::from_millis(50)).await; cancel.cancel(); };
+        let (out, ()) = tokio::join!(run, stop);
+        assert!(!out.results[0].as_ref().is_ok_and(|r| !r.failed()));
+        assert!(out.results[1].is_err());
+    }
+
     #[test]
     fn dependency_value_trims_before_clipping_at_a_utf8_boundary() {
-        assert_eq!(dependency_value("value \t\r\n"), "value");
+        assert_eq!(dependency_value("value \t\r\n"), "value \t");
+        assert_eq!(dependency_value("a\0b"), "a");
         let exact = format!("{}日", "a".repeat(16_381));
         assert_eq!(dependency_value(&exact), exact);
         let prefix = format!("{} ", "a".repeat(16_382));

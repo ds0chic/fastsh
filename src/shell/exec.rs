@@ -4671,12 +4671,23 @@ pub async fn run_command_with_root(
     run_command_with_root_cancel(cmd, cwd, timeout_ms, root, None).await
 }
 
-/// Runs a single CLI command string, skipping dead cache/watcher setup on direct one-shot built-ins.
+/// Only CLI run may inherit redirected input; shell/MCP/batch callers use EOF.
+#[cfg(test)]
 pub async fn run_cli_command_with_root(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
     root: Option<&Path>,
+) -> anyhow::Result<RunOutput> {
+    run_cli(cmd, cwd, timeout_ms, root, Some(false)).await
+}
+
+pub async fn run_cli(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    stdin: Option<bool>,
 ) -> anyhow::Result<RunOutput> {
     run_command_with_root_env_and_files_cancel_opts(
         cmd,
@@ -4687,8 +4698,91 @@ pub async fn run_cli_command_with_root(
         Vec::new(),
         None,
         true,
+        if stdin == Some(false) {
+            None
+        } else {
+            cli_input(stdin == Some(true))
+        },
     )
     .await
+}
+
+#[cfg(unix)]
+fn cli_input(force: bool) -> Option<ShellPipeReader> {
+    use std::os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::FileTypeExt,
+    };
+    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().ok()?);
+    let kind = file.metadata().ok()?.file_type();
+    if kind.is_file() {
+        return Some(ShellPipeReader::from_std(file));
+    }
+    let mut fd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Do not wait forever on an idle stdin pipe inherited from an agent harness.
+    if !force
+        && (!(kind.is_fifo() || kind.is_socket()) || unsafe { libc::poll(&mut fd, 1, 5) } <= 0)
+    {
+        return None;
+    }
+    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(
+        std::os::fd::OwnedFd::from(file),
+    )))
+}
+
+#[cfg(windows)]
+fn cli_input(force: bool) -> Option<ShellPipeReader> {
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_BROKEN_PIPE},
+        Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN},
+        System::Pipes::PeekNamedPipe,
+    };
+    let stdin = std::io::stdin();
+    let raw = stdin.as_raw_handle();
+    if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // The standard input object keeps the borrowed OS handle alive until duplication.
+    let owned = unsafe { BorrowedHandle::borrow_raw(raw) }
+        .try_clone_to_owned()
+        .ok()?;
+    let handle = owned.as_raw_handle();
+    match unsafe { GetFileType(handle) } {
+        FILE_TYPE_DISK => return Some(ShellPipeReader::from_std(File::from(owned))),
+        FILE_TYPE_UNKNOWN => return None,
+        FILE_TYPE_PIPE if !force => {
+            let ready = || unsafe {
+                let mut available = 0;
+                let ok = PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                );
+                if ok != 0 {
+                    available != 0
+                } else {
+                    GetLastError() == ERROR_BROKEN_PIPE
+                }
+            };
+            if !ready() {
+                std::thread::sleep(Duration::from_millis(5));
+                if !ready() {
+                    return None;
+                }
+            }
+        }
+        _ if !force => return None,
+        _ => {}
+    }
+    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned)))
 }
 
 /// Runs a single command string with optional `--root` fence and cooperative cancellation.
@@ -5288,6 +5382,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         allowed_read_files,
         cancel,
         false,
+        None,
     )
     .await
 }
@@ -5302,6 +5397,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
+    cli_stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
     let start = Instant::now();
@@ -5348,7 +5444,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         timeout_ms,
         cancel: cancel.as_ref(),
     };
-    let allow_direct = extra_env.is_none_or(HashMap::is_empty);
+    let allow_direct = cli_stdin.is_none() && extra_env.is_none_or(HashMap::is_empty);
     if allow_direct {
         if let Some(simple) = trivial_micro_command(cmd) {
             if let Some(out) = direct.try_run(simple, true).await? {
@@ -5524,14 +5620,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     }
                 }
 
-                let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
+                let stdin = cli_stdin.unwrap_or_else(|| match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
                     Ok(f) => ShellPipeReader::from_std(f),
                     Err(_) => {
                         let (r, w) = pipe();
                         drop(w);
                         r
                     }
-                };
+                });
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 

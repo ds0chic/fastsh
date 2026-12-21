@@ -316,10 +316,15 @@ impl SessionOutputState {
     }
 }
 
+#[cfg(windows)]
+use runner_win::SessionInput;
+#[cfg(unix)]
+type SessionInput = OwnedHandle;
+
 struct Session {
     pid: u32,
     job: Arc<OwnedHandle>,
-    stdin_write: Arc<parking_lot::Mutex<Option<OwnedHandle>>>,
+    stdin_write: Arc<parking_lot::Mutex<Option<SessionInput>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     abort_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
@@ -577,7 +582,7 @@ impl SessionManager {
         #[cfg(windows)]
         let mut child = match resolve_session_command(cmd, &resolved_cwd, &env)? {
             SessionLaunch::Direct(program, args, launch_env) => {
-                ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env)?
+                ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env, ChildMode::Session)?
             }
             SessionLaunch::CmdRaw(raw_cmd) => {
                 ManagedChild::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
@@ -686,7 +691,7 @@ impl SessionManager {
         let session = Session {
             pid,
             job,
-            stdin_write: Arc::new(parking_lot::Mutex::new(Some(stdin_h))),
+            stdin_write: Arc::new(parking_lot::Mutex::new(Some(stdin_h.into()))),
             shared: shared.clone(),
             abort_flag,
             shutdown_event,
@@ -900,11 +905,17 @@ impl SessionManager {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
+        #[cfg(windows)]
+        let shutdown;
         let (stdin_arc, shared) = {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
+            #[cfg(windows)]
+            {
+                shutdown = sess.abort_flag.clone();
+            }
             (sess.stdin_write.clone(), sess.shared.clone())
         };
         let wait_cap = if wait_spec.is_some() {
@@ -918,7 +929,14 @@ impl SessionManager {
             .map(|end| ConsumerTurn::acquire(&shared, end, once, true, cancel))
             .transpose()?;
         let start_cursor = {
-            let stdin_guard = match deadline {
+            #[cfg(windows)]
+            let write_end = deadline.filter(|_| !once).unwrap_or_else(|| {
+                t0 + Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1, 30_000))
+            });
+            #[cfg(windows)]
+            let mut stdin_guard = lock_stdin_until(&stdin_arc, write_end, once, cancel)?;
+            #[cfg(unix)]
+            let mut stdin_guard = match deadline {
                 Some(deadline) => lock_stdin_until(&stdin_arc, deadline, once, cancel)?,
                 None if cancel.is_some() => loop {
                     check_session_cancel(cancel)?;
@@ -928,9 +946,6 @@ impl SessionManager {
                 },
                 None => stdin_arc.lock(),
             };
-            let stdin_h = stdin_guard
-                .as_ref()
-                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
             // Capture the cursor under the stdin lock. After admission to the
             // native write, timeout/cancellation can no longer say "input not sent".
             let cursor = locked_input_cursor(&stdin_guard, &shared, id, once)?;
@@ -938,6 +953,12 @@ impl SessionManager {
             if !once && deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(STDIN_NOT_SENT.into());
             }
+            let stdin_h = stdin_guard
+                .as_mut()
+                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+            #[cfg(windows)]
+            stdin_h.deliver(input.as_bytes(), write_end, cancel, Some(&shutdown))?;
+            #[cfg(unix)]
             runner_win::write_all_handle(stdin_h, input.as_bytes())?;
             cursor
         };
