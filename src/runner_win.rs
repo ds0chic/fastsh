@@ -1,3 +1,9 @@
+#[path = "runner_win/git_msys.rs"]
+mod git_msys;
+
+#[path = "runner_win/git_install.rs"]
+mod git_install;
+
 use std::borrow::Cow;
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{HashMap, HashSet};
@@ -546,7 +552,10 @@ pub fn resolve_executable(
         }
     }
 
-    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+    let Some(resolved) = found else {
+        // Do not cache a fallback: an executable added to PATH must win immediately.
+        return git_install::on_miss(cmd_name, &exts).ok_or_else(|| format_command_not_found(&raw));
+    };
 
     {
         let mut guard = cache.write();
@@ -646,6 +655,9 @@ pub fn resolve_all_executables(
             }
         }
     }
+    if out.is_empty() {
+        out.extend(git_install::on_miss(cmd_name, &exts));
+    }
     out
 }
 
@@ -719,6 +731,9 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
+    if git_msys::applies(program) {
+        return git_msys::build(&cmdline, args);
+    }
     let is_cmd = is_cmd_exe_program(program);
     let mut after_cmd_exec_flag = false;
     let mut i = 0usize;
