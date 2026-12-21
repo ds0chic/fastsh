@@ -3086,6 +3086,9 @@ fn scan_shell_syntax(
             | ShellScanScope::BraceGroup
             | ShellScanScope::BraceWord => {
                 match b {
+                    b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                        return Err("shell parse error: ANSI-C quoting ($'...') is unsupported; use printf for escapes".into());
+                    }
                     b' ' | b'\t' | b'\r' => {
                         // Word-embedded `{` cannot span whitespace; command-group `{ ...; }` stays open.
                         while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
