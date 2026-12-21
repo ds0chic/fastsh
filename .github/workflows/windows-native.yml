@@ -2,12 +2,18 @@ name: Native Windows CLI packages
 
 on:
   workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   build-windows:
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
     name: Build Windows ${{ matrix.name }} Standalone
     runs-on: ${{ matrix.os }}
     permissions:
@@ -29,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
@@ -81,6 +87,7 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -cne $env:SOURCE_SHA) { throw 'Unexpected CLI source commit' }
           $argsList = @(
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',

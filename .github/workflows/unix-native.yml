@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -16,6 +20,8 @@ concurrency:
 
 jobs:
   unix:
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
     name: ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
@@ -38,9 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
       - name: Set up native toolchain
         run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           rustup toolchain install 1.100.1 --profile minimal --component clippy
           rustc -vV
           uname -sm
