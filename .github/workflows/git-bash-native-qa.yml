@@ -1,0 +1,42 @@
+name: Isolated Git Bash compatibility gate
+on:
+  push:
+    branches: [qa/fastsh-157-gitbash-tail-20261221]
+permissions:
+  contents: read
+jobs:
+  windows-git-bash:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build pinned candidate for Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'checkout mismatch' }
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'wrong native architecture' }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked --bin fastsh
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Run four native encoder and discovery unit tests
+        shell: pwsh
+        run: |
+          $output = cargo +1.100.1 test --locked --bin fastsh 'runner_win::git_' -- --test-threads=1
+          $code = $LASTEXITCODE
+          $output
+          if ($code -ne 0) { exit $code }
+          if (($output -join ' ') -notmatch 'test result: ok\. 4 passed; 0 failed;') { throw 'missing focused unit tests' }
+      - name: Compare ordinary arguments and executable lookup with real Git for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe=(Resolve-Path 'target/debug/fastsh.exe').Path
+          $sha=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          Write-Host "candidate $env:GITHUB_SHA exe $sha"
+          git --version
+          & ./scripts/qa-native-git-bash.ps1 -Fastsh $exe -Sha256 $sha -Scope 175
+          & ./scripts/qa-native-git-bash.ps1 -Fastsh $exe -Sha256 $sha -Scope 177
