@@ -4989,6 +4989,9 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                 i += 1;
             }
             let id = src[start..i].to_string();
+            if id == "getline" {
+                return Err("awk: getline is not supported by built-in awk".into());
+            }
             expect_regex = matches!(
                 id.as_str(),
                 "print" | "printf" | "return" | "in" | "else" | "do"
@@ -6754,6 +6757,16 @@ mod tests {
             let r = crate::shell::run_command(cmd, None, None).await.unwrap();
             assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
             assert_eq!(r.stdout, "2 a b\n", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn awk_getline_is_rejected_but_not_inside_strings_regexps_or_comments() {
+        for program in ["{getline; print $0}", "{getline x}", "BEGIN {print (getline < \"input\")}"] {
+            assert!(parse_awk_program(program).unwrap_err().contains("getline"));
+        }
+        for program in [r#"BEGIN {print "getline"}"#, "/getline/ {print}", "# getline\n{print}", "{getline_count=1; print getline_count}"] {
+            assert!(parse_awk_program(program).is_ok(), "{program}");
         }
     }
 
