@@ -6559,13 +6559,14 @@ mod tests {
             allowed_read_files: Arc::new(Vec::new()),
         };
 
-        // cut: CRLF input loses the CR in chars/fields modes, keeps it as a
-        // countable byte in bytes mode, and a missing trailing newline still
-        // gets one appended per line.
+        // Fields/chars keep source CRLF as the record terminator. Bytes mode
+        // selects CR as data. An unterminated logical record gets a final LF.
         let (c, out, _) = run_line_tool("cut", &["-d", " ", "-f2"], b"a b\r\nc d\r\n", &base, &ctx);
-        assert_eq!((c, out.as_slice()), (0, b"b\nd\n".as_slice()));
-        let (c, out, _) = run_line_tool("cut", &["-c1-2"], b"ab\r\ncd", &base, &ctx);
-        assert_eq!((c, out.as_slice()), (0, b"ab\ncd\n".as_slice()));
+        assert_eq!((c, out.as_slice()), (0, b"b\r\nd\r\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-c1-2"], b"ab\r\ncd\nef", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"ab\r\ncd\nef\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-c2"], b"a\r", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\r\n".as_slice()));
         let (c, out, _) = run_line_tool("cut", &["-b3-3"], b"ab\r\ncd\r\n", &base, &ctx);
         assert_eq!((c, out.as_slice()), (0, b"\r\n\r\n".as_slice()));
         let (c, out, _) = run_line_tool("cut", &["-b1-2"], b"", &base, &ctx);
@@ -6591,6 +6592,9 @@ mod tests {
             (c, out.as_slice()),
             (0, b"     1\ta\n     2\t\n     3\tb\n".as_slice())
         );
+
+        let (c, out, _) = run_line_tool("nl", &["-ba"], b"a\r\nb\nc", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"     1\ta\r\n     2\tb\n     3\tc\n".as_slice()));
 
         // fold: CRLF CR is trimmed before wrapping, spaces mode breaks at spaces.
         let (c, out, _) =

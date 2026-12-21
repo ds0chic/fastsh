@@ -4411,7 +4411,14 @@ mod tests {
         fs::write(base.join("crlf.txt"), b"a\r\nb\r\nc").unwrap();
         let (sc, sout, serr) = run_slice_sync(&["crlf.txt:1-9".into()], &base, &ctx);
         assert_eq!(sc, 0, "err: {serr}");
-        assert_eq!(sout, "==> crlf.txt:1-3 (of 3) <==\n1: a\n2: b\n3: c\n");
+        assert_eq!(sout, "==> crlf.txt:1-3 (of 3) <==\n1: a\r\n2: b\r\n3: c\n");
+
+        // Slice is a line renderer: preserve each source CRLF, keep a bare CR as
+        // payload, and terminate the displayed last line even without a source LF.
+        fs::write(base.join("mixed.txt"), b"a\r\nb\nc\r").unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["mixed.txt:1-3".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> mixed.txt:1-3 (of 3) <==\n1: a\r\n2: b\n3: c\r\n");
 
         fs::write(base.join("empty.txt"), b"").unwrap();
         let (sc, sout, serr) = run_slice_sync(&["empty.txt:1-2".into()], &base, &ctx);

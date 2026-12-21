@@ -5565,7 +5565,21 @@ mod tests {
         fs::write(&shared, enabled.to_string()).unwrap();
         fs::create_dir(&legacy).unwrap();
         for dry in [true, false] {
-            assert!(install(dry).contains("cannot verify fastsh settings"));
+            // Unreadable is an invalid preview, not a disabled/conflicting preference.
+            // A live mixed-host install still succeeds for the healthy Claude target.
+            let report = if dry {
+                let before = fs::read(&claude).unwrap();
+                let err = run_install_filtered(&homes, &exe, true, None, true, false, Some(&only))
+                    .unwrap_err();
+                assert!(err.contains("install preview failed") && err.contains("Claude Code"));
+                assert_eq!(fs::read(&claude).unwrap(), before);
+                err
+            } else {
+                let report = install(false);
+                assert!(read_json_object_or_empty(&claude).unwrap()["mcpServers"]["fastsh"].is_object());
+                report
+            };
+            assert!(report.contains("cannot verify fastsh settings"));
             assert_eq!(read_json_object_or_empty(&shared).unwrap(), enabled);
             assert!(legacy.is_dir());
             assert!(!is_hook_host_configured(HookHost::Antigravity, &homes));
