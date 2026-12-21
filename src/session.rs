@@ -688,10 +688,12 @@ impl SessionManager {
         });
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        #[cfg(windows)]
+        let stdin_h = SessionInput::from(stdin_h);
         let session = Session {
             pid,
             job,
-            stdin_write: Arc::new(parking_lot::Mutex::new(Some(stdin_h.into()))),
+            stdin_write: Arc::new(parking_lot::Mutex::new(Some(stdin_h))),
             shared: shared.clone(),
             abort_flag,
             shutdown_event,
