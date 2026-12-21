@@ -2255,7 +2255,10 @@ pub fn run_install_filtered(
                                 let note = if bak { " (backup saved)" } else { "" };
                                 out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
                             }
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            Err(e) => {
+                                if dry_run { failed_count += 1; }
+                                out.push_str(&format!("  ✗ failed {}: {e}\n", path.display()));
+                            }
                         }
                     }
                     HookTarget::Standalone {
@@ -5818,6 +5821,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&empty_base);
+    }
+
+    #[test]
+    fn install_preview_reports_invalid_hook_without_writing() {
+        let (base, homes) = temp_homes("bad_preview_hook");
+        let dir = homes.user_profile.join(".gemini/config");
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("mcp_config.json");
+        let hooks = dir.join("hooks.json");
+        fs::write(&config, "{}").unwrap();
+        fs::write(&hooks, "{broken").unwrap();
+        let err = run_install_filtered(&homes, &std::env::current_exe().unwrap(), true, None, true, false,
+            Some(&["antigravity".to_string()])).unwrap_err();
+        assert!(err.contains("hooks.json") && err.contains("preview failed"), "{err}");
+        assert_eq!(fs::read_to_string(config).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(hooks).unwrap(), "{broken");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
