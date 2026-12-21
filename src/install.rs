@@ -1997,7 +1997,6 @@ pub fn run_install_filtered(
     let mut detected_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
-    let mut invalid_previews = 0usize;
     out.push_str("Agents:\n");
 
     let agy = allowed("antigravity").then(|| antigravity_state(&targets));
@@ -2082,7 +2081,7 @@ pub fn run_install_filtered(
                     .and_then(|mut v| json_ensure_obj_path(&mut v, path).map(|_| ()))
                 {
                     t.detected = false;
-                    invalid_previews += 1;
+                    failed_count += 1;
                     out.push_str(&format!("  ✗ {:<15} invalid {}: {e}\n", t.name, t.config_path.display()));
                     continue;
                 }
@@ -2317,8 +2316,8 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if invalid_previews > 0 {
-        return Err(format!("{out}\ninstall preview failed for {invalid_previews} detected target(s)"));
+    if dry_run && failed_count > 0 {
+        return Err(format!("{out}\ninstall preview failed for {failed_count} detected target(s)"));
     }
     if !dry_run && failed_count > 0 && succeeded_count == 0 {
         return Err(format!(
