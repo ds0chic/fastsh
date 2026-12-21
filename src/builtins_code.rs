@@ -3757,7 +3757,7 @@ fn render_slice_file_streaming(
     let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
     let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
     let mut line_count = 0usize;
-    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut selected: Vec<(usize, String, bool)> = Vec::new();
     let mut range_idx = 0usize;
     {
         let mut on_seg = |seg: &[u8], terminated: bool| {
@@ -3767,8 +3767,7 @@ fn render_slice_file_streaming(
             }
             if range_idx < ranges.len() && line_count >= ranges[range_idx].0 {
                 let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
-                let clean = line_cow.trim_end_matches('\r');
-                selected.push((line_count, clean.to_string()));
+                selected.push((line_count, line_cow.into_owned(), terminated && seg.ends_with(b"\r")));
             }
         };
         let mut pump = SegmentPump::new(&mut on_seg, preserve_bom, count_lossy);
@@ -3813,7 +3812,7 @@ fn render_slice_file_streaming(
         for &(start, end) in &valid_ranges {
             let mut common_indent: Option<&str> = None;
             while selected_index < selected.len() && selected[selected_index].0 <= end {
-                let (selected_line_number, ref line) = selected[selected_index];
+                let (selected_line_number, ref line, _) = selected[selected_index];
                 if selected_line_number >= start && !line.trim().is_empty() {
                     let indent_len = line.trim_start_matches([' ', '\t']).len();
                     let indent = &line[..line.len() - indent_len];
@@ -3840,7 +3839,7 @@ fn render_slice_file_streaming(
 
     let mut current_range = 0usize;
     let mut previous_range = None;
-    for (line_number, line) in &selected {
+    for (line_number, line, crlf) in &selected {
         while current_range < valid_ranges.len() && *line_number > valid_ranges[current_range].1 {
             current_range += 1;
         }
@@ -3874,6 +3873,7 @@ fn render_slice_file_streaming(
         if truncated && max_cols != Some(0) {
             out.push('…');
         }
+        if *crlf { out.push('\r'); }
         out.push('\n');
         previous_range = Some(current_range);
     }

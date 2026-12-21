@@ -1586,7 +1586,7 @@ struct SliceSection<'a> {
 }
 
 fn parse_slice_header_line(line: &str) -> Option<(&str, usize, usize, bool)> {
-    let inner = line.strip_prefix("==> ")?.strip_suffix(" <==")?;
+    let inner = line.strip_suffix('\r').unwrap_or(line).strip_prefix("==> ")?.strip_suffix(" <==")?;
     let (spec_part, meta_part) = inner.rsplit_once(" (of ")?;
     let past_eof = meta_part.contains("past EOF");
     let colon = spec_part.rfind(':')?;
@@ -1619,7 +1619,7 @@ fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
             let expected = end_line.saturating_sub(start_line).saturating_add(1);
             let capped = body_start_idx.saturating_add(expected).min(next_hdr);
             // Exclude the single blank separator line between multi-target sections if present.
-            if next_hdr < lines.len() && capped == next_hdr && next_hdr > body_start_idx && lines[next_hdr - 1].is_empty() {
+            if next_hdr < lines.len() && capped == next_hdr && next_hdr > body_start_idx && matches!(lines[next_hdr - 1], "" | "\r") {
                 next_hdr - 1
             } else {
                 capped
@@ -1651,7 +1651,7 @@ fn take_lossless_line_prefix_iter<'a>(
     };
     let clipped_first = || {
         let head = fit_head_utf8_fence_safe(first, byte_cap);
-        (usize::from(!head.is_empty()), head)
+        (0, head)
     };
     if byte_cap == 0 || first.len() > byte_cap {
         return clipped_first();
@@ -1773,7 +1773,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
     let sections = parse_slice_sections(&lines);
     if sections.is_empty() {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
@@ -1834,7 +1834,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         } else if eff_kept < kept_raw {
             // Trim orphan trailing header & preceding blank separator line.
             let mut trimmed_kept = eff_kept;
-            while trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
+            while trimmed_kept > 0 && matches!(lines[trimmed_kept - 1], "" | "\r") {
                 trimmed_kept -= 1;
             }
             let (_, rebuilt) = take_lossless_line_prefix(&lines[..trimmed_kept], body_cap);
@@ -2025,7 +2025,7 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
     let total_lines = lines.len();
     let file_prefixed = is_grep_file_prefixed(&lines);
     let spill_footer = spill_footer_for_hint(hint);
@@ -2100,7 +2100,7 @@ fn format_exact_read_overflow(
     }
     // Reuse the first line across budget retries and count only from its
     // terminator onward. A single huge line must not be scanned repeatedly.
-    let mut lines = text.lines().peekable();
+    let mut lines = text.split_terminator('\n').peekable();
     let first_len = lines.peek().map_or(0, |line| line.len());
     let total_lines = layout::line_breaks(&text[first_len..]) + usize::from(!text.ends_with('\n'));
     let spill_footer = spill_footer_for_hint(hint);
@@ -2117,9 +2117,13 @@ fn format_exact_read_overflow(
             String::new()
         } else {
             match (kind, single_file) {
-                (ExactReadKind::Cat, Some(file)) if kept > 0 => {
+                (ExactReadKind::Cat, Some(file)) => {
                     let target = shell_quote_slice_target(file, kept + 1, total_lines);
-                    format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    if kept == 0 {
+                        format!("[L1 clipped mid-line — continue: slice {target}]")
+                    } else {
+                        format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    }
                 }
                 (ExactReadKind::Diff, _) => {
                     let mut rem_files: Vec<&str> = Vec::new();
@@ -2133,7 +2137,7 @@ fn format_exact_read_overflow(
                             if !rem_files.contains(&f) {
                                 rem_files.push(f);
                             }
-                        } else if let Some(f) = l.strip_prefix("+++ b/") {
+                        } else if let Some(f) = l.trim_end_matches('\r').strip_prefix("+++ b/") {
                             if !rem_files.contains(&f) {
                                 rem_files.push(f);
                             }
@@ -2837,7 +2841,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_prefix_preserves_normalized_lines_and_continuation_offsets() {
+    fn exact_prefix_preserves_mixed_eols_and_continuation_offsets() {
         for (ending, total) in [("", 5), ("\n", 5), ("\r\n", 5), ("\r", 5), ("\n\n", 6)] {
             let input = format!("🐈\r\n\r\nβ\n{}\nlast{ending}", "z".repeat(500));
             let render =
@@ -2845,13 +2849,13 @@ mod tests {
             assert_eq!(
                 render(ExactReadKind::Cat, Some("my file.txt")),
                 format!(
-                    "🐈\n\nβ\n[truncated at L3/{total} — continue: slice 'my file.txt:4-{total}']"
+                    "🐈\r\n\r\nβ\n[truncated at L3/{total} — continue: slice 'my file.txt:4-{total}']"
                 )
             );
             assert_eq!(
                 render(ExactReadKind::Lines, None),
                 format!(
-                    "🐈\n\nβ\n[truncated at line 3/{total} (+{} more lines)]",
+                    "🐈\r\n\r\nβ\n[truncated at line 3/{total} (+{} more lines)]",
                     total - 3
                 )
             );
@@ -2863,12 +2867,12 @@ mod tests {
         let input = format!("~~~rs\r\nα\n{}\n~~~\n", "z".repeat(500));
         assert_eq!(
             format_exact_read_overflow(&input, &ExactReadKind::Lines, None, 216, &JumpHint::None),
-            "~~~rs\nα\n~~~\n[truncated at line 2/4 (+2 more lines)]"
+            "~~~rs\r\nα\n~~~\n[truncated at line 2/4 (+2 more lines)]"
         );
         let input = format!("{}\ntail", "界".repeat(100));
         assert_eq!(
             take_lossless_line_prefix_iter(input.lines(), 8),
-            (1, "界界".to_string())
+            (0, "界界".to_string())
         );
         assert_eq!(
             take_lossless_line_prefix_iter(input.lines(), 0),
@@ -2881,10 +2885,9 @@ mod tests {
         let long = "λ".repeat(16 * 1024);
         for end in ["", "\n", "\r\n", "\r"] {
             let input = format!("{long}{end}");
-            assert_eq!(
-                format_exact_read_overflow(&input, &ExactReadKind::Cat, None, 256, &JumpHint::None),
-                &long[..250]
-            );
+            let rendered = format_exact_read_overflow(&input, &ExactReadKind::Cat, Some("a"), 256, &JumpHint::None);
+            assert!(rendered.len() <= 256 && rendered.starts_with('λ'));
+            assert!(rendered.contains("L1 clipped mid-line") && rendered.contains("continue: slice a:1-1"));
         }
     }
 

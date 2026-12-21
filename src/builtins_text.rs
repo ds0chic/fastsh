@@ -309,7 +309,8 @@ pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let res = {
         let mut on_line = |seg: &[u8], terminated: bool| {
             let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
-            let clean = line_cow.trim_end_matches('\r');
+            let clean = line_cow.as_ref();
+            let eol: &[u8] = if terminated && seg.ends_with(b"\r") { b"\r\n" } else { b"\n" };
             match active_mode {
                 "chars" => {
                     if let Some(ref spec) = chars_spec {
@@ -319,7 +320,7 @@ pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
                                 writer.write(ch.encode_utf8(&mut tmp).as_bytes());
                             }
                         }
-                        writer.write(b"\n");
+                        writer.write(eol);
                     }
                 }
                 _ => {
@@ -327,7 +328,7 @@ pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         if !clean.contains(delim) {
                             if !only_delimited {
                                 writer.write(clean.as_bytes());
-                                writer.write(b"\n");
+                                writer.write(eol);
                             }
                             return;
                         }
@@ -341,7 +342,7 @@ pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
                                 writer.write(part.as_bytes());
                             }
                         }
-                        writer.write(b"\n");
+                        writer.write(eol);
                     }
                 }
             }
@@ -1150,7 +1151,8 @@ pub(crate) fn run_nl_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let res = {
         let mut on_line = |seg: &[u8], terminated: bool| {
             let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
-            let clean = line_cow.trim_end_matches('\r');
+            let clean = line_cow.as_ref();
+            let eol: &[u8] = if terminated && seg.ends_with(b"\r") { b"\r\n" } else { b"\n" };
             if !number_empty && clean.trim().is_empty() {
                 writer.write(spaces.as_bytes());
             } else {
@@ -1175,7 +1177,7 @@ pub(crate) fn run_nl_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
             writer.write(sep.as_bytes());
             writer.write(clean.as_bytes());
-            writer.write(b"\n");
+            writer.write(eol);
         };
         for_each_input_line(
             &files,
