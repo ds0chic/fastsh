@@ -1,0 +1,85 @@
+{
+  "artifacts": {
+    "fastsh-linux-arm64": {
+      "artifact": 17418786776,
+      "attempt": 1,
+      "bytes": 5563289,
+      "digest": "sha256:b0d1718ca81882b826f2ee7ec7bdefdf22f4954b592adbd680a8c192d64a68c0",
+      "job": 156622706341
+    },
+    "fastsh-linux-x86_64": {
+      "artifact": 17419210055,
+      "attempt": 1,
+      "bytes": 5893076,
+      "digest": "sha256:b731279a1c6383cb3cd163af895838299b9174fdb05525f4e5717648f012d6d6",
+      "job": 156622706322
+    },
+    "fastsh-macos-arm64": {
+      "artifact": 17418761497,
+      "attempt": 1,
+      "bytes": 5432031,
+      "digest": "sha256:721645413b9d26cb70f6ee6c180e9a7a8707d71d21015a757e0def912275df29",
+      "job": 156622706334
+    },
+    "fastsh-windows-amd64": {
+      "artifact": 17419111139,
+      "attempt": 1,
+      "bytes": 6808146,
+      "digest": "sha256:589ddf58ad673ea0149c718510d23bb9c9f2e8df7379e65c624151ab8fc494e3",
+      "job": 156622706196
+    },
+    "fastsh-windows-arm64": {
+      "artifact": 17418572142,
+      "attempt": 1,
+      "bytes": 6427240,
+      "digest": "sha256:696d427bb6ed355ecbd13e43f93156780c210778b499f71e7ab20a627c480d3a",
+      "job": 156622705978
+    }
+  },
+  "branch": "qa/fastsh-v1.5.8-native-r4-ac911057",
+  "native_payloads": {
+    "fastsh-linux-arm64": {
+      "asset_bytes": 5585421,
+      "asset_sha256": "776e982f0551e4e6dbe76df97b0cbedf5e8fba46f1a77a5622d3b57d990542c0",
+      "binary_bytes": 12795008,
+      "binary_sha256": "3b4dfe13d9aa2e27ddf36b272224f20707672b5887be3de5cd98398194cf9c26",
+      "name": "fastsh-linux-arm64.tar.gz",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    "fastsh-linux-x86_64": {
+      "asset_bytes": 5910163,
+      "asset_sha256": "5fc0b423760de7af27c88e06276aac4a82930dcb7ec631256ef37b27b55c7b6e",
+      "binary_bytes": 14263624,
+      "binary_sha256": "70e9738be8db6f47e809f8eaf227d08538ab18fbfc418d52f9cd4a3b9137bbd5",
+      "name": "fastsh-linux-x86_64.tar.gz",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    "fastsh-macos-arm64": {
+      "asset_bytes": 5441426,
+      "asset_sha256": "5dc84580b623c86534267012a7122a5a4482b78e7a38996f9d22a65efb1e8c30",
+      "binary_bytes": 12219856,
+      "binary_sha256": "f039aabe20b2134f6faf9c4161b89744b0841c448a684d9293cb69bc93a7ca9f",
+      "name": "fastsh-macos-arm64.tar.gz",
+      "target": "aarch64-apple-darwin"
+    },
+    "fastsh-windows-amd64": {
+      "asset_bytes": 17401344,
+      "asset_sha256": "a5ca425423d2ff47f49ef9f5f65a49e2a764eb991536e59a35a66f72920c63b6",
+      "binary_bytes": 17401344,
+      "binary_sha256": "a5ca425423d2ff47f49ef9f5f65a49e2a764eb991536e59a35a66f72920c63b6",
+      "name": "fastsh-windows-x86_64.exe",
+      "target": "x86_64-pc-windows-msvc"
+    },
+    "fastsh-windows-arm64": {
+      "asset_bytes": 15301120,
+      "asset_sha256": "a01502e7bd1751edba4178091d384c49f20c384ef996e04ebd5d834965242b83",
+      "binary_bytes": 15301120,
+      "binary_sha256": "a01502e7bd1751edba4178091d384c49f20c384ef996e04ebd5d834965242b83",
+      "name": "fastsh-windows-arm64.exe",
+      "target": "aarch64-pc-windows-msvc"
+    }
+  },
+  "run": 50755693528,
+  "source": "ac911057a3a0c25d27fea1cc645e24bac5b52807",
+  "workflow": "781fff58d3e3a434f6c747b2622bd2076bc46eec"
+}
