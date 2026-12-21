@@ -20,7 +20,7 @@ fn registry_path(hive: HKEY, key: &str, name: &str, view: u32) -> Option<PathBuf
         RegGetValueW(hive, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | view,
             null_mut(), buf.as_mut_ptr().cast(), &mut bytes)
     };
-    if rc != 0 || bytes % 2 != 0 {
+    if rc != 0 || !bytes.is_multiple_of(2) {
         return None;
     }
     let raw = buf.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
