@@ -804,6 +804,7 @@ enum JqStrPartRaw {
 #[derive(Clone, Debug, PartialEq)]
 enum JqTokKind {
     Dot,
+    Tsv,
     Ident(String),
     Var(String),
     Int(i64),
@@ -1066,6 +1067,11 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
                     .next().unwrap_or_default();
                 if !matches!(format, "base64" | "base64d" | "uri" | "csv" | "tsv" | "sh" | "html" | "text" | "json") {
                     return Err(format!("jq: unknown format @{format}").into());
+                }
+                if format == "tsv" {
+                    toks.push(JqTok { kind: JqTokKind::Tsv, ws_before: cur_ws });
+                    i += 4;
+                    continue;
                 }
                 return Err(JqParseError::Unsupported(
                     "`@format` strings (@csv, @tsv, @json, @base64, @uri, @html, @sh, ...)",
@@ -1564,6 +1570,13 @@ impl JqParser {
                 self.eat(&JqTokKind::Question);
                 Ok((JqExpr::Var(name), 1))
             }
+            JqTokKind::Tsv => {
+                if self.peek().is_some_and(|t| matches!(t.kind, JqTokKind::Str(_) | JqTokKind::StrInterp(_))) {
+                    Err(JqParseError::Unsupported("@tsv template strings"))
+                } else {
+                    Ok((JqExpr::Builtin("@tsv".into(), None), 1))
+                }
+            }
             JqTokKind::Ident(name) if name == "if" => self.parse_if_expr(depth),
             JqTokKind::Ident(name) => self.parse_ident_expr(name, depth),
             _ => Err("jq: syntax error in filter".into()),
@@ -1667,6 +1680,45 @@ fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
 
 fn jq_truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
+}
+
+/// A standalone @tsv filter emits a tab-separated row; null is an empty field.
+#[inline(never)]
+fn jq_tsv_row(input: &Value) -> Result<String, String> {
+    let Value::Array(fields) = input else {
+        return Err(format!(
+            "jq: {} cannot be tsv-formatted, only an array can be",
+            jq_type_name(input)
+        ));
+    };
+    let mut row = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        if i != 0 {
+            row.push('\t');
+        }
+        match field {
+            Value::Null => {}
+            Value::String(s) => {
+                for c in s.chars() {
+                    match c {
+                        '\t' => row.push_str("\\t"),
+                        '\n' => row.push_str("\\n"),
+                        '\r' => row.push_str("\\r"),
+                        '\\' => row.push_str("\\\\"),
+                        _ => row.push(c),
+                    }
+                }
+            }
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!(
+                    "jq: {} is not valid in a tsv row",
+                    jq_type_name(field)
+                ));
+            }
+            Value::Bool(_) | Value::Number(_) => row.push_str(&jq_value_to_string(field)),
+        }
+    }
+    Ok(row)
 }
 
 /// `tostring` / string-interpolation rendering: strings verbatim, everything else as JSON.
@@ -2471,6 +2523,7 @@ fn eval_jq_depth(
             "values" => Ok(if input.is_null() { Vec::new() } else { vec![input.clone()] }),
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
+            "@tsv" => Ok(vec![Value::String(jq_tsv_row(input)?)]),
             "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
             "tojson" => Ok(vec![Value::String(serde_json::to_string(input).unwrap_or_default())]),
             "fromjson" => match input {
@@ -2597,21 +2650,20 @@ fn eval_jq_depth(
                     .unwrap_or(Value::Null)]),
                 _ => Ok(vec![Value::Null]),
             },
-            "to_entries" => match input {
-                Value::Object(m) => {
-                    let items = m
-                        .iter()
-                        .map(|(k, v)| {
-                            let mut obj = JqMap::new();
-                            obj.insert("key".into(), Value::String(k.clone()));
-                            obj.insert("value".into(), v.clone());
-                            Value::Object(Box::new(obj))
-                        })
-                        .collect();
-                    Ok(vec![Value::Array(items)])
-                }
-                _ => Err("jq: to_entries requires object".into()),
-            },
+            "to_entries" => {
+                let entry = |key, v: &Value| {
+                    let mut obj = JqMap::new();
+                    obj.insert("key".into(), key);
+                    obj.insert("value".into(), v.clone());
+                    Value::Object(Box::new(obj))
+                };
+                let items = match input {
+                    Value::Object(m) => m.iter().map(|(k,v)| entry(Value::String(k.clone()),v)).collect(),
+                    Value::Array(a) => a.iter().enumerate().map(|(i,v)| entry(Value::Number(i.into()),v)).collect(),
+                    _ => return Err("jq: to_entries requires object or array".into()),
+                };
+                Ok(vec![Value::Array(items)])
+            }
             "from_entries" => match input {
                 Value::Array(a) => {
                     let mut m = JqMap::new();

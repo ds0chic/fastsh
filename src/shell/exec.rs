@@ -383,7 +383,7 @@ fn d_fd(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     match run_fd_sync(args, cwd, ctx) {
-        Ok((code, out)) => (code, out, String::new()),
+        Ok(result) => result,
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
             String::new(),

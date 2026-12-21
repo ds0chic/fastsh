@@ -1222,7 +1222,7 @@ impl WorkspaceWalk {
 
 // The two dialects share long options. -I changes meaning, -r is grep-only,
 // and -E selects an encoding in rg but extended regular expressions in grep.
-const fn search_flags(is_rg: bool) -> [FlagSpec; 38] {
+const fn search_flags(is_rg: bool) -> [FlagSpec; 39] {
     let (recursive, extended, encoding) = if is_rg {
         (None, None, Some('E'))
     } else {
@@ -1233,6 +1233,7 @@ const fn search_flags(is_rg: bool) -> [FlagSpec; 38] {
         FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
         FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
         FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
+        FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
         FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
         FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
         FlagSpec::flag("line_number", Some('n'), Some("line-number")),
@@ -1942,7 +1943,8 @@ pub(super) fn run_search_sync(
     };
     let fixed_strings = parsed.has("fixed_strings");
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
-    let word_regexp = parsed.has("word_regexp");
+    let whole_line = parsed.has("line_regexp");
+    let word_regexp = !whole_line && parsed.has("word_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -2089,6 +2091,7 @@ pub(super) fn run_search_sync(
             fixed_strings,
             case_mode,
             word_regexp,
+            whole_line,
             hidden,
             no_ignore,
             text_mode,
@@ -2105,7 +2108,7 @@ pub(super) fn run_search_sync(
     }
 
     let mut builder = RegexMatcherBuilder::new();
-    builder.fixed_strings(fixed_strings);
+    builder.fixed_strings(fixed_strings).whole_line(whole_line);
     builder.crlf(true);
     // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
     builder.multi_line(true);
@@ -2394,6 +2397,7 @@ fn run_rg_counts(
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
+    whole_line: bool,
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
@@ -2425,7 +2429,7 @@ fn run_rg_counts(
     };
     let all_ascii = patterns.iter().all(|p| p.is_ascii());
     let use_ac =
-        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
+        fixed_strings && !word_regexp && !whole_line && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
         Some(
@@ -2443,7 +2447,7 @@ fn run_rg_counts(
             .zip(matcher_patterns)
             .map(|(label, pattern)| {
                 let mut b = RegexMatcherBuilder::new();
-                b.fixed_strings(fixed_strings);
+                b.fixed_strings(fixed_strings).whole_line(whole_line);
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
@@ -2694,7 +2698,8 @@ impl ShellCommand for FdCommand {
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || match run_fd_sync(&args, &cwd, &ctx) {
-                Ok((code, out)) => {
+                Ok((code, out, err)) => {
+                    if !err.is_empty() { let _ = stderr.write_all(err.as_bytes()); }
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
                     }
@@ -2717,7 +2722,7 @@ pub(super) fn run_fd_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-) -> Result<(i32, String), String> {
+) -> Result<(i32, String, String), String> {
     let parsed = PosixArgParser::parse("fd", FD_FLAGS, args, ParseOptions::default())
         .map_err(|e| e.strip_prefix("fd: ").unwrap_or(&e).to_string())?;
 
@@ -2774,14 +2779,18 @@ pub(super) fn run_fd_sync(
         .collect();
     let positional = parsed.into_positionals();
 
+    let mut errors = String::new();
     let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if positional.is_empty() {
         (None, vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
     } else {
         let mut iter = positional.into_iter();
         let pat = iter.next().unwrap();
         let rest: Vec<PathBuf> = iter
-            .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
-            .collect::<Result<Vec<_>, _>>()?;
+            .filter_map(|p| match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+                Ok(path) => Some(path),
+                Err(e) => { let _ = writeln!(errors, "fd: {e}"); None }
+            }).collect();
+        if rest.is_empty() && !errors.is_empty() { return Ok((1, String::new(), errors)); }
         let lone_dir_root: Option<PathBuf> = if rest.is_empty() {
             match ctx.resolve_path(cwd, &pat, PathAccess::Read) {
                 Ok(p) if p.is_dir() => Some(p),
@@ -2917,7 +2926,7 @@ pub(super) fn run_fd_sync(
         |mut local| flush_batch(&matched, &mut local),
     );
     if outcome.aborted {
-        return Ok((124, String::new()));
+        return Ok((124, String::new(), String::new()));
     }
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
     let (mut out, more) = if let Some(rendered) = listing.rendered {
@@ -2961,7 +2970,8 @@ pub(super) fn run_fd_sync(
             let _ = writeln!(out, "... (+{more} more)");
         }
     }
-    Ok((0, out))
+    for e in outcome.errors { let _ = writeln!(errors, "fd: {e}"); }
+    Ok((i32::from(!errors.is_empty()), out, errors))
 }
 
 pub(super) struct FindCommand {
@@ -3040,24 +3050,10 @@ pub(super) fn run_find_sync(
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), String> {
     let stats = &ctx.stats;
-    let mut roots = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a.starts_with('-') || a == "!" {
-            break;
-        }
-        roots.push(ctx.resolve_path(cwd, a, PathAccess::Read)?);
-        i += 1;
-    }
-    if roots.is_empty() {
-        roots.push(ctx.resolve_path(cwd, ".", PathAccess::Read)?);
-    }
-    let roots: Vec<PathBuf> = roots
-        .into_iter()
-        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
-        .collect();
-
+    let mut i = args.iter().position(|a| a.starts_with('-') || a == "!").unwrap_or(args.len());
+    let start_points = &args[..i];
+    let roots: Vec<&str> = if start_points.is_empty() { vec!["."] }
+        else { start_points.iter().map(String::as_str).collect() };
     let mut max_depth: Option<usize> = None;
     let mut min_depth: usize = 0;
     let mut type_filter: Option<(bool, char)> = None;
@@ -3160,9 +3156,7 @@ pub(super) fn run_find_sync(
     // directories, and honor -mindepth before -exec. Reuse the walker and
     // symlink fence, but not deduplicated or root-less directory snapshots.
     let permit = WalkPermit::acquire();
-    let wb = build_walk(&roots, false, true, true, max_depth, false, permit.threads());
-    let prefix = (roots.len() == 1).then(|| DisplayPrefix::resolve(cwd, &roots[0]));
-    let select = |entry: &ignore::DirEntry| {
+    let select = |entry: &ignore::DirEntry, root: &Path, spelling: &str| {
         let path = entry.path();
         if entry.depth() < min_depth
             || !WorkspaceWalk::permits_entry(ctx, cwd, path, entry.path_is_symlink())
@@ -3192,10 +3186,9 @@ pub(super) fn run_find_sync(
                 return None;
             }
         }
-        let rel = match &prefix {
-            Some(prefix) => prefix.format_walk_entry(&roots[0], path, None).into_owned(),
-            None => format_path_display(cwd, path),
-        };
+        let suffix = crate::shell::display_separators(&path.strip_prefix(root).ok()?.to_string_lossy());
+        let rel = if suffix.is_empty() { spelling.to_owned() }
+            else { format!("{spelling}{}{suffix}", if spelling.ends_with('/') { "" } else { "/" }) };
         path_filters.iter().all(|(neg, pat)| pat.matches(&rel) != *neg).then_some(rel)
     };
 
@@ -3210,24 +3203,30 @@ pub(super) fn run_find_sync(
     }
 
     let out_paths = Mutex::new(Vec::new());
-    wb.build_parallel().run(|| {
-        let select = &select;
-        let mut flush = FlushFind {
-            local: Vec::new(),
-            shared: &out_paths,
+    let errors = Mutex::new(String::new());
+    for raw in roots {
+        if stats.abort_flag.load(Ordering::Relaxed) { break; }
+        let root = match ctx.resolve_path(cwd, raw, PathAccess::Read) {
+            Ok(path) => path,
+            Err(e) => { let _ = writeln!(*errors.lock(), "find: {e}"); continue; }
         };
-        Box::new(move |entry| {
-            if stats.abort_flag.load(Ordering::Relaxed) {
-                return WalkState::Quit;
-            }
-            if let Ok(entry) = entry {
-                if let Some(rel) = select(&entry) {
-                    flush.local.push(rel);
+        let spelling = crate::shell::display_separators(raw);
+        let wb = build_walk(std::slice::from_ref(&root), false, true, true, max_depth, false, permit.threads());
+        wb.build_parallel().run(|| {
+            let (select, root, spelling, errors) = (&select, &root, &spelling, &errors);
+            let mut flush = FlushFind { local: Vec::new(), shared: &out_paths };
+            Box::new(move |entry| {
+                if stats.abort_flag.load(Ordering::Relaxed) { return WalkState::Quit; }
+                match entry {
+                    Ok(entry) => if let Some(path) = select(&entry, root, spelling) { flush.local.push(path); },
+                    Err(e) => { let _ = writeln!(*errors.lock(), "find: {e}"); }
                 }
-            }
-            WalkState::Continue
-        })
-    });
+                WalkState::Continue
+            })
+        });
+    }
+    let walk_err = errors.into_inner();
+    let walk_code = i32::from(!walk_err.is_empty());
     drop(permit);
 
     if stats.abort_flag.load(Ordering::Relaxed) {
@@ -3238,11 +3237,11 @@ pub(super) fn run_find_sync(
 
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((0, String::new(), String::new()));
+            return Ok((walk_code, String::new(), walk_err));
         }
-        let mut overall_code = 0;
+        let mut overall_code = walk_code;
         let mut all_out = String::new();
-        let mut all_err = String::new();
+        let mut all_err = walk_err;
         if batch_plus {
             const FIND_BATCH_CMD_BUDGET: usize = 16_384;
             let tpl_fixed_bytes: usize = tpl
@@ -3320,7 +3319,7 @@ pub(super) fn run_find_sync(
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((0, out, String::new()))
+    Ok((walk_code, out, walk_err))
 }
 
 #[cfg(test)]
@@ -3528,7 +3527,7 @@ mod flat_listing_tests {
         ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let cwd = std::env::current_dir().unwrap();
         let fd = run_fd_sync(&[], &cwd, &ctx).unwrap();
-        assert_eq!(fd, (124, String::new()));
+        assert_eq!(fd, (124, String::new(), String::new()));
         let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, &ctx).unwrap();
         assert_eq!(rg, (124, String::new(), String::new()));
     }

@@ -1232,11 +1232,17 @@ impl ShellCommand for TailCommand {
 pub(super) enum SliceCount {
     Lines(usize),
     FromLine(usize),
+    ExceptLast(usize),
     Bytes(usize),
 }
 
 pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCount, String> {
-    if !is_head {
+    if is_head {
+        if let Some(count) = v.strip_prefix('-') {
+            return count.parse::<usize>().map(SliceCount::ExceptLast)
+                .map_err(|_| format!("invalid line count '{v}'"));
+        }
+    } else {
         if let Some(plus) = v.strip_prefix('+') {
             return plus
                 .parse::<usize>()
@@ -1369,7 +1375,7 @@ fn try_tail_seek_regular_file<W: Write + ?Sized>(
                 Err(code) => Some(code),
             }
         }
-        SliceCount::FromLine(_) => None,
+        SliceCount::FromLine(_) | SliceCount::ExceptLast(_) => None,
     }
 }
 
@@ -1392,6 +1398,7 @@ fn tail_cached_slice<'a>(bytes: &'a [u8], count: &SliceCount) -> &'a [u8] {
             }
             bytes
         }
+        SliceCount::ExceptLast(_) => unreachable!("tail never parses a negative head count"),
         SliceCount::FromLine(start_line) => {
             let mut remaining = start_line.saturating_sub(1);
             if remaining == 0 {
@@ -1645,8 +1652,14 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     }
                 }
             }
-            (SliceCount::Lines(n), false) => {
+            (SliceCount::Lines(n), false) | (SliceCount::ExceptLast(n), true) => {
                 if *n == 0 {
+                    if is_head {
+                        if let Err(code) = stream_file_tail_from(&mut reader, stdout, stderr, cmd_name, &ctx.stats.abort_flag) {
+                            if code == 124 { return code; }
+                            exit_code = code;
+                        }
+                    }
                     continue;
                 }
                 let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity((*n).min(1024));
@@ -1659,10 +1672,12 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
                         Ok(_) => {
+                            let mut spare = Vec::new();
                             if ring.len() == *n {
-                                ring.pop_front();
+                                spare = ring.pop_front().unwrap();
+                                if is_head && stdout.write_all(&spare).is_err() { return 0; }
                             }
-                            ring.push_back(line.clone());
+                            ring.push_back(std::mem::replace(&mut line, spare));
                         }
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
@@ -1671,6 +1686,7 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         }
                     }
                 }
+                if is_head { continue; }
                 for l in ring {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
@@ -1733,7 +1749,7 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 let _ = stdout.write_all(s1);
                 let _ = stdout.write_all(s2);
             }
-            (SliceCount::FromLine(_), true) => {}
+            (SliceCount::FromLine(_), true) | (SliceCount::ExceptLast(_), false) => unreachable!(),
         }
     }
 

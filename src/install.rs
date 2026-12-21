@@ -1997,6 +1997,7 @@ pub fn run_install_filtered(
     let mut detected_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
+    let mut invalid_previews = 0usize;
     out.push_str("Agents:\n");
 
     let agy = allowed("antigravity").then(|| antigravity_state(&targets));
@@ -2005,7 +2006,6 @@ pub fn run_install_filtered(
     {
         out.push_str("  Antigravity: both shared and legacy configs selected (matching fastsh entries).\n");
     }
-    let mut agy_skipped = 0;
     let shared = homes.shared_pi_profile().then(|| omp::profile(homes));
     for t in &mut targets {
         if !allowed(t.id) {
@@ -2038,7 +2038,6 @@ pub fn run_install_filtered(
         if t.id == "antigravity" {
             if let Some(reason) = agy.and_then(AntigravityState::skip_reason) {
                 t.detected = false;
-                agy_skipped += 1;
                 if agy == Some(AntigravityState::Unreadable) {
                     failed_count += 1;
                 }
@@ -2078,6 +2077,17 @@ pub fn run_install_filtered(
             continue;
         }
         if dry_run {
+            if let ConfigKindSpec::JsonServers { path, .. } = t.kind {
+                if let Err(e) = read_json_object_or_empty(&t.config_path)
+                    .and_then(|mut v| json_ensure_obj_path(&mut v, path).map(|_| ()))
+                {
+                    t.detected = false;
+                    invalid_previews += 1;
+                    out.push_str(&format!("  ✗ {:<15} invalid {}: {e}\n", t.name, t.config_path.display()));
+                    continue;
+                }
+            }
+            succeeded_count += 1;
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
                 t.name,
@@ -2131,7 +2141,7 @@ pub fn run_install_filtered(
 
     if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
-    } else if (dry_run && detected_count > agy_skipped) || succeeded_count > 0 {
+    } else if succeeded_count > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
         if !with_rules && cfg!(windows) {
             out.push_str(
@@ -2307,6 +2317,9 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
+    if invalid_previews > 0 {
+        return Err(format!("{out}\ninstall preview failed for {invalid_previews} detected target(s)"));
+    }
     if !dry_run && failed_count > 0 && succeeded_count == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"

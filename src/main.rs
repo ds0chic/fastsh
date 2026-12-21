@@ -85,7 +85,11 @@ enum Commands {
         stdin: bool,
     },
     /// Profile command latency and show host diagnostics
-    Doctor,
+    Doctor {
+        /// Emit structured diagnostics instead of a text report
+        #[arg(long)]
+        json: bool,
+    },
     #[cfg_attr(windows, doc = "Auto-configure fastsh for installed AI coding agents")]
     #[cfg_attr(unix, doc = "Install the binary. Configuring MCP requires --only <agent>")]
     Install {
@@ -1191,8 +1195,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(exit_code);
             }
         }
-        Commands::Doctor => {
-            println!("{}", session::run_doctor().await);
+        Commands::Doctor { json } => {
+            println!("{}", session::run_doctor(json).await);
         }
         Commands::Install {
             dry_run,

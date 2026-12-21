@@ -1673,7 +1673,7 @@ impl Drop for DoctorTempFixture {
 }
 
 /// Profiles command latency and reports host diagnostics.
-pub async fn run_doctor() -> String {
+pub async fn run_doctor(json: bool) -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1690,7 +1690,8 @@ pub async fn run_doctor() -> String {
     let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
     report.push_str(&format!("OS / CPU: {os} · {cpus} logical threads\n"));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
-    report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
+    let provider = crate::web::search_provider_status();
+    report.push_str(&format!("Web search: {provider}\n"));
 
     #[cfg(windows)]
     if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
@@ -1833,14 +1834,27 @@ pub async fn run_doctor() -> String {
 
     report.push_str("\nTools on PATH:\n");
     let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut tools = serde_json::Map::new();
     for tool in ["git", python, "node", "cargo"] {
-        match which::which(tool) {
-            Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
-            Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
-        }
+        let path = which::which(tool).ok();
+        report.push_str(&format!("  {tool:<7} -> {}\n", path.as_deref().map(|p| p.to_string_lossy()).as_deref().unwrap_or("not found")));
+        if json { tools.insert(tool.to_owned(), serde_json::json!(path.map(|p| p.to_string_lossy().into_owned()))); }
     }
 
     let total_ms = total_start.elapsed().as_millis();
+    if json {
+        return serde_json::json!({
+            "schema_version": 1, "version": env!("CARGO_PKG_VERSION"), "binary": exe_path,
+            "os": os, "logical_cpus": cpus, "cwd": cwd.to_string_lossy(), "tools": tools,
+            "pipe_rg_ok": pipe_ok, "web_search": provider,
+            "latency_ms": { "builtin_median": builtin_med, "burst": burst_out.total_elapsed_ms,
+                "rg_cold": rg_cold.total_elapsed_ms, "rg_warm": rg_warm.total_elapsed_ms,
+                "external_median": (ext_samples.len()==5).then(|| ext_samples[2]) },
+            "cache": { "enabled": workspace_cache::global().is_enabled(), "trees": tc,
+                "entries": ec, "bytes": lb, "hits": hits, "misses": misses },
+            "elapsed_ms": total_ms
+        }).to_string();
+    }
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report
 }
@@ -2673,7 +2687,7 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_is_isolated_from_cwd_and_excludes_domain_tools() {
-        let report = run_doctor().await;
+        let report = run_doctor(false).await;
         assert!(report.contains("fastsh doctor"), "got: {report}");
         assert!(
             report.contains("piped `| rg` self-test:") && report.contains("PASS"),
