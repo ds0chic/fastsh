@@ -2992,10 +2992,10 @@ impl ShellCommand for FindCommand {
                 match run_find_sync(&args, &cwd, &env, &ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
-                            let _ = stdout.write_all(out.as_bytes());
+                            let _ = stdout.write_all(&out);
                         }
                         if !err.is_empty() {
-                            let _ = stderr.write_all(err.as_bytes());
+                            let _ = stderr.write_all(&err);
                         }
                         code
                     }
@@ -3048,7 +3048,7 @@ pub(super) fn run_find_sync(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-) -> Result<(i32, String, String), String> {
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
     let stats = &ctx.stats;
     let mut i = args.iter().position(|a| a.starts_with('-') || a == "!").unwrap_or(args.len());
     let start_points = &args[..i];
@@ -3230,18 +3230,18 @@ pub(super) fn run_find_sync(
     drop(permit);
 
     if stats.abort_flag.load(Ordering::Relaxed) {
-        return Ok((124, String::new(), String::new()));
+        return Ok((124, Vec::new(), Vec::new()));
     }
     let mut list = out_paths.into_inner();
     list.sort();
 
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((walk_code, String::new(), walk_err));
+            return Ok((walk_code, Vec::new(), walk_err.into_bytes()));
         }
         let mut overall_code = walk_code;
-        let mut all_out = String::new();
-        let mut all_err = walk_err;
+        let mut all_out = Vec::new();
+        let mut all_err = walk_err.into_bytes();
         if batch_plus {
             const FIND_BATCH_CMD_BUDGET: usize = 16_384;
             let tpl_fixed_bytes: usize = tpl
@@ -3291,8 +3291,8 @@ pub(super) fn run_find_sync(
                 if code != 0 {
                     overall_code = code;
                 }
-                all_out.push_str(&o);
-                all_err.push_str(&e);
+                all_out.extend_from_slice(&o);
+                all_err.extend_from_slice(&e);
             }
         } else {
             for item in list.iter() {
@@ -3308,8 +3308,8 @@ pub(super) fn run_find_sync(
                 if code != 0 {
                     overall_code = code;
                 }
-                all_out.push_str(&o);
-                all_err.push_str(&e);
+                all_out.extend_from_slice(&o);
+                all_err.extend_from_slice(&e);
             }
         }
         return Ok((overall_code, all_out, all_err));
@@ -3319,7 +3319,7 @@ pub(super) fn run_find_sync(
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((walk_code, out, walk_err))
+    Ok((walk_code, out.into_bytes(), walk_err.into_bytes()))
 }
 
 #[cfg(test)]

@@ -89,7 +89,35 @@ type DirectDispatchFn = fn(
     &HashMap<OsString, OsString>,
     &ExecCtx,
     Option<ShellPipeReader>,
-) -> (i32, String, String);
+) -> DirectOutput;
+
+// Text-producing builtins need no round trip; pipe-backed builtins stay bytes
+// until the final display boundary. Nested dispatch never decodes either stream.
+enum DirectOutput {
+    Text((i32, String, String)),
+    Bytes((i32, Vec<u8>, Vec<u8>)),
+}
+
+impl From<(i32, String, String)> for DirectOutput {
+    fn from(v: (i32, String, String)) -> Self { Self::Text(v) }
+}
+impl From<(i32, Vec<u8>, Vec<u8>)> for DirectOutput {
+    fn from(v: (i32, Vec<u8>, Vec<u8>)) -> Self { Self::Bytes(v) }
+}
+impl DirectOutput {
+    fn into_bytes(self) -> (i32, Vec<u8>, Vec<u8>) {
+        match self {
+            Self::Text((c, o, e)) => (c, o.into_bytes(), e.into_bytes()),
+            Self::Bytes(v) => v,
+        }
+    }
+    fn into_text(self, ctx: &ExecCtx) -> (i32, String, String) {
+        match self {
+            Self::Bytes((c, o, e)) => decode_captured(ctx, c, o, e),
+            Self::Text(v) => v,
+        }
+    }
+}
 
 struct BuiltinSpec {
     name: &'static str,
@@ -274,25 +302,15 @@ pub(super) fn format_echo_output_bytes(args: &[String]) -> Vec<u8> {
     out
 }
 
-fn format_echo_output(args: &[String], ctx: &ExecCtx) -> String {
-    let decoded = crate::encoding::decode_vec_smart(
-        format_echo_output_bytes(args),
-        ctx.fallback_preference(),
-        true,
-    );
-    ctx.record_lossy_replacements(decoded.invalid_sequences);
-    decoded.text
-}
-
 fn d_echo(
     _n: &str,
     args: &[String],
     _cwd: &Path,
     _env: &HashMap<OsString, OsString>,
-    ctx: &ExecCtx,
+    _ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
-    (0, format_echo_output(args, ctx), String::new())
+) -> (i32, Vec<u8>, Vec<u8>) {
+    (0, format_echo_output_bytes(args), Vec::new())
 }
 
 fn d_true(
@@ -346,7 +364,7 @@ fn d_wc(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_wc_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -399,13 +417,13 @@ fn d_find(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     match run_find_sync(args, cwd, env, ctx) {
         Ok((code, out, err)) => (code, out, err),
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
-            String::new(),
-            format!("find: {e}\n"),
+            Vec::new(),
+            format!("find: {e}\n").into_bytes(),
         ),
     }
 }
@@ -435,7 +453,7 @@ fn d_cat(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_cat_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -446,7 +464,7 @@ fn d_head_tail(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     let is_head = name == "head";
     run_captured_direct(ctx, stdin, |st, out, err| {
         run_head_or_tail_sync(is_head, args, cwd, ctx, st, out, err)
@@ -460,7 +478,7 @@ fn d_sort(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_sort_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -471,7 +489,7 @@ fn d_uniq(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_uniq_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -482,7 +500,7 @@ fn d_sed(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -493,7 +511,7 @@ fn d_diff(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -570,7 +588,7 @@ fn d_jq(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_jq_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -581,7 +599,7 @@ fn d_iconv(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     let stdin = stdin.unwrap_or_else(|| {
         let (r, w) = pipe();
         drop(w);
@@ -597,7 +615,7 @@ fn d_cut(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_cut_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -608,7 +626,7 @@ fn d_tr(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_tr_sync(args, st, out, err))
 }
 
@@ -619,7 +637,7 @@ fn d_tee(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_tee_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -630,7 +648,7 @@ fn d_xargs(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| {
         run_xargs_sync(args, cwd, env, ctx, st, out, err)
     })
@@ -643,7 +661,7 @@ fn d_nl(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_nl_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -792,7 +810,7 @@ fn d_fold(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_fold_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -803,7 +821,7 @@ fn d_compact(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| {
         run_compact_sync(args, cwd, ctx, st, out, err)
     })
@@ -816,7 +834,7 @@ fn d_awk(
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_direct(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
 }
 
@@ -827,7 +845,7 @@ fn d_env(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     let s_opt = stdin.and_then(|st| stdin_is_connected(&st).then_some(st));
     run_captured_writers(ctx, |out, err| run_env_sync(args, cwd, env, ctx, s_opt, out, err))
 }
@@ -854,7 +872,7 @@ fn d_printenv(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     run_captured_writers(ctx, |out, err| run_printenv_sync(args, env, out, err))
 }
 
@@ -865,7 +883,7 @@ fn d_time(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> (i32, Vec<u8>, Vec<u8>) {
     let s_opt = stdin.and_then(|st| stdin_is_connected(&st).then_some(st));
     run_captured_writers(ctx, |out, err| run_time_sync(args, cwd, env, ctx, s_opt, out, err))
 }
@@ -935,48 +953,55 @@ fn d_websearch(
     (res.exit_code, res.stdout, res.stderr)
 }
 
+macro_rules! full {
+    ($name:expr, $factory:expr, $dispatch:ident, $tier:expr, $case:expr, $flow:expr $(,)?) => {
+        BuiltinSpec::full($name, $factory,
+            |name, args, cwd, env, ctx, stdin| $dispatch(name, args, cwd, env, ctx, stdin).into(),
+            $tier, $case, $flow)
+    };
+}
 static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
-    BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
-    BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
-    BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
-    BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
-    BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
-    BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
-    BuiltinSpec::full("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
-    BuiltinSpec::full("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
-    BuiltinSpec::full("wc", Some(|c, _, _| Some(Rc::new(WcCommand { ctx: c.clone() }))), d_wc, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sort", Some(|c, _, _| Some(Rc::new(SortCommand { ctx: c.clone() }))), d_sort, DirectTier::Fast, false, false),
-    BuiltinSpec::full("uniq", Some(|c, _, _| Some(Rc::new(UniqCommand { ctx: c.clone() }))), d_uniq, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sed", Some(|c, _, _| Some(Rc::new(SedCommand { ctx: c.clone() }))), d_sed, DirectTier::Fast, false, false),
-    BuiltinSpec::full("diff", Some(|c, _, _| Some(Rc::new(DiffCommand { ctx: c.clone() }))), d_diff, DirectTier::Fast, false, false),
-    BuiltinSpec::full("[", Some(|c, _, _| Some(Rc::new(BracketTestCommand { ctx: c.clone() }))), d_test, DirectTier::None, false, true),
-    BuiltinSpec::full("cut", Some(|c, _, _| Some(Rc::new(CutCommand { ctx: c.clone() }))), d_cut, DirectTier::Fast, false, false),
-    BuiltinSpec::full("tr", Some(|c, _, _| Some(Rc::new(TrCommand { stats: c.stats.clone() }))), d_tr, DirectTier::Fast, false, false),
-    BuiltinSpec::full("tee", Some(|c, _, _| Some(Rc::new(TeeCommand { ctx: c.clone() }))), d_tee, DirectTier::None, false, false),
-    BuiltinSpec::full("xargs", Some(|c, _, _| Some(Rc::new(XargsCommand { ctx: c.clone() }))), d_xargs, DirectTier::None, false, false),
-    BuiltinSpec::full("nl", Some(|c, _, _| Some(Rc::new(NlCommand { ctx: c.clone() }))), d_nl, DirectTier::Fast, false, false),
-    BuiltinSpec::full("stat", Some(|c, _, _| Some(Rc::new(StatCommand { ctx: c.clone() }))), d_stat, DirectTier::Fast, false, false),
-    BuiltinSpec::full("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false, false),
-    BuiltinSpec::full("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Fast, false, false),
-    BuiltinSpec::full("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false, false),
-    BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
-    BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
-    BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
-    BuiltinSpec::full("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
-    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
-    BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
-    BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
-    BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
-    BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
-    BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
-    BuiltinSpec::full("jq", Some(|c, _, _| Some(Rc::new(JqCommand { ctx: c.clone() }))), d_jq, DirectTier::Fast, false, false),
-    BuiltinSpec::full("iconv", Some(|c, _, _| Some(Rc::new(IconvCommand { ctx: c.clone() }))), d_iconv, DirectTier::Fast, false, false),
-    BuiltinSpec::full("outline", Some(|c, _, _| Some(Rc::new(OutlineCommand { ctx: c.clone() }))), d_outline, DirectTier::Fast, false, false),
-    BuiltinSpec::full("slice", Some(|c, _, _| Some(Rc::new(SliceCommand { ctx: c.clone() }))), d_slice, DirectTier::Fast, false, false),
-    BuiltinSpec::full(
+    full!("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
+    full!("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
+    full!("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
+    full!("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
+    full!("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
+    full!("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
+    full!("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
+    full!("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
+    full!("wc", Some(|c, _, _| Some(Rc::new(WcCommand { ctx: c.clone() }))), d_wc, DirectTier::Fast, false, false),
+    full!("sort", Some(|c, _, _| Some(Rc::new(SortCommand { ctx: c.clone() }))), d_sort, DirectTier::Fast, false, false),
+    full!("uniq", Some(|c, _, _| Some(Rc::new(UniqCommand { ctx: c.clone() }))), d_uniq, DirectTier::Fast, false, false),
+    full!("sed", Some(|c, _, _| Some(Rc::new(SedCommand { ctx: c.clone() }))), d_sed, DirectTier::Fast, false, false),
+    full!("diff", Some(|c, _, _| Some(Rc::new(DiffCommand { ctx: c.clone() }))), d_diff, DirectTier::Fast, false, false),
+    full!("[", Some(|c, _, _| Some(Rc::new(BracketTestCommand { ctx: c.clone() }))), d_test, DirectTier::None, false, true),
+    full!("cut", Some(|c, _, _| Some(Rc::new(CutCommand { ctx: c.clone() }))), d_cut, DirectTier::Fast, false, false),
+    full!("tr", Some(|c, _, _| Some(Rc::new(TrCommand { stats: c.stats.clone() }))), d_tr, DirectTier::Fast, false, false),
+    full!("tee", Some(|c, _, _| Some(Rc::new(TeeCommand { ctx: c.clone() }))), d_tee, DirectTier::None, false, false),
+    full!("xargs", Some(|c, _, _| Some(Rc::new(XargsCommand { ctx: c.clone() }))), d_xargs, DirectTier::None, false, false),
+    full!("nl", Some(|c, _, _| Some(Rc::new(NlCommand { ctx: c.clone() }))), d_nl, DirectTier::Fast, false, false),
+    full!("stat", Some(|c, _, _| Some(Rc::new(StatCommand { ctx: c.clone() }))), d_stat, DirectTier::Fast, false, false),
+    full!("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false, false),
+    full!("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false, false),
+    full!("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false, false),
+    full!("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Fast, false, false),
+    full!("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false, false),
+    full!("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
+    full!("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
+    full!("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
+    full!("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
+    full!("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
+    full!("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
+    full!("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
+    full!("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
+    full!("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
+    full!("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
+    full!("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
+    full!("jq", Some(|c, _, _| Some(Rc::new(JqCommand { ctx: c.clone() }))), d_jq, DirectTier::Fast, false, false),
+    full!("iconv", Some(|c, _, _| Some(Rc::new(IconvCommand { ctx: c.clone() }))), d_iconv, DirectTier::Fast, false, false),
+    full!("outline", Some(|c, _, _| Some(Rc::new(OutlineCommand { ctx: c.clone() }))), d_outline, DirectTier::Fast, false, false),
+    full!("slice", Some(|c, _, _| Some(Rc::new(SliceCommand { ctx: c.clone() }))), d_slice, DirectTier::Fast, false, false),
+    full!(
         "fetch",
         Some(|c, info, _| {
             Some(Rc::new(FetchCommand {
@@ -991,11 +1016,11 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         false,
     ),
-    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
-    BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
-    BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
-    BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
-    BuiltinSpec::full("mv", Some(|c, _, _| Some(Rc::new(GuardedMvCommand { ctx: c.clone() }))), d_mv, DirectTier::None, false, false),
+    full!("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
+    full!("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
+    full!("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
+    full!("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
+    full!("mv", Some(|c, _, _| Some(Rc::new(GuardedMvCommand { ctx: c.clone() }))), d_mv, DirectTier::None, false, false),
     BuiltinSpec::deno_only("unset", Some(|c, _, _| Some(Rc::new(WindowsUnsetCommand { stats: c.stats.clone() }))), false, true),
     BuiltinSpec::deno_only(
         "cd",
@@ -1009,7 +1034,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         true,
     ),
-    BuiltinSpec::full(
+    full!(
         "test",
         Some(|c, _, _| Some(Rc::new(GuardedTestCommand { ctx: c.clone() }) as Rc<dyn ShellCommand>)),
         d_test,
@@ -1017,7 +1042,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         true,
     ),
-    BuiltinSpec::full(
+    full!(
         "echo",
         Some(|c, _, _| Some(Rc::new(EchoCommand { ctx: c.clone() }))),
         d_echo,
@@ -1025,10 +1050,10 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         true,
     ),
-    BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true, true),
-    BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true, true),
-    BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true, true),
-    BuiltinSpec::full(
+    full!("true", None, d_true, DirectTier::Instant, true, true),
+    full!("false", None, d_false, DirectTier::Instant, true, true),
+    full!(":", None, d_true, DirectTier::Instant, true, true),
+    full!(
         "pwd",
         Some(|c, _, _| Some(Rc::new(PwdCommand { ctx: c.clone() }))),
         d_pwd,
@@ -1039,12 +1064,12 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::deno_only("exit", None, false, true),
     BuiltinSpec::deno_only("set", None, false, true),
     BuiltinSpec::deno_only("shopt", None, false, true),
-    BuiltinSpec::full("sleep", None, d_sleep, DirectTier::None, true, true),
-    BuiltinSpec::full("md5sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Md5, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sha1sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha1, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sha256sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha256, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sha384sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha384, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
-    BuiltinSpec::full("sha512sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha512, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
+    full!("sleep", None, d_sleep, DirectTier::None, true, true),
+    full!("md5sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Md5, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
+    full!("sha1sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha1, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
+    full!("sha256sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha256, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
+    full!("sha384sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha384, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
+    full!("sha512sum", Some(|c, _, _| Some(Rc::new(HashCommand { algo: HashAlgo::Sha512, ctx: c.clone() }))), d_hash, DirectTier::Fast, false, false),
 ];
 
 fn lookup_builtin(name: &str) -> Option<&'static BuiltinSpec> {
@@ -5306,9 +5331,9 @@ impl DirectRun<'_> {
             if let Some((spec, dispatch)) = builtin {
                 match instant_choice.unwrap_or_else(|| choose_builtin(&lower, &args, ctx)) {
                     Ok(None) => {}
-                    Ok(Some(plan)) => return run_captured_direct(ctx, None, |st, out, err| {
+                    Ok(Some(plan)) => return DirectOutput::Bytes(run_captured_direct(ctx, None, |st, out, err| {
                         run_prepared_jq(plan, cwd, ctx, st, out, err)
-                    }),
+                    })).into_text(ctx),
                     Err(diagnostic) => return run_direct_external(&lower, &args, cwd, ctx, deadline, Some(diagnostic)),
                 }
                 let mut env = if spec.needs_process_env {
@@ -5317,7 +5342,7 @@ impl DirectRun<'_> {
                     HashMap::new()
                 };
                 sync_live_env_var(&mut env, "FASTSH_FALLBACK_ENCODING");
-                dispatch(&lower, &args, cwd, &env, ctx, None)
+                dispatch(&lower, &args, cwd, &env, ctx, None).into_text(ctx)
             } else {
                 run_direct_external(&name, &args, cwd, ctx, deadline, None)
             }
@@ -5862,7 +5887,7 @@ fn decode_captured(
 
 /// Runs a direct builtin against in-memory capped sinks: no OS pipes, no
 /// reader threads, and no NUL handle when there is no stdin.
-fn run_captured_writers<F>(ctx: &ExecCtx, f: F) -> (i32, String, String)
+fn run_captured_writers<F>(ctx: &ExecCtx, f: F) -> (i32, Vec<u8>, Vec<u8>)
 where
     F: FnOnce(&mut CappedWriter, &mut CappedWriter) -> i32,
 {
@@ -5873,7 +5898,7 @@ where
         stdout: out_w.was_truncated(),
         stderr: err_w.was_truncated(),
     });
-    decode_captured(ctx, code, out_w.into_vec(), err_w.into_vec())
+    (code, out_w.into_vec(), err_w.into_vec())
 }
 
 enum DirectStdin {
@@ -5894,7 +5919,7 @@ fn run_captured_direct<F>(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
     f: F,
-) -> (i32, String, String)
+) -> (i32, Vec<u8>, Vec<u8>)
 where
     F: FnOnce(&mut DirectStdin, &mut CappedWriter, &mut CappedWriter) -> i32,
 {
@@ -5925,7 +5950,7 @@ pub(crate) fn dispatch_subcommand(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
-) -> (i32, String, String, bool) {
+) -> (i32, Vec<u8>, Vec<u8>, bool) {
     let lower = cmd_name.to_ascii_lowercase();
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
@@ -5941,13 +5966,13 @@ pub(crate) fn dispatch_subcommand(
                 Err((code, reason)) => {
                     resolved = resolve_safe_external_fallback(&lower, cwd, env, ctx);
                     if resolved.is_none() && lower == "jq" {
-                        return (code, String::new(), format!("{reason}\n"), false);
+                        return (code, Vec::new(), format!("{reason}\n").into_bytes(), false);
                     }
                 }
             }
             if resolved.is_none() {
                 if let Some(dispatch) = spec.direct_dispatch {
-                    let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+                    let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt).into_bytes();
                     return (c, o, e, false);
                 }
             }
@@ -5962,8 +5987,8 @@ pub(crate) fn dispatch_subcommand(
         Err(msg) => {
             return (
                 if msg.contains("command not found") { 127 } else { 1 },
-                String::new(),
-                format!("{msg}\n"),
+                Vec::new(),
+                format!("{msg}\n").into_bytes(),
                 true,
             )
         }
@@ -5988,11 +6013,9 @@ pub(crate) fn dispatch_subcommand(
         Ok(ext) => {
             ctx.record_child(ext.reaped_helpers, ext.timed_out);
             ctx.stats.record_truncation(ext.truncated);
-            let pref = crate::encoding::fallback_preference_from_env_map(Some(env));
-            let (code, out, err) = decode_external_text(ctx, ext, pref);
-            (code, out, err, true)
+            (ext.exit_code, ext.stdout, ext.stderr, true)
         }
-        Err(msg) => (1, String::new(), format!("{msg}\n"), true),
+        Err(msg) => (1, Vec::new(), format!("{msg}\n").into_bytes(), true),
     }
 }
 

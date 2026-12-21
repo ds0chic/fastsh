@@ -974,7 +974,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+        pipe_bytes(stdout, stderr, &o, &e);
         return if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             124
         } else {
@@ -1014,7 +1014,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+            pipe_bytes(stdout, stderr, &o, &e);
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
@@ -1025,7 +1025,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
     } else {
         let workers = max_procs.min(invocations.len());
         let queue = parking_lot::Mutex::new(invocations.into_iter().enumerate().collect::<VecDeque<_>>());
-        let results = parking_lot::Mutex::new(Vec::<(usize, i32, String, String, bool)>::new());
+        let results = parking_lot::Mutex::new(Vec::<(usize, i32, Vec<u8>, Vec<u8>, bool)>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
@@ -1044,7 +1044,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     let combined_err = if trace_prefix.is_empty() {
                         e
                     } else {
-                        format!("{trace_prefix}{e}")
+                        { let mut bytes = trace_prefix.into_bytes(); bytes.extend_from_slice(&e); bytes }
                     };
                     results.lock().push((idx, code, o, combined_err, used_ext));
                 });
@@ -1056,7 +1056,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+            pipe_bytes(stdout, stderr, &o, &e);
             if code != 0 {
                 overall_code = code;
             }
@@ -2594,7 +2594,7 @@ pub(crate) fn run_env_sync<W: Write + ?Sized>(
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+        pipe_bytes(stdout, stderr, &o, &e);
         code
     } else {
         let mut pairs: Vec<(String, String)> = env_map
@@ -3017,8 +3017,8 @@ pub(crate) fn run_time_sync<W: Write + ?Sized>(
         format!("real\t{}ms\nuser\t0ms\nsys\t0ms\n", elapsed.as_millis())
     };
     let mut full_err = e;
-    full_err.push_str(&timing);
-    pipe_bytes(stdout, stderr, o.as_bytes(), full_err.as_bytes());
+    full_err.extend_from_slice(timing.as_bytes());
+    pipe_bytes(stdout, stderr, &o, &full_err);
     code
 }
 
