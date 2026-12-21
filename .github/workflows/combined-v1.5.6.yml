@@ -1,32 +1,68 @@
-name: fastsh v1.5.6 coordinated build
+name: fastsh v1.5.8 native release QA (build only)
 
 on:
   push:
-    branches: [release/fastsh-1.5.6]
-  workflow_dispatch:
+    branches: [qa/fastsh-v1.5.8-native-r4-ac911057]
 
 permissions:
   contents: read
 
 jobs:
+  source:
+    name: Verify release parent and locked sources
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: source
+        shell: bash
+        env:
+          SOURCE_SHA: ac911057a3a0c25d27fea1cc645e24bac5b52807
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git rev-parse "$SOURCE_SHA^{tree}")" = afe1be777669dc6aa89db72cfe05770e0c913ed9
+          diff -u <(printf '%s\n' .github/workflows/{combined-v1.5.6,unix-native,windows-native}.yml) <(git diff --name-only "$SOURCE_SHA" HEAD)
+          git checkout --detach "$SOURCE_SHA"
+          sha256sum --check <<'LOCKS'
+          7290e50522fe60130fa34ba46b9f89be48ef4e41a9fe089e75c09e97e641285a  Cargo.lock
+          e81fed51f21b3abfe1444acb40ef4fae827ad741dcdc300aee1fe230be4522c9  desktop/Cargo.lock
+          808de72cda69fd87ce314652989416ca39733916dbc784357ca4ddc482d6528b  mcp-shim/Cargo.lock
+          LOCKS
+          python3 -c 'import tomllib; p=tomllib.load(open("Cargo.toml","rb"))["package"]; assert (p["name"],p["version"])==("fastsh","1.5.8")'
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
   windows-cli:
+    needs: source
     uses: ./.github/workflows/windows-native.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
 
   unix-cli:
+    needs: source
     uses: ./.github/workflows/unix-native.yml
+    with:
+      source_sha: ${{ needs.source.outputs.sha }}
 
   windows-desktop:
     name: Desktop Windows x86_64
-    needs: windows-cli
+    needs: [source, windows-cli]
     runs-on: windows-2025
     timeout-minutes: 60
     env:
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
       FASTSH_WINDOWS_SDK: 10.0.26100.0
       DESKTOP_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
@@ -116,7 +152,7 @@ jobs:
           Expand-Archive $archive desktop-verify
           $exe = Resolve-Path desktop-verify/fastsh-desktop.exe
           $build = Get-Content desktop-verify/BUILD.json -Raw | ConvertFrom-Json
-          if ($build.source_commit -ne $env:GITHUB_SHA -or (Get-FileHash $exe -Algorithm SHA256).Hash -ne $build.executable.sha256) {
+          if ($build.source_commit -cne $env:SOURCE_SHA -or $build.workflow_commit -cne $env:GITHUB_SHA -or $build.release_version -ne '1.5.8' -or (Get-FileHash $exe -Algorithm SHA256).Hash -ne $build.executable.sha256) {
             throw 'Desktop source or binary checksum mismatch'
           }
 
