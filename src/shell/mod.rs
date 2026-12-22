@@ -5617,16 +5617,9 @@ mod tests {
         assert_eq!(r_glob_star.stdout.trim(), "stay.txt");
 
         // Case 2 (Issue #43): `rm -rf .*` removes `.secret` and keeps stay.txt & parent keep/k.txt.
-        // On Windows `.*` also gives `.` and `..`, which `rm` refuses (exit 1). On Unix it
-        // does not, as in bash 5.2.
+        // `.*` does not give `.` and `..`, as in bash 5.2.
         let r_dotstar = run_command("rm -rf .*", Some(&cwd_c), None).await.unwrap();
-        assert_eq!(r_dotstar.exit_code, i32::from(cfg!(windows)), "stderr={}", r_dotstar.stderr);
-        assert_eq!(
-            r_dotstar.stderr.contains("refusing to remove '.' or '..' directory"),
-            cfg!(windows),
-            "stderr={}",
-            r_dotstar.stderr
-        );
+        assert_eq!((r_dotstar.exit_code, r_dotstar.stderr.as_str()), (0, ""));
         assert!(!base.join("c").join(".secret").exists(), ".secret should be removed by rm -rf .*");
         assert!(base.join("c").join("stay.txt").is_file(), "non-dotfile must remain");
         assert!(base.join("keep").join("k.txt").is_file(), "parent sibling must survive rm -rf .*");
@@ -5636,7 +5629,7 @@ mod tests {
         fs::create_dir_all(&empty_dir).unwrap();
         let cwd_empty = empty_dir.to_string_lossy().to_string();
         let r_empty_dot = run_command("rm -rf .*", Some(&cwd_empty), None).await.unwrap();
-        assert_eq!(r_empty_dot.exit_code, i32::from(cfg!(windows)));
+        assert_eq!(r_empty_dot.exit_code, 0);
         assert!(empty_dir.is_dir());
         assert!(base.join("keep").join("k.txt").is_file());
         let _ = cwd_root;
