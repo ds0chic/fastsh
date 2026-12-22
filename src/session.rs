@@ -72,6 +72,8 @@ enum CloseReason {
 #[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    /// Length of the unfinished character at the start of `buf` that a read left there.
+    held: usize,
     base_offset: u64,
     exited: bool,
     exit_code: Option<i32>,
@@ -309,12 +311,12 @@ impl SessionOutputState {
             return String::new();
         }
         // A character whose last bytes are still to come waits for the next read.
-        let open_tail = if self.exited || self.killed() {
+        self.held = if self.exited || self.killed() {
             0
         } else {
-            crate::encoding::open_utf8_tail(self.buf.make_contiguous())
+            crate::encoding::open_utf8_tail(self.buf.make_contiguous(), self.held > 0)
         };
-        let len = self.buf.len() - open_tail;
+        let len = self.buf.len() - self.held;
         let bytes: Vec<u8> = self.buf.drain(..len).collect();
         self.base_offset = self.base_offset.saturating_add(len as u64);
         let pref = crate::encoding::fallback_preference_from_env_map(None);
@@ -605,6 +607,7 @@ impl SessionManager {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::with_capacity(4096),
+                held: 0,
                 base_offset: 0,
                 exited: false,
                 exit_code: None,
@@ -1245,7 +1248,7 @@ fn wait_for_output_until(
     deadline: Instant,
     cancel: Option<&AtomicBool>,
 ) -> Option<(String, bool, Option<i32>, bool)> {
-    while guard.buf.is_empty() && !guard.is_fully_finished() && !guard.killed() && !is_cancelled(cancel) {
+    while guard.buf.len() == guard.held && !guard.is_fully_finished() && !guard.killed() && !is_cancelled(cancel) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -2580,6 +2583,7 @@ mod tests {
     fn ring_buffer_overflow_never_splits_multibyte_utf8_chars() {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
+            held: 0,
             base_offset: 0,
             exited: false,
             exit_code: None,
@@ -2624,10 +2628,17 @@ mod tests {
         let text = "正在构建项目".as_bytes();
         st.push_bytes_with_cap(&text[..14], 64);
         assert_eq!(st.drain_string(), "正在构建");
-        st.push_bytes_with_cap(&text[14..], 64);
-        assert_eq!(st.drain_string(), "项目");
+        assert_eq!(st.drain_string(), "");
+        st.push_bytes_with_cap(&text[14..16], 64);
+        assert_eq!(st.drain_string(), "项");
+        assert_eq!(st.drain_string(), "");
+        st.push_bytes_with_cap(&text[16..], 64);
+        assert_eq!(st.drain_string(), "目");
         st.push_bytes_with_cap(&text[..14], 64);
+        assert_eq!(st.drain_string(), "正在构建");
         st.exited = true;
+        assert_eq!(st.drain_string(), "\u{FFFD}");
+        st.push_bytes_with_cap(&text[..14], 64);
         assert_eq!(st.drain_string(), "正在构建\u{FFFD}");
         assert!(st.buf.is_empty());
     }
@@ -2636,6 +2647,7 @@ mod tests {
     fn incremental_regex_scan_cursor_handles_large_chunks_splits_ansi_and_anchors() {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
+            held: 0,
             base_offset: 0,
             exited: false,
             exit_code: None,
@@ -2667,6 +2679,7 @@ mod tests {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
+                held: 0,
                 base_offset: 0,
                 exited: false,
                 exit_code: None,
@@ -2766,6 +2779,7 @@ mod tests {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
+                held: 0,
                 base_offset: 0,
                 exited: false,
                 exit_code: None,

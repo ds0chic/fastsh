@@ -470,11 +470,14 @@ fn is_cut_utf8(line: &[u8]) -> bool {
 }
 
 /// Number of bytes at the end of `bytes` that begin a UTF-8 character which is still to
-/// be completed. Zero unless the last line is UTF-8 for certain.
-pub(crate) fn open_utf8_tail(bytes: &[u8]) -> usize {
-    let line = &bytes[memchr::memrchr(b'\n', bytes).map_or(0, |pos| pos + 1)..];
+/// be completed. Zero unless the last line is UTF-8 for certain. `starts_in_utf8` says that
+/// `bytes` go on with such a line.
+pub(crate) fn open_utf8_tail(bytes: &[u8], starts_in_utf8: bool) -> usize {
+    let start = memchr::memrchr(b'\n', bytes).map_or(0, |pos| pos + 1);
+    let line = &bytes[start..];
+    let is_utf8 = starts_in_utf8 && start == 0;
     match std::str::from_utf8(line) {
-        Err(e) if is_cut_utf8(line) => line.len() - e.valid_up_to(),
+        Err(e) if is_cut_utf8(line) || (is_utf8 && e.error_len().is_none()) => line.len() - e.valid_up_to(),
         _ => 0,
     }
 }
