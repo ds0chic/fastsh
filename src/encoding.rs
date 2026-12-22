@@ -430,114 +430,110 @@ fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
     Some(cow.into_owned())
 }
 
+/// Whether `line` is UTF-8 beyond reasonable doubt. Text in `fallback` can be valid
+/// UTF-8 by accident: "目录" in GBK, "羞恥" in Shift_JIS, "только" in IBM866.
+///
+/// Those accidents hardly ever have continuation bytes 80-9F: GB2312, EUC-KR and Big5
+/// have no such trail bytes, and single-byte code pages keep capitals or symbols there.
+/// Most CJK, Cyrillic, Greek and Arabic characters have one in UTF-8. So one of them is
+/// taken as proof if there is another, or another character of three bytes. The other
+/// proof is that `fallback` cannot decode the line.
+fn is_surely_utf8(line: &str, fallback: &'static Encoding) -> bool {
+    !line.is_ascii()
+        && (looks_only_like_utf8(line)
+            || fallback
+                .decode_without_bom_handling_and_without_replacement(line.as_bytes())
+                .is_none())
+}
+
+fn looks_only_like_utf8(text: &str) -> bool {
+    let mut low = false;
+    let mut count = 0;
+    text.chars().any(|c| {
+        let has_low = c.encode_utf8(&mut [0; 4]).bytes().any(|b| (0x80..=0x9F).contains(&b));
+        low |= has_low;
+        count += usize::from(has_low || c >= '\u{800}');
+        low && count >= 2
+    })
+}
+
+/// Whether `line` is UTF-8 whose last character is incomplete, as after a cut at a
+/// fixed byte count. A line that merely might be is not one.
+fn is_cut_utf8(line: &[u8]) -> bool {
+    match std::str::from_utf8(line) {
+        Ok(_) => false,
+        Err(e) => {
+            e.error_len().is_none()
+                && std::str::from_utf8(&line[..e.valid_up_to()]).is_ok_and(looks_only_like_utf8)
+        }
+    }
+}
+
+/// Number of bytes at the end of `bytes` that begin a UTF-8 character which is still to
+/// be completed. Zero unless the last line is UTF-8 for certain.
+pub(crate) fn open_utf8_tail(bytes: &[u8]) -> usize {
+    let line = &bytes[memchr::memrchr(b'\n', bytes).map_or(0, |pos| pos + 1)..];
+    match std::str::from_utf8(line) {
+        Err(e) if is_cut_utf8(line) => line.len() - e.valid_up_to(),
+        _ => 0,
+    }
+}
+
+/// Splits text into runs of whole valid UTF-8 lines (`Ok`) and single lines that are
+/// not valid UTF-8 (`Err`). No supported encoding uses 0x0A inside a character.
+struct Utf8Runs<'a>(&'a [u8]);
+
+impl<'a> Iterator for Utf8Runs<'a> {
+    type Item = Result<&'a str, &'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.0;
+        let valid = match std::str::from_utf8(bytes) {
+            Ok("") => return None,
+            Ok(text) => {
+                self.0 = &[];
+                return Some(Ok(text));
+            }
+            Err(e) => &bytes[..e.valid_up_to()],
+        };
+        let start = memchr::memrchr(b'\n', valid).map_or(0, |pos| pos + 1);
+        if start > 0 {
+            self.0 = &bytes[start..];
+            // SAFETY: a prefix of `valid` that ends after an ASCII byte.
+            return Some(Ok(unsafe { std::str::from_utf8_unchecked(&bytes[..start]) }));
+        }
+        let end = memchr::memchr(b'\n', bytes).map_or(bytes.len(), |pos| pos + 1);
+        let (line, rest) = bytes.split_at(end);
+        self.0 = rest;
+        Some(Err(line))
+    }
+}
+
+fn without_line_end(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Whether text that is not valid UTF-8 as a whole holds lines that surely are, and
+/// so has to be decoded line by line. One such line decides for the whole text; a text
+/// without any is wholly in `fallback`, whatever single lines look like.
+fn has_utf8_lines(bytes: &[u8], fallback: &'static Encoding) -> bool {
+    Utf8Runs(bytes).any(|run| match run {
+        Ok(text) => !text.is_ascii() && text.lines().any(|line| is_surely_utf8(line, fallback)),
+        Err(line) => is_cut_utf8(without_line_end(line)),
+    })
+}
+
 /// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
 /// `FASTSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
-/// resorting to lossy `U+FFFD` replacement.
+/// resorting to lossy `U+FFFD` replacement. Text that mixes UTF-8 lines with lines in
+/// the fallback encoding is decoded line by line, see [`has_utf8_lines`].
 pub(crate) fn decode_bytes_with_system_fallback(
     bytes: &[u8],
     pref: FallbackPreference,
     sys_fallback: Option<&'static Encoding>,
 ) -> DecodedText {
-    if bytes.is_empty() {
-        return DecodedText {
-            text: String::new(),
-            invalid_sequences: 0,
-            is_binary: false,
-        };
-    }
-
-    // Explicit BOM-less UTF-16 fallback must run before `from_utf8` because ASCII UTF-16
-    // contains NUL bytes that are technically valid UTF-8.
-    if let FallbackPreference::Explicit(enc) = pref {
-        if is_utf16_encoding(enc)
-            && !bytes.starts_with(&[0xFF, 0xFE])
-            && !bytes.starts_with(&[0xFE, 0xFF])
-            && memchr::memchr(0, &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)]).is_some()
-        {
-            if let Some(decoded) = decode_utf16_if_text(bytes, enc) {
-                return DecodedText {
-                    text: decoded,
-                    invalid_sequences: 0,
-                    is_binary: false,
-                };
-            }
-        }
-    }
-
-    let err_offset = match std::str::from_utf8(bytes) {
-        Ok(valid) => {
-            return DecodedText {
-                text: valid.to_string(),
-                invalid_sequences: 0,
-                is_binary: false,
-            };
-        }
-        Err(err) => err.valid_up_to(),
-    };
-
-    // UTF-16LE / UTF-16BE BOM detection (both BOMs are invalid UTF-8 so zero cost on UTF-8).
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16LE) {
-            return DecodedText {
-                text: decoded,
-                invalid_sequences: 0,
-                is_binary: false,
-            };
-        }
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16BE) {
-            return DecodedText {
-                text: decoded,
-                invalid_sequences: 0,
-                is_binary: false,
-            };
-        }
-    }
-
-    let head_probe = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
-    let tail_end = err_offset
-        .saturating_add(FALLBACK_PROBE_BYTES)
-        .min(bytes.len());
-    let non_utf8_probe = &bytes[err_offset..tail_end];
-    let has_nul =
-        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
-
-    match pref {
-        FallbackPreference::Explicit(enc) => {
-            if is_utf16_encoding(enc) || !has_nul {
-                let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
-                let invalid = if had_errors && !has_nul { 1 } else { 0 };
-                return DecodedText {
-                    text: cow.into_owned(),
-                    invalid_sequences: invalid,
-                    is_binary: false,
-                };
-            }
-        }
-        FallbackPreference::Unset => {
-            if !has_nul {
-                if let Some(sys_enc) = sys_fallback {
-                    if probe_needs_fallback(
-                        non_utf8_probe,
-                        tail_end >= bytes.len(),
-                        sys_enc,
-                        false,
-                    ) {
-                        let (cow, had_errors) = sys_enc.decode_without_bom_handling(bytes);
-                        return DecodedText {
-                            text: cow.into_owned(),
-                            invalid_sequences: usize::from(had_errors),
-                            is_binary: false,
-                        };
-                    }
-                }
-            }
-        }
-        FallbackPreference::Disabled => {}
-    }
-
-    let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
-    decode_utf8_lossy_counted(bytes, report, has_nul)
+    decode_bytes_with_system_fallback_and_encoding(bytes, pref, sys_fallback).0
 }
 
 /// Detected source text encoding for lossless in-place round-trips (e.g. `sed -i`).
@@ -547,6 +543,8 @@ pub(crate) enum SourceEncoding {
     Utf16Le { bom: bool },
     Utf16Be { bom: bool },
     Codepage(&'static Encoding),
+    /// Lines in UTF-8 next to lines in a code page. Cannot be encoded back.
+    Mixed,
 }
 
 /// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback,
@@ -643,69 +641,49 @@ fn decode_bytes_with_system_fallback_and_encoding(
         }
     }
 
-    let head_probe = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
-    let tail_end = err_offset
-        .saturating_add(FALLBACK_PROBE_BYTES)
-        .min(bytes.len());
-    let non_utf8_probe = &bytes[err_offset..tail_end];
-    let has_nul =
-        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
-
-    match pref {
-        FallbackPreference::Explicit(enc) => {
-            if is_utf16_encoding(enc) || !has_nul {
-                let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
-                let invalid = if had_errors && !has_nul { 1 } else { 0 };
-                let src_enc = if std::ptr::eq(enc, UTF_16LE) {
+    if let FallbackPreference::Explicit(enc) = pref {
+        if is_utf16_encoding(enc) {
+            let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+            return (
+                DecodedText {
+                    text: cow.into_owned(),
+                    invalid_sequences: usize::from(had_errors && !has_nul_near(bytes, err_offset)),
+                    is_binary: false,
+                },
+                if enc == UTF_16LE {
                     SourceEncoding::Utf16Le { bom: false }
-                } else if std::ptr::eq(enc, UTF_16BE) {
-                    SourceEncoding::Utf16Be { bom: false }
                 } else {
-                    SourceEncoding::Codepage(enc)
-                };
-                return (
-                    DecodedText {
-                        text: cow.into_owned(),
-                        invalid_sequences: invalid,
-                        is_binary: false,
-                    },
-                    src_enc,
-                );
-            }
+                    SourceEncoding::Utf16Be { bom: false }
+                },
+            );
         }
-        FallbackPreference::Unset => {
-            if !has_nul {
-                if let Some(sys_enc) = sys_fallback {
-                    if probe_needs_fallback(
-                        non_utf8_probe,
-                        tail_end >= bytes.len(),
-                        sys_enc,
-                        false,
-                    ) {
-                        let (cow, had_errors) = sys_enc.decode_without_bom_handling(bytes);
-                        return (
-                            DecodedText {
-                                text: cow.into_owned(),
-                                invalid_sequences: usize::from(had_errors),
-                                is_binary: false,
-                            },
-                            SourceEncoding::Codepage(sys_enc),
-                        );
-                    }
-                }
-            }
-        }
-        FallbackPreference::Disabled => {}
     }
 
-    let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
-    (decode_utf8_lossy_counted(bytes, report, has_nul), SourceEncoding::Utf8)
+    let mut decoder = BlockDecoder::with_system_fallback(pref, sys_fallback);
+    let decoded = decoder.decode_from_error(bytes, err_offset);
+    let src_enc = match (decoder.fallback, decoder.other_lines) {
+        (Some(_), _) if decoder.has_utf8 => SourceEncoding::Mixed,
+        (Some(enc), Some(OtherLines::Fallback)) => SourceEncoding::Codepage(enc),
+        _ => SourceEncoding::Utf8,
+    };
+    (decoded, src_enc)
+}
+
+/// Whether there is a NUL byte in the first bytes or after the first error.
+fn has_nul_near(bytes: &[u8], err_offset: usize) -> bool {
+    memchr::memchr(0, &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)]).is_some()
+        || memchr::memchr(0, error_window(bytes, err_offset)).is_some()
+}
+
+fn error_window(bytes: &[u8], err_offset: usize) -> &[u8] {
+    &bytes[err_offset..err_offset.saturating_add(FALLBACK_PROBE_BYTES).min(bytes.len())]
 }
 
 /// Encodes edited text back into its detected `SourceEncoding` without silent lossy conversion.
 pub(crate) fn encode_text_for_source(text: &str, enc: SourceEncoding) -> Result<Vec<u8>, String> {
     match enc {
         SourceEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        SourceEncoding::Mixed => Err("text mixes UTF-8 lines with another encoding".to_string()),
         SourceEncoding::Utf16Le { bom } => {
             let mut out = Vec::with_capacity(text.len() * 2 + if bom { 2 } else { 0 });
             if bom {
@@ -749,6 +727,12 @@ pub(crate) fn verify_lossless_source_roundtrip(
     if decoded.is_binary {
         return Err("refusing to edit binary file in-place".to_string());
     }
+    if src_enc == SourceEncoding::Mixed {
+        return Err(
+            "refusing to edit file in-place: it mixes UTF-8 lines with lines in another encoding"
+                .to_string(),
+        );
+    }
     let roundtrip_exact = decoded.invalid_sequences == 0
         && match src_enc {
             SourceEncoding::Utf8 => decoded.text.as_bytes() == raw_bytes,
@@ -776,6 +760,152 @@ pub(crate) fn decode_bytes_smart(
         None
     };
     decode_bytes_with_system_fallback(bytes, pref, sys)
+}
+
+/// What the lines that are not UTF-8 turned out to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OtherLines {
+    Fallback,
+    /// Not text in the fallback encoding, or there is none: replaced with `U+FFFD`.
+    Lossy,
+    Binary,
+}
+
+/// Decodes piped input that arrives block by block, for builtins that print
+/// before end of file. A block holds whole lines, apart from the last one.
+///
+/// The result is the same as decoding all blocks at once, except that a block cannot
+/// know what comes after it: valid UTF-8 without proof (see [`is_surely_utf8`]) follows
+/// what has been seen before it, and is UTF-8 if nothing has. The checks on the 64 KiB
+/// after the first error end with the block.
+pub(crate) struct BlockDecoder {
+    pref: FallbackPreference,
+    fallback: Option<&'static Encoding>,
+    /// Some line was surely UTF-8, so every valid line is.
+    has_utf8: bool,
+    /// Decided by the first line that is not valid UTF-8.
+    other_lines: Option<OtherLines>,
+    reported_error: bool,
+}
+
+impl BlockDecoder {
+    #[allow(dead_code)]
+    pub(crate) fn new(pref: FallbackPreference) -> Self {
+        let sys = match pref {
+            FallbackPreference::Unset => system_console_encoding(),
+            _ => None,
+        };
+        Self::with_system_fallback(pref, sys)
+    }
+
+    fn with_system_fallback(pref: FallbackPreference, sys: Option<&'static Encoding>) -> Self {
+        Self {
+            pref,
+            fallback: fallback_encoding_with_system(pref, sys),
+            has_utf8: false,
+            other_lines: None,
+            reported_error: false,
+        }
+    }
+
+    /// Whether `first`, the first block, shows input that cannot be decoded line
+    /// by line, such as UTF-16. The caller must then read everything first.
+    #[allow(dead_code)]
+    pub(crate) fn needs_whole_input(&self, first: &[u8]) -> bool {
+        self.fallback.is_some_and(is_utf16_encoding)
+            || memchr::memchr(0, first).is_some()
+            || matches!(has_bom(first), Some(2))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn decode(&mut self, block: &[u8]) -> DecodedText {
+        match std::str::from_utf8(block) {
+            Ok(text) if self.has_utf8 || self.other_lines.is_none() => {
+                self.look_for_utf8(block);
+                DecodedText {
+                    text: text.to_string(),
+                    invalid_sequences: 0,
+                    is_binary: false,
+                }
+            }
+            Ok(_) => self.decode_from_error(block, block.len()),
+            Err(e) => self.decode_from_error(block, e.valid_up_to()),
+        }
+    }
+
+    fn look_for_utf8(&mut self, block: &[u8]) {
+        self.has_utf8 =
+            self.has_utf8 || self.fallback.is_some_and(|enc| has_utf8_lines(block, enc));
+    }
+
+    /// Decodes a block that is not valid UTF-8 from `err_offset` on, or that follows one.
+    fn decode_from_error(&mut self, block: &[u8], err_offset: usize) -> DecodedText {
+        if self.other_lines.is_none() && has_nul_near(block, err_offset) {
+            self.other_lines = Some(OtherLines::Binary);
+        }
+        let is_binary = self.other_lines == Some(OtherLines::Binary);
+        let Some(enc) = self.fallback.filter(|_| !is_binary) else {
+            let report = !is_binary && self.pref != FallbackPreference::Disabled;
+            return decode_utf8_lossy_counted(block, report, is_binary);
+        };
+        self.look_for_utf8(block);
+        // A guessed encoding has to prove itself on the text after the first error.
+        let guessed = self.pref == FallbackPreference::Unset;
+        let other_lines = *self.other_lines.get_or_insert_with(|| {
+            let window = error_window(block, err_offset);
+            let complete = err_offset + window.len() == block.len();
+            if guessed && !self.has_utf8 && !probe_needs_fallback(window, complete, enc, false) {
+                OtherLines::Lossy
+            } else {
+                OtherLines::Fallback
+            }
+        });
+        if self.has_utf8 {
+            return decode_mixed(block, enc, guessed);
+        }
+        if other_lines == OtherLines::Lossy {
+            return decode_utf8_lossy_counted(block, true, false);
+        }
+        let (cow, had_errors) = enc.decode_without_bom_handling(block);
+        let first_error = had_errors && !self.reported_error;
+        self.reported_error |= had_errors;
+        DecodedText {
+            text: cow.into_owned(),
+            invalid_sequences: usize::from(first_error),
+            is_binary: false,
+        }
+    }
+}
+
+/// Keeps the lines of `bytes` that are UTF-8 and decodes the others with `enc`. A line
+/// that is neither is replaced lossily as UTF-8 if `enc` is only a guess.
+fn decode_mixed(bytes: &[u8], enc: &'static Encoding, guessed: bool) -> DecodedText {
+    let mut text = String::with_capacity(bytes.len());
+    let mut invalid_sequences = 0;
+    for run in Utf8Runs(bytes) {
+        let line = match run {
+            Ok(valid) => {
+                text.push_str(valid);
+                continue;
+            }
+            Err(line) => line,
+        };
+        let is_cut = is_cut_utf8(without_line_end(line));
+        let (cow, had_errors) = enc.decode_without_bom_handling(line);
+        if is_cut || (guessed && had_errors) {
+            let lossy = decode_utf8_lossy_counted(line, true, false);
+            text.push_str(&lossy.text);
+            invalid_sequences += lossy.invalid_sequences;
+        } else {
+            text.push_str(&cow);
+            invalid_sequences += usize::from(had_errors);
+        }
+    }
+    DecodedText {
+        text,
+        invalid_sequences,
+        is_binary: false,
+    }
 }
 
 /// Zero-copy fast path for owned `Vec<u8>` when already valid UTF-8.
@@ -1062,6 +1192,43 @@ fn plan_line_decoding(
     }
 }
 
+/// `fallback` if the whole lines in `probe` mix UTF-8 with that encoding. Only the lines
+/// that are not UTF-8 are to be decoded then, see [`emit_line`].
+fn mixed_line_encoding(
+    probe: &[u8],
+    complete: bool,
+    mode: EncodingMode,
+    fallback: Option<&'static Encoding>,
+    text_mode: bool,
+) -> Option<&'static Encoding> {
+    let enc = fallback.filter(|enc| mode == EncodingMode::Auto && !is_utf16_encoding(enc))?;
+    let end = if complete {
+        probe.len()
+    } else {
+        memchr::memrchr(b'\n', probe).map_or(0, |pos| pos + 1)
+    };
+    let lines = &probe[..end];
+    let mixed = !is_valid_utf8_prefix(probe, complete)
+        && (text_mode || memchr::memchr(0, probe).is_none())
+        && has_utf8_lines(lines, enc);
+    mixed.then_some(enc)
+}
+
+/// Hands `line` on as UTF-8, decoded with `mixed_enc` if it is not UTF-8 already.
+fn emit_line<F>(line: &[u8], terminated: bool, mixed_enc: Option<&'static Encoding>, on_line: &mut F)
+where
+    F: FnMut(&[u8], bool),
+{
+    if let Some(enc) = mixed_enc {
+        if std::str::from_utf8(line).is_err() && !is_cut_utf8(without_line_end(line)) {
+            if let Some(text) = enc.decode_without_bom_handling_and_without_replacement(line) {
+                return on_line(text.as_bytes(), terminated);
+            }
+        }
+    }
+    on_line(line, terminated);
+}
+
 fn emit_chunk_lines<F>(chunk: &[u8], line_buf: &mut Vec<u8>, on_line: &mut F)
 where
     F: FnMut(&[u8], bool),
@@ -1127,7 +1294,10 @@ fn for_each_decoded_slice_line_impl<F>(
         return;
     }
     let probe = &slice[..slice.len().min(FALLBACK_PROBE_BYTES)];
-    let plan = plan_line_decoding(probe, slice.len() <= FALLBACK_PROBE_BYTES, mode, fallback, text_mode);
+    let complete = slice.len() <= FALLBACK_PROBE_BYTES;
+    let mixed_enc = mixed_line_encoding(probe, complete, mode, fallback, text_mode);
+    let fallback = fallback.filter(|_| mixed_enc.is_none());
+    let plan = plan_line_decoding(probe, complete, mode, fallback, text_mode);
     if plan.skip_binary {
         return;
     }
@@ -1136,11 +1306,11 @@ fn for_each_decoded_slice_line_impl<F>(
         let mut start = 0;
         while let Some(pos) = memchr::memchr(b'\n', &body[start..]) {
             let end = start + pos;
-            on_line(&body[start..end], true);
+            emit_line(&body[start..end], true, mixed_enc, &mut on_line);
             start = end + 1;
         }
         if start < body.len() {
-            on_line(&body[start..], false);
+            emit_line(&body[start..], false, mixed_enc, &mut on_line);
         }
         return;
     };
@@ -1217,6 +1387,8 @@ where
     }
     let complete = n <= FALLBACK_PROBE_BYTES;
     let probe = &probe_buf[..n.min(FALLBACK_PROBE_BYTES)];
+    let mixed_enc = mixed_line_encoding(probe, complete, mode, fallback, text_mode);
+    let fallback = fallback.filter(|_| mixed_enc.is_none());
     let plan = plan_line_decoding(probe, complete, mode, fallback, text_mode);
     if plan.skip_binary {
         return Ok(());
@@ -1274,6 +1446,8 @@ where
             }
         }
     } else {
+        let mut on_line =
+            |line: &[u8], terminated: bool| emit_line(line, terminated, mixed_enc, &mut on_line);
         emit_chunk_lines(first_chunk, &mut line_buf, &mut on_line);
         if !complete {
             let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
@@ -1288,6 +1462,10 @@ where
                 }
             }
         }
+        if !line_buf.is_empty() {
+            on_line(&line_buf, false);
+        }
+        return Ok(());
     }
 
     if !line_buf.is_empty() {
@@ -2714,5 +2892,282 @@ mod tests {
         assert_eq!(dec_cjk.text, "漢字");
         assert_eq!(dec_cjk.invalid_sequences, 0);
         assert_eq!(enc_cjk, SourceEncoding::Utf16Le { bom: true });
+    }
+
+    fn encoded(text: &str, enc: &'static Encoding) -> Vec<u8> {
+        let (bytes, _, unmappable) = enc.encode(text);
+        assert!(!unmappable, "{text:?} is not {}", enc.name());
+        bytes.into_owned()
+    }
+
+    fn decode_guessing(bytes: &[u8], enc: &'static Encoding) -> DecodedText {
+        decode_bytes_with_system_fallback(bytes, FallbackPreference::Unset, Some(enc))
+    }
+
+    /// Decodes `bytes` in blocks that end at the first line end after `size` bytes.
+    fn decode_in_blocks(
+        bytes: &[u8],
+        size: usize,
+        pref: FallbackPreference,
+        sys: Option<&'static Encoding>,
+    ) -> (String, usize) {
+        let mut decoder = BlockDecoder::with_system_fallback(pref, sys);
+        let (mut text, mut invalid, mut rest) = (String::new(), 0, bytes);
+        while !rest.is_empty() {
+            let end = memchr::memchr(b'\n', &rest[size.min(rest.len())..])
+                .map_or(rest.len(), |pos| size + pos + 1);
+            let decoded = decoder.decode(&rest[..end]);
+            text.push_str(&decoded.text);
+            invalid += decoded.invalid_sequences;
+            rest = &rest[end..];
+        }
+        (text, invalid)
+    }
+
+    #[test]
+    fn no_supported_encoding_has_a_newline_inside_a_character() {
+        for label in [
+            "gbk", "gb18030", "shift_jis", "euc-kr", "big5", "euc-jp", "ibm866", "windows-874",
+            "windows-1250", "windows-1251", "windows-1252", "windows-1253", "windows-1254",
+            "windows-1255", "windows-1256", "windows-1257", "windows-1258", "koi8-r", "macintosh",
+        ] {
+            let enc = resolve_concrete_encoding(label).unwrap();
+            let decode = |bytes: &[u8]| enc.decode_without_bom_handling(bytes).0.into_owned();
+            // Everything that can come before a trail byte: one lead byte, or the
+            // first bytes of the three-byte (EUC-JP) and four-byte (GB18030) forms.
+            for lead in 0x80..=0xFFu8 {
+                let mut starts = vec![vec![lead]];
+                for second in (0x30..=0x39).chain(0x80..=0xFF) {
+                    starts.push(vec![lead, second]);
+                    starts.push(vec![lead, second, 0x81]);
+                }
+                for start in starts {
+                    let first = [start.as_slice(), b"\n"].concat();
+                    let whole = [first.as_slice(), b"\xB0\xA1a\n"].concat();
+                    let by_line = decode(&first) + &decode(b"\xB0\xA1a\n");
+                    assert!(decode(&first).ends_with('\n'), "{label} {start:X?}");
+                    assert_eq!(decode(&whole), by_line, "{label} {start:X?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_text_is_decoded_line_by_line() {
+        for (enc, utf8, legacy) in [
+            (encoding_rs::GBK, "警告: 构建完成", "请求超时。目录"),
+            (encoding_rs::GB18030, "警告: 构建完成", "系统找不到指定的文件。"),
+            (encoding_rs::SHIFT_JIS, "ビルドが完了しました", "指定されたファイルが見つかりません。"),
+            (encoding_rs::EUC_KR, "빌드가 완료되었습니다", "지정된 파일을 찾을 수 없습니다."),
+            (encoding_rs::BIG5, "警告: 建置完成", "系統找不到指定的檔案。"),
+            (encoding_rs::IBM866, "Сборка завершена", "Не удается найти указанный файл."),
+            (encoding_rs::WINDOWS_1251, "Сборка завершена", "Не удается найти указанный файл."),
+        ] {
+            let other = encoded(legacy, enc);
+            for (first, second) in [(utf8.as_bytes(), other.as_slice()), (&other, utf8.as_bytes())] {
+                let utf8_first = first == utf8.as_bytes();
+                let (a, b) = if utf8_first { (utf8, legacy) } else { (legacy, utf8) };
+                for (line_end, last_end) in [("\n", "\n"), ("\r\n", "\r\n"), ("\n", ""), ("\r\n", "")] {
+                    let bytes = [first, line_end.as_bytes(), b"ascii\n", second, last_end.as_bytes()].concat();
+                    let want = format!("{a}{line_end}ascii\n{b}{last_end}");
+                    for pref in [FallbackPreference::Unset, FallbackPreference::Explicit(enc)] {
+                        let (decoded, src_enc) =
+                            decode_bytes_with_system_fallback_and_encoding(&bytes, pref, Some(enc));
+                        assert_eq!(decoded.text, want, "{} utf8 first: {utf8_first}", enc.name());
+                        assert_eq!(decoded.invalid_sequences, 0);
+                        assert!(!decoded.is_binary);
+                        assert_eq!(src_enc, SourceEncoding::Mixed);
+                        assert!(verify_lossless_source_roundtrip(&bytes, &decoded, src_enc).is_err());
+                        assert_eq!(decode_in_blocks(&bytes, 0, pref, Some(enc)), (want.clone(), 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_text_with_accidentally_valid_utf8_lines_is_left_alone() {
+        for (enc, accidents, plain) in [
+            (encoding_rs::GBK, &["目录", "未知", "系统", "为什么", "目前为止", "知之为知之", "穹顶"][..], "文件不存在"),
+            (encoding_rs::SHIFT_JIS, &["羞恥", "莉子", "邁進"][..], "ファイルがありません"),
+            (encoding_rs::EUC_KR, &["홈", "특징", "체크", "치킨"][..], "파일이 없습니다"),
+            (encoding_rs::BIG5, &["穩", "羅"][..], "找不到檔案"),
+            (encoding_rs::IBM866, &["только", "совсем", "регулировщик", "ёлка"][..], "Файл не найден"),
+            (encoding_rs::WINDOWS_1250, &["zvlášť", "MŮŽE", "księżą"][..], "żółć"),
+            (encoding_rs::WINDOWS_1251, &["дії", "Хімії", "Ні", "МІНІ"][..], "Файл не найден"),
+            (encoding_rs::WINDOWS_874, &["สนับสนุน", "โกดัง", "ลบ"][..], "ไม่พบไฟล์"),
+        ] {
+            for accident in accidents {
+                assert!(std::str::from_utf8(&encoded(accident, enc)).is_ok(), "{accident}");
+            }
+            let want = format!("{plain}\n{}\n{plain}", accidents.join("\n"));
+            let bytes = encoded(&want, enc);
+            for pref in [FallbackPreference::Unset, FallbackPreference::Explicit(enc)] {
+                let (decoded, src_enc) =
+                    decode_bytes_with_system_fallback_and_encoding(&bytes, pref, Some(enc));
+                assert_eq!(decoded.text, want);
+                assert_eq!(decoded.invalid_sequences, 0);
+                assert_eq!(src_enc, SourceEncoding::Codepage(enc));
+                assert!(verify_lossless_source_roundtrip(&bytes, &decoded, src_enc).is_ok());
+                assert_eq!(decode_in_blocks(&bytes, 0, pref, Some(enc)), (want.clone(), 0));
+            }
+        }
+    }
+
+    #[test]
+    fn one_odd_line_late_in_a_long_text_is_decoded_on_its_own() {
+        let gbk = encoding_rs::GBK;
+        for (lines, last) in [("构建模块 完成\n", "系统找不到指定的文件。\n"), ("ascii only\n", "拒绝访问。\n")] {
+            let text = lines.repeat(150_000 / lines.len());
+            let want = format!("{text}{last}");
+            let late_legacy = [text.as_bytes(), &encoded(last, gbk)].concat();
+            assert_eq!(decode_guessing(&late_legacy, gbk).text, want);
+            assert_eq!(decode_in_blocks(&late_legacy, 4096, FallbackPreference::Unset, Some(gbk)), (want, 0));
+        }
+        let text = "请求超时。目录\n".repeat(10_000);
+        let want = format!("{text}警告: 构建完成\n");
+        let late_utf8 = [&encoded(&text, gbk), "警告: 构建完成\n".as_bytes()].concat();
+        assert!(late_utf8.len() > 100_000);
+        assert_eq!(decode_guessing(&late_utf8, gbk).text, want);
+        assert_eq!(decode_in_blocks(&late_utf8, 4096, FallbackPreference::Unset, Some(gbk)), (want, 0));
+    }
+
+    #[test]
+    fn mixed_text_counts_lines_that_fit_no_encoding() {
+        let gbk = encoding_rs::GBK;
+        let bytes = [
+            "警告: 构建完成\n".as_bytes(),
+            b"bad \xFF\xFF\n",
+            &encoded("文件不存在\n", gbk),
+            &"正在构建".as_bytes()[..10],
+        ]
+        .concat();
+        let guessed = decode_guessing(&bytes, gbk);
+        assert_eq!(guessed.text, "警告: 构建完成\nbad \u{FFFD}\u{FFFD}\n文件不存在\n正在构\u{FFFD}");
+        assert_eq!(guessed.invalid_sequences, 3);
+        let blocks = decode_in_blocks(&bytes, 0, FallbackPreference::Unset, Some(gbk));
+        assert_eq!(blocks, (guessed.text, 3));
+
+        // Without a fallback, and with it disabled, nothing is guessed.
+        let lossy = decode_bytes_with_system_fallback(&bytes, FallbackPreference::Unset, None);
+        assert!(lossy.text.starts_with("警告: 构建完成\nbad \u{FFFD}\u{FFFD}\n\u{FFFD}"));
+        assert!(lossy.invalid_sequences > 3);
+        let disabled = decode_bytes_with_system_fallback(&bytes, FallbackPreference::Disabled, Some(gbk));
+        assert_eq!((disabled.text, disabled.invalid_sequences), (lossy.text, 0));
+
+        // A NUL byte still means binary data.
+        let binary = decode_guessing(&[b"\0\n", bytes.as_slice()].concat(), gbk);
+        assert!(binary.is_binary);
+        assert_eq!(binary.invalid_sequences, 0);
+        assert!(binary.text.contains("警告: 构建完成\n") && !binary.text.contains("文件不存在"));
+    }
+
+    #[test]
+    fn block_decoder_remembers_what_earlier_blocks_were() {
+        let gbk = encoding_rs::GBK;
+        let new = || BlockDecoder::with_system_fallback(FallbackPreference::Unset, Some(gbk));
+
+        // "失败" has no proof of its own, neither in UTF-8 nor against it.
+        let mut decoder = new();
+        assert_eq!(decoder.decode("构建失败\n".as_bytes()).text, "构建失败\n");
+        assert_eq!(decoder.decode(&encoded("拒绝访问\n", gbk)).text, "拒绝访问\n");
+        assert_eq!(decoder.decode("失败\n".as_bytes()).text, "失败\n");
+
+        // A wholly valid block after GBK text is GBK as well.
+        let mut decoder = new();
+        assert_eq!(decoder.decode(&encoded("拒绝访问\n", gbk)).text, "拒绝访问\n");
+        assert_eq!(decoder.decode(&encoded("系统\n", gbk)).text, "系统\n");
+        assert_eq!(decoder.decode("构建完成\n".as_bytes()).text, "构建完成\n");
+
+        // Where it cannot see the future: nothing has shown GBK yet.
+        let mut decoder = new();
+        assert_eq!(decoder.decode(&encoded("目录\n", gbk)).text, "Ŀ¼\n");
+        assert_eq!(decoder.decode(&encoded("拒绝访问\n目录\n", gbk)).text, "拒绝访问\n目录\n");
+
+        let explicit = |enc| BlockDecoder::new(FallbackPreference::Explicit(enc));
+        assert!(explicit(UTF_16LE).needs_whole_input(b"a\n"));
+        assert!(!explicit(gbk).needs_whole_input(&encoded("拒绝访问\n", gbk)));
+        assert!(explicit(gbk).needs_whole_input(b"a\0\n"));
+        assert!(explicit(gbk).needs_whole_input(&[0xFF, 0xFE, 0x22, 0x6F]));
+
+        // The error of a forced encoding is reported once, as for the whole input.
+        let bytes = [&encoded("拒绝访问\n", gbk)[..], b"\xFF\n", b"\xFF\n"].concat();
+        let pref = FallbackPreference::Explicit(gbk);
+        assert_eq!(decode_bytes_with_system_fallback(&bytes, pref, None).invalid_sequences, 1);
+        assert_eq!(decode_in_blocks(&bytes, 0, pref, None).1, 1);
+    }
+
+    #[test]
+    fn decoded_lines_of_mixed_input_use_the_fallback_only_where_needed() {
+        let gbk = encoding_rs::GBK;
+        let long = "构建模块 完成\n".repeat(8_000);
+        for text in [
+            "警告: 构建完成\r\n@拒绝访问。\n@文件不存在".to_string(),
+            format!("@拒绝访问。\n{long}@文件不存在\n"),
+        ] {
+            let bytes: Vec<u8> = text
+                .split_inclusive('\n')
+                .flat_map(|line| match line.strip_prefix('@') {
+                    Some(legacy) => encoded(legacy, gbk),
+                    None => line.as_bytes().to_vec(),
+                })
+                .collect();
+            let want: Vec<String> = text.replace('@', "").lines().map(str::to_string).collect();
+            let mut from_slice = Vec::new();
+            for_each_decoded_slice_line_terminated(&bytes, EncodingMode::Auto, Some(gbk), true, |seg, term| {
+                from_slice.push(line_segment_lossy(seg, term).into_owned());
+            });
+            assert!(from_slice == want);
+            let mut from_reader = Vec::new();
+            let reader = io::Cursor::new(&bytes);
+            for_each_decoded_line_terminated(reader, EncodingMode::Auto, Some(gbk), true, |seg, term| {
+                from_reader.push(line_segment_lossy(seg, term).into_owned());
+            })
+            .unwrap();
+            assert!(from_reader == want);
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_output_is_readable_and_mixed_files_are_not_edited_in_place() {
+        let base = std::env::temp_dir().join(format!("fastsh_mixed_encoding_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let gbk_line = encoded("系统找不到指定的文件。\n", encoding_rs::GBK);
+        let mixed = ["警告: 构建完成\n".as_bytes(), &gbk_line].concat();
+        std::fs::write(base.join("mixed.txt"), &mixed).unwrap();
+        std::fs::write(base.join("gbk.txt"), &gbk_line).unwrap();
+        let run = |cmd: String| {
+            let (cwd, base) = (cwd.clone(), base.clone());
+            async move {
+                crate::shell::run_command_with_root(&cmd, Some(&cwd), Some(10_000), Some(&base))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let external = if cfg!(windows) { "cmd /c type mixed.txt" } else { "/bin/cat mixed.txt" };
+        for cmd in [external, "cat mixed.txt", "sed -n p mixed.txt"] {
+            let res = run(format!("export FASTSH_FALLBACK_ENCODING=gbk; {cmd}")).await;
+            assert_eq!(res.stdout, "警告: 构建完成\n系统找不到指定的文件。\n", "{cmd}: {}", res.stderr);
+            assert!(!res.stderr.contains("[encoding:"), "{cmd}: {}", res.stderr);
+        }
+
+        for cmd in ["sed -i 's/a/b/' mixed.txt", "sed -i.bak '1d' mixed.txt", "uniq mixed.txt mixed.txt"] {
+            let res = run(format!("export FASTSH_FALLBACK_ENCODING=gbk; {cmd}")).await;
+            assert_ne!(res.exit_code, 0, "{cmd}");
+            assert!(res.stderr.contains("in-place"), "{cmd}: {}", res.stderr);
+            assert_eq!(std::fs::read(base.join("mixed.txt")).unwrap(), mixed, "{cmd}");
+        }
+        let res = run("export FASTSH_FALLBACK_ENCODING=gbk; sed -i 's/文件/目录/' gbk.txt".to_string()).await;
+        assert_eq!(res.exit_code, 0, "{}", res.stderr);
+        assert_eq!(
+            std::fs::read(base.join("gbk.txt")).unwrap(),
+            encoded("系统找不到指定的目录。\n", encoding_rs::GBK)
+        );
+
+        crate::workspace_cache::global().unwatch_root(&base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
