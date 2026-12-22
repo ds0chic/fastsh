@@ -4694,6 +4694,8 @@ mod tests {
             "tail -- -f",
             "journalctl -ufoo",
             "docker build -f Dockerfile .",
+            "docker build -t logs -f Dockerfile .",
+            "kubectl apply -n logs -f x.yaml",
             "docker compose -f dev.yml up",
             "docker logs web",
             "kubectl apply -f x.yaml",
@@ -5438,6 +5440,7 @@ mod tests {
         for (cmd, expected) in [
             ("V=\"$(printf 'a b\\nc')\"; export A=$V; echo \"$A\"", "a b\nc\n"),
             ("export A=aD/*; echo \"$A\"", "aD/*\n"),
+            ("cd aD; echo .* .[^g]*", ".x.Txt .x.Txt\n"),
             ("shopt -s failglob; echo *.zz", ""),
         ] {
             let r = run_command(cmd, Some(&cwd), None).await.unwrap();
@@ -5613,11 +5616,14 @@ mod tests {
         let r_glob_star = run_command("echo *", Some(&cwd_c), None).await.unwrap();
         assert_eq!(r_glob_star.stdout.trim(), "stay.txt");
 
-        // Case 2 (Issue #43): `rm -rf .*` removes `.secret`, refuses `.` and `..` (exit 1), keeps stay.txt & parent keep/k.txt
+        // Case 2 (Issue #43): `rm -rf .*` removes `.secret` and keeps stay.txt & parent keep/k.txt.
+        // On Windows `.*` also gives `.` and `..`, which `rm` refuses (exit 1). On Unix it
+        // does not, as in bash 5.2.
         let r_dotstar = run_command("rm -rf .*", Some(&cwd_c), None).await.unwrap();
-        assert_eq!(r_dotstar.exit_code, 1, "stderr={}", r_dotstar.stderr);
-        assert!(
+        assert_eq!(r_dotstar.exit_code, i32::from(cfg!(windows)), "stderr={}", r_dotstar.stderr);
+        assert_eq!(
             r_dotstar.stderr.contains("refusing to remove '.' or '..' directory"),
+            cfg!(windows),
             "stderr={}",
             r_dotstar.stderr
         );
@@ -5625,12 +5631,12 @@ mod tests {
         assert!(base.join("c").join("stay.txt").is_file(), "non-dotfile must remain");
         assert!(base.join("keep").join("k.txt").is_file(), "parent sibling must survive rm -rf .*");
 
-        // And in an empty directory, `rm -rf .*` deletes nothing and exits 1
+        // And in an empty directory, `rm -rf .*` deletes nothing
         let empty_dir = base.join("empty");
         fs::create_dir_all(&empty_dir).unwrap();
         let cwd_empty = empty_dir.to_string_lossy().to_string();
         let r_empty_dot = run_command("rm -rf .*", Some(&cwd_empty), None).await.unwrap();
-        assert_eq!(r_empty_dot.exit_code, 1);
+        assert_eq!(r_empty_dot.exit_code, i32::from(cfg!(windows)));
         assert!(empty_dir.is_dir());
         assert!(base.join("keep").join("k.txt").is_file());
         let _ = cwd_root;

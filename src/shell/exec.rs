@@ -1714,6 +1714,12 @@ fn rooted_glob(
     Ok(matches)
 }
 
+fn ends_with_dot_dir(path: &Path) -> bool {
+    let text = path.as_os_str().as_encoded_bytes();
+    let name = text.rsplit(|&b| std::path::is_separator(b as char)).next();
+    matches!(name, Some(b"." | b".."))
+}
+
 fn glob_expand_blocking(
     mut pattern_text: String,
     literal: OsString,
@@ -1748,6 +1754,10 @@ fn glob_expand_blocking(
             }
         }
     }
+    let last_seg_is_glob = pattern_text
+        .rsplit(std::path::is_separator)
+        .next()
+        .is_some_and(|seg| seg.contains(['?', '*', '[']));
     let pattern = if is_abs {
         pattern_text.clone()
     } else {
@@ -1767,7 +1777,12 @@ fn glob_expand_blocking(
         rooted_glob(&pattern_text, &base, clean_root, opts, &cancelled)
     } else {
         glob::glob_with(&pattern, opts).map(|paths| {
-            paths.take_while(|_| !cancelled()).filter_map(Result::ok).collect()
+            paths
+                .take_while(|_| !cancelled())
+                .filter_map(Result::ok)
+                // `.*` never means the directory itself or its parent, as in bash 5.2.
+                .filter(|path| !last_seg_is_glob || !ends_with_dot_dir(path))
+                .collect()
         })
     };
     if cancelled() {
@@ -4462,9 +4477,9 @@ pub(super) fn is_endless_producer(cmd_name: &str, args: &[OsString]) -> bool {
         "tail" => has(&args, "fF", "bcns"),
         "journalctl" => has(&args, "f", "bcDFgMnopStTuUi"),
         // Elsewhere `-f` names a file, as in `docker build -f Dockerfile .`.
-        "docker" | "podman" | "kubectl" => args
-            .iter()
-            .position(|arg| arg == "logs")
+        // A `logs` after an option may be its value, as in `docker build -t logs`.
+        "docker" | "podman" | "kubectl" => (0..args.len())
+            .find(|&at| args[at] == "logs" && (at == 0 || !args[at - 1].starts_with('-')))
             .is_some_and(|at| has(&args[at..], "f", "cln")),
         "ping" if cfg!(windows) => args.iter().any(|arg| matches!(arg.as_str(), "-t" | "/t")),
         "ping" => !has(&args, "c", "eFIilmMNpQsStTwW"),
