@@ -1,0 +1,62 @@
+{
+  "artifacts": {
+    "fastsh-linux-arm64": {
+      "artifact": 17540863933,
+      "attempt": 1,
+      "bytes": 5668375,
+      "digest": "sha256:4b6051b971b1f8e0fed8e63269008e1e76bff28aa0911d7811f4c3aef9f2c191",
+      "job": 157608103748
+    },
+    "fastsh-linux-x86_64": {
+      "artifact": 17541964864,
+      "attempt": 1,
+      "bytes": 5991333,
+      "digest": "sha256:e425b219527c25c1a1b76c6a80a2b105f22ec9d64502252bd3c17bbfe3f6df4c",
+      "job": 157608103703
+    },
+    "fastsh-windows-amd64": {
+      "artifact": 17541607931,
+      "attempt": 1,
+      "bytes": 6920495,
+      "digest": "sha256:e7da7a695c98a9c9be182c5fdc49020e093829320a730e359c5b123d5fcd90f2",
+      "job": 157608102936
+    },
+    "fastsh-windows-arm64": {
+      "artifact": 17543605559,
+      "attempt": 1,
+      "bytes": 6539607,
+      "digest": "sha256:e27290b6a7b0c6b5519efb01af6f00299f3434dba0e7e6ce78153f4c3acfc680",
+      "job": 157608103423
+    }
+  },
+  "branch": "fix/silent-errors-pipe-deadcode",
+  "native_payloads": {
+    "fastsh-linux-arm64": {
+      "asset_sha256": "9bfea20ecf6682d59a72a65c77eb3f182701c95062f3607b3bfed85199fe1c73",
+      "binary_sha256": "1cec7acf67836d771cfe99689f4801059de733fd76dd79f5b059fa7b4c0f15a5",
+      "name": "fastsh-linux-arm64.tar.gz",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    "fastsh-linux-x86_64": {
+      "asset_sha256": "d2d413b89c1fde04065ccc5c5552a68a7933185896ea117cc9fd0a7e90293646",
+      "binary_sha256": "2401a90fa0a69af3070a7c06e59e7d293f6a2c369240f4e5b8651705af565c25",
+      "name": "fastsh-linux-x86_64.tar.gz",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    "fastsh-windows-amd64": {
+      "asset_sha256": "e670104a4772ecffe39170b54b73edd2ceb789c7cd4833d5b9866e745fa55950",
+      "binary_sha256": "e670104a4772ecffe39170b54b73edd2ceb789c7cd4833d5b9866e745fa55950",
+      "name": "fastsh-windows-x86_64.exe",
+      "target": "x86_64-pc-windows-msvc"
+    },
+    "fastsh-windows-arm64": {
+      "asset_sha256": "aabf1aba71b34ed886dc91e545439dbbfaae95acc992926e3df0789017ace29a",
+      "binary_sha256": "aabf1aba71b34ed886dc91e545439dbbfaae95acc992926e3df0789017ace29a",
+      "name": "fastsh-windows-arm64.exe",
+      "target": "aarch64-pc-windows-msvc"
+    }
+  },
+  "run": 51046674803,
+  "source": "4572b57d3171ce8252886899e813401288d2dfee",
+  "workflow": "4572b57d3171ce8252886899e813401288d2dfee"
+}
