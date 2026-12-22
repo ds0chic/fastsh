@@ -36,7 +36,7 @@ pub(crate) use fs_ops::{
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
-pub(crate) use text_ops::RegexClassState;
+pub(crate) use text_ops::{ere_to_rust, RegexClassState};
 
 /// Line-writing helper for generic `std::io::Write` sinks used by the
 /// direct builtins, mirroring `ShellPipeWriter::write_line`.

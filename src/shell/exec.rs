@@ -831,11 +831,11 @@ fn d_awk(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    run_captured_direct(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, env, ctx, st, out, err))
 }
 
 fn d_env(
@@ -996,7 +996,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     full!("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     full!("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
     full!("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
-    full!("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
+    full!("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false).with_env(),
     full!("jq", Some(|c, _, _| Some(Rc::new(JqCommand { ctx: c.clone() }))), d_jq, DirectTier::Fast, false, false),
     full!("iconv", Some(|c, _, _| Some(Rc::new(IconvCommand { ctx: c.clone() }))), d_iconv, DirectTier::Fast, false, false),
     full!("outline", Some(|c, _, _| Some(Rc::new(OutlineCommand { ctx: c.clone() }))), d_outline, DirectTier::Fast, false, false),
