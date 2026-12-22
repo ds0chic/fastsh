@@ -2337,7 +2337,7 @@ fn eval_word_parts_inner_bash<'a>(
         }
         let mut result: Vec<OsString> = Vec::new();
         let mut current_text: Vec<EvalTextPart> = Vec::new();
-        for part in parts {
+        for (index, part) in parts.into_iter().enumerate() {
             let expanded_val: Option<OsString> = match part {
                 WordPart::Text(text) => {
                     if in_quotes {
@@ -2349,13 +2349,14 @@ fn eval_word_parts_inner_bash<'a>(
                 }
                 WordPart::Variable(name) => state.get_var(OsStr::new(&name)).cloned(),
                 WordPart::Tilde => {
-                    let home = dirs_home_for_state(state)
-                        .ok_or_else(|| "failed resolving home directory for tilde expansion".to_string())?;
-                    if in_quotes {
-                        current_text.push(EvalTextPart::Quoted(home));
+                    // Only at the start of a word, not in `"a"~` or `a{~,b}`.
+                    let text = if index == 0 {
+                        dirs_home_for_state(state)
+                            .ok_or_else(|| "failed resolving home directory for tilde expansion".to_string())?
                     } else {
-                        current_text.push(EvalTextPart::Text(home));
-                    }
+                        "~".into()
+                    };
+                    current_text.push(EvalTextPart::Quoted(text));
                     None
                 }
                 WordPart::Command(sub) => {

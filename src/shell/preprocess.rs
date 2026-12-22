@@ -669,12 +669,15 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
 }
 
 /// Cheap trigger scan for [`preprocess_command`]: its rewrites only fire on
-/// backslash escapes, `/dev/null`, a colon-slash prefix, or an MSYS
-/// `/<letter>/...` path, so commands without those bytes are already
+/// backslash escapes, `/dev/null`, a quoted leading `~`, a colon-slash prefix,
+/// or an MSYS `/<letter>/...` path, so commands without those are already
 /// preprocessed and can be borrowed instead of copied.
 fn preprocess_command_needs_rewrite(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
-    if memchr::memchr(b'\\', bytes).is_some() || cmd.contains("/dev/null") {
+    if memchr::memchr(b'\\', bytes).is_some()
+        || cmd.contains("/dev/null")
+        || cmd.contains("\"~")
+    {
         return true;
     }
     if bytes.windows(2).any(|w| w == b":/") {
@@ -821,6 +824,12 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
         if b == b'"' {
             out.push('"');
             i += 1;
+            if bytes.get(i) == Some(&b'~') {
+                // `deno_task_shell` 0.33 expands a leading `~` also inside
+                // double quotes. Its own escape keeps the tilde literal.
+                out.push_str("\\~");
+                i += 1;
+            }
             while i < bytes.len() {
                 let cur = bytes[i];
                 if cur == b'"' {
@@ -5688,7 +5697,7 @@ pub(super) fn is_arith_subst_list(list: &SequentialList) -> bool {
 
 fn parts_contain_expansion(parts: &[WordPart]) -> bool {
     parts.iter().any(|p| match p {
-        WordPart::Variable(_) | WordPart::Command(_) => true,
+        WordPart::Variable(_) | WordPart::Command(_) | WordPart::Tilde => true,
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
         WordPart::Brace(words) => words.iter().any(|w| parts_contain_expansion(w.parts())),
         _ => false,
@@ -5715,6 +5724,8 @@ fn text_has_dot_glob(s: &str) -> bool {
 fn word_needs_bash_eval(w: &parser::Word) -> bool {
     w.parts().iter().any(|p| match p {
         WordPart::Text(s) => text_has_dot_glob(s),
+        // Deno splits a home directory with spaces and expands `"a"~`.
+        WordPart::Tilde => true,
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
         WordPart::Command(sub) => {
             is_param_subst_list(sub).is_some()
