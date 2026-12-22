@@ -36,7 +36,7 @@ pub(crate) use fs_ops::{
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
-pub(crate) use text_ops::{ere_to_rust, RegexClassState};
+pub(crate) use text_ops::{ere_to_rust, regex_names_cr, RegexClassState};
 
 /// Line-writing helper for generic `std::io::Write` sinks used by the
 /// direct builtins, mirroring `ShellPipeWriter::write_line`.
@@ -4564,6 +4564,21 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// `-m` searches a prefix of the stream, which may end inside a character.
+    #[tokio::test]
+    async fn early_grep_exit_does_not_mistake_a_cut_character_for_gbk() {
+        let file = std::env::temp_dir().join(format!("fastsh_cut_{}.txt", std::process::id()));
+        // Two bytes of a three-byte character, which are one character in GBK.
+        fs::write(&file, b"\xe6\x9e\x84\xe5\xbb\xba target\n\xe8\xad").unwrap();
+        let cmd = format!(
+            "cat '{}' | FASTSH_FALLBACK_ENCODING=gbk grep -m1 target",
+            file.to_string_lossy().replace('\\', "/")
+        );
+        let out = run_command(&cmd, None, None).await.unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(out.stdout, "构建 target\n", "{}", out.stderr);
+    }
+
     /// Each producer would run far beyond the limit unless its output streams and
     /// a closed reader stops it.
     #[tokio::test]
@@ -4578,27 +4593,40 @@ mod tests {
             ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | grep -q t && echo ok", "ok\n"),
             ("/bin/sh -c 'while :; do echo e >&2; sleep 0.05; done' 2>&1 | head -1", "e\n"),
         ];
-        // cmd and ping ignore a failed write, so these also need the job to end.
+        // cmd and ping ignore a failed write, so these also need the job to end,
+        // which takes the grace period of about five seconds each.
         #[cfg(windows)]
         let cases = [
-            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | head -2"#, "t\r\nt\r\n"),
-            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | grep -q t && echo ok"#, "ok\n"),
+            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | head -2"#, "t\nt\n"),
+            (r#"cmd /c "echo a&echo err>&2&echo b" 2>&1 | cat"#, "a\nerr\nb\n"),
             ("ping -t 127.0.0.1 | head -4 | wc -l", "4\n"),
         ];
         for (cmd, expected) in cases {
             let started = Instant::now();
             let out = run_command(cmd, None, Some(30_000)).await.unwrap();
-            assert_eq!(out.stdout.replace("\r\n", "\n"), expected.replace("\r\n", "\n"), "{cmd}");
-            assert_eq!((out.exit_code, out.stderr.as_str()), (0, ""), "{cmd}");
-            assert!(started.elapsed() < Duration::from_secs(15), "{cmd}: {:?}", started.elapsed());
+            assert_eq!(out.stdout.replace("\r\n", "\n"), expected, "{cmd}");
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            // cmd itself complains about the closed pipe.
+            #[cfg(unix)]
+            assert_eq!(out.stderr, "", "{cmd}");
+            assert!(started.elapsed() < Duration::from_secs(20), "{cmd}: {:?}", started.elapsed());
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn streaming_keeps_short_output_order_and_lets_a_child_ignore_sigpipe() {
-        let quick = run_command("/bin/sh -c 'echo err >&2; echo out' 2>&1 | cat", None, None);
-        assert_eq!(quick.await.unwrap().stdout, "out\nerr\n");
+    async fn merged_output_keeps_write_order_and_a_child_may_ignore_sigpipe() {
+        // Both streams share one pipe, however long the child takes.
+        for pause in ["", "sleep 0.25; "] {
+            let cmd = format!("/bin/sh -c '{pause}echo a; echo err >&2; echo b' 2>&1 | cat");
+            assert_eq!(run_command(&cmd, None, None).await.unwrap().stdout, "a\nerr\nb\n", "{cmd}");
+        }
+        // A stderr line must never land inside a stdout line.
+        let cmd = "/bin/sh -c 'for i in 1 2 3; do seq 100000 109999; echo warn >&2; sleep 0.05; done' 2>&1";
+        for filter in ["grep -c ^warn", "grep -vcE \"^(warn|1[0-9]{5})$\""] {
+            let out = run_command(&format!("{cmd} | {filter}"), None, None).await.unwrap();
+            assert_eq!(out.stdout.trim(), if filter.contains('v') { "0" } else { "3" }, "{filter}");
+        }
 
         let mark = std::env::temp_dir().join(format!("fastsh_sigpipe_{}", std::process::id()));
         let _ = fs::remove_file(&mark);
@@ -4608,7 +4636,8 @@ mod tests {
         );
         let out = run_command(&cmd, None, Some(30_000)).await.unwrap();
         assert_eq!((out.exit_code, out.stdout.as_str()), (0, "1\n"), "{}", out.stderr);
-        assert_eq!(fs::read_to_string(&mark).unwrap(), "end\n");
+        // The old bash on macOS repeats the failed echoes there first.
+        assert!(fs::read_to_string(&mark).unwrap().ends_with("end\n"));
         fs::remove_file(&mark).unwrap();
     }
 

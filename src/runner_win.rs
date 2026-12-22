@@ -982,6 +982,20 @@ fn create_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
     Ok((OwnedHandle(read_h), OwnedHandle(write_h)))
 }
 
+fn duplicate_handle(handle: &OwnedHandle) -> Result<OwnedHandle, String> {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut copy: HANDLE = null_mut();
+    let ok = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, handle.raw(), me, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
+        return Err(format!("DuplicateHandle failed: OS error {}", unsafe { GetLastError() }));
+    }
+    Ok(OwnedHandle(copy))
+}
+
 enum PipeDirection { Inbound, Outbound }
 
 fn create_overlapped_pipe_pair(direction: PipeDirection) -> Result<(OwnedHandle, OwnedHandle, String), String> {
@@ -1411,8 +1425,8 @@ struct PipeReadSlot {
     buf: Box<[u8; 16 * 1024]>,
     pending: bool,
     eof: bool,
-    /// Downstream closed its end, so this handle closes as soon as no read is pending.
-    reader_gone: bool,
+    /// Nobody takes the output any more: close this handle once no read is pending.
+    closing: bool,
 }
 
 // Safe because `overlapped` is heap-allocated and only accessed while owned by a single thread.
@@ -1426,14 +1440,21 @@ impl PipeReadSlot {
             buf: Box::new([0u8; 16 * 1024]),
             pending: false,
             eof: false,
-            reader_gone: false,
+            closing: false,
         }
+    }
+
+    /// The stderr slot of a child whose stderr goes to its stdout pipe.
+    fn closed() -> Self {
+        let mut slot = Self::new(OwnedHandle(null_mut()));
+        slot.eof = true;
+        slot
     }
 
     /// Closes our end, so that the child's next write fails instead of being
     /// read and dropped. A pending read must complete before its buffer is free.
     fn stop_reading(&mut self) {
-        self.reader_gone = true;
+        self.closing = true;
         if self.pending {
             self.cancel_io();
         } else {
@@ -1587,9 +1608,10 @@ impl ManagedChild {
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
         mode: ChildMode,
+        merge_stderr: bool,
     ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode)
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode, merge_stderr)
     }
 
     pub(crate) fn spawn_cmd_raw(
@@ -1598,7 +1620,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session)
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session, false)
     }
 
     fn spawn_inner(
@@ -1607,6 +1629,7 @@ impl ManagedChild {
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
         mode: ChildMode,
+        merge_stderr: bool,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -1645,7 +1668,12 @@ impl ManagedChild {
             }
         };
         let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
-        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+        let (stderr_read, stderr_write) = if merge_stderr {
+            (None, duplicate_handle(&stdout_write)?)
+        } else {
+            let (read, write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+            (Some(read), write)
+        };
 
         if unsafe { CreateIoCompletionPort(stdout_read.raw(), iocp.raw(), IOCP_KEY_STDOUT, 0) }
             .is_null()
@@ -1655,9 +1683,9 @@ impl ManagedChild {
                 unsafe { GetLastError() }
             ));
         }
-        if unsafe { CreateIoCompletionPort(stderr_read.raw(), iocp.raw(), IOCP_KEY_STDERR, 0) }
-            .is_null()
-        {
+        if stderr_read.as_ref().is_some_and(|read| {
+            unsafe { CreateIoCompletionPort(read.raw(), iocp.raw(), IOCP_KEY_STDERR, 0) }.is_null()
+        }) {
             return Err(format!(
                 "CreateIoCompletionPort(stderr) failed: OS error {}",
                 unsafe { GetLastError() }
@@ -1679,7 +1707,7 @@ impl ManagedChild {
 
         Ok(Self {
             stdout_slot: Some(PipeReadSlot::new(stdout_read)),
-            stderr_slot: Some(PipeReadSlot::new(stderr_read)),
+            stderr_slot: Some(stderr_read.map_or_else(PipeReadSlot::closed, PipeReadSlot::new)),
             stdin_write: Some(stdin_write),
             process,
             job,
@@ -1750,8 +1778,9 @@ impl ManagedChild {
         const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
         const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
         // Windows has no SIGPIPE, and tools such as `ping -t` ignore a failed write.
-        // Give the child a moment to stop by itself, then report 128 + SIGPIPE.
-        const BROKEN_PIPE_GRACE: Duration = Duration::from_secs(1);
+        // Once nobody takes stdout, a child gets this long to finish its work before
+        // it ends as on Unix, with 128 + SIGPIPE.
+        const BROKEN_PIPE_GRACE: Duration = Duration::from_secs(5);
         const BROKEN_PIPE_EXIT: u32 = 141;
         const SINK_POLL: Duration = Duration::from_millis(50);
         let orphan_deadline = |exited_at: Instant| {
@@ -1760,15 +1789,12 @@ impl ManagedChild {
         };
 
         loop {
-            for (slot, sink) in [
-                (&mut stdout_slot, &mut *stdout_sink),
-                (&mut stderr_slot, &mut *stderr_sink),
-            ] {
-                if sink.poll() && !slot.reader_gone && !slot.eof {
-                    slot.stop_reading();
-                    broken_pipe_deadline
-                        .get_or_insert_with(|| Instant::now() + BROKEN_PIPE_GRACE);
-                }
+            if stdout_sink.poll() && !stdout_slot.closing && !stdout_slot.eof {
+                stdout_slot.stop_reading();
+                broken_pipe_deadline = Some(Instant::now() + BROKEN_PIPE_GRACE);
+            }
+            if stderr_sink.poll() && !stderr_slot.closing && !stderr_slot.eof {
+                stderr_slot.stop_reading();
             }
             if primary_exit.is_none() && broken_pipe_deadline.is_some_and(|dl| Instant::now() >= dl) {
                 broken_pipe_deadline = None;
@@ -2001,7 +2027,7 @@ fn handle_pipe_packet(
         } else {
             let n = (bytes_transferred as usize).min(slot.buf.len());
             sink.push(&slot.buf[..n]);
-            if reissue && !slot.reader_gone {
+            if reissue && !slot.closing {
                 if !slot.issue_read() {
                     hooks.notify_pipe_eof(is_stdout);
                 }
@@ -2018,7 +2044,7 @@ fn handle_pipe_packet(
         slot.eof = true;
         hooks.notify_pipe_eof(is_stdout);
     }
-    if slot.reader_gone {
+    if slot.closing {
         slot.close();
     }
 }
@@ -2286,7 +2312,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         abort_flag,
         abort_event,
         &mut stdout_sink,
-        &mut stderr_sink,
+        Some(&mut stderr_sink),
     )?;
     Ok(ExternalResult {
         truncated: TruncatedStreams {
@@ -2301,7 +2327,8 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     })
 }
 
-/// Runs an external executable, handing its output to caller-owned sinks.
+/// Runs an external executable, handing its output to caller-owned sinks. Without
+/// `stderr_sink`, the child writes both streams to one pipe, read by `stdout_sink`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_external_into<R: Read + Send + 'static>(
     program: &Path,
@@ -2313,7 +2340,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     abort_flag: &AtomicBool,
     abort_event: Option<&OwnedHandle>,
     stdout_sink: &mut PipeSink,
-    stderr_sink: &mut PipeSink,
+    stderr_sink: Option<&mut PipeSink>,
 ) -> Result<ChildOutcome, String> {
     let cancelled = abort_requested(abort_flag, abort_event);
     if cancelled || deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -2324,7 +2351,9 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
         });
     }
 
-    let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
+    let mut child = ManagedChild::spawn(
+        program, args, cwd, env, ChildMode::OneShot, stderr_sink.is_none(),
+    )?;
     let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
@@ -2351,7 +2380,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     let outcome = child.drive(
         ChildMode::OneShot,
         stdout_sink,
-        stderr_sink,
+        stderr_sink.unwrap_or(&mut PipeSink::capped(0)),
         deadline,
         (abort_flag, abort_event),
         ChildHooks::default(),

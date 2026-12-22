@@ -21,7 +21,7 @@ use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
     raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
     validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
-    ere_to_rust, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine,
+    ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine,
 };
 use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
@@ -2253,20 +2253,30 @@ fn format_general(n: f64, prec: usize, alt: bool) -> String {
         return format_non_finite(n);
     }
     let prec = prec.max(1);
-    let exp_form = format_exp(n, prec - 1);
-    let (mantissa, exp) = exp_form.split_once('e').unwrap_or((&exp_form, "0"));
-    let trim = |s: &str| {
-        if alt || !s.contains('.') {
-            s.to_string()
-        } else {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        }
-    };
+    let mut out = format_exp(n, prec - 1);
+    let e_at = out.rfind('e').unwrap_or(out.len());
     // The exponent after rounding decides, as C requires.
-    match exp.parse::<i32>().unwrap_or(0) {
-        x if x < -4 || x >= prec as i32 => format!("{}e{exp}", trim(mantissa)),
-        x => trim(&format!("{n:.0$}", (prec as i32 - 1 - x) as usize)),
+    let exp: i32 = out[e_at..].trim_start_matches('e').parse().unwrap_or(0);
+    let mut suffix = String::new();
+    if exp < -4 || exp >= prec as i32 {
+        suffix = out.split_off(e_at);
+    } else {
+        // Same digits, so only the point moves.
+        out.truncate(e_at);
+        let sign = usize::from(out.starts_with('-'));
+        out.retain(|c| c != '.');
+        if exp < 0 {
+            out.insert_str(sign, &"0".repeat(exp.unsigned_abs() as usize));
+            out.insert(sign + 1, '.');
+        } else if exp as usize + 1 < prec || alt {
+            out.insert(sign + exp as usize + 1, '.');
+        }
     }
+    if !alt && out.contains('.') {
+        out.truncate(out.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    out.push_str(&suffix);
+    out
 }
 
 fn format_non_finite(n: f64) -> String {
@@ -4020,6 +4030,8 @@ struct AwkVm {
     err: String,
     next_flag: bool,
     skip_file: bool,
+    /// A regex names `\r`, so the CR of a CRLF ending stays in the record.
+    keep_cr: bool,
     break_flag: bool,
     continue_flag: bool,
     exit_code: Option<i32>,
@@ -4049,6 +4061,7 @@ impl Default for AwkVm {
             err: String::new(),
             next_flag: false,
             skip_file: false,
+            keep_cr: false,
             break_flag: false,
             continue_flag: false,
             exit_code: None,
@@ -4179,7 +4192,7 @@ impl AwkVm {
         let (end, next) = found.unwrap_or((text.len(), text.len()));
         *rest = text.get(next..).unwrap_or("");
         let record = text.get(..end).unwrap_or(text);
-        Ok(Some(Cow::Borrowed(if self.rs == "\n" {
+        Ok(Some(Cow::Borrowed(if self.rs == "\n" && !self.keep_cr {
             record.trim_end_matches('\r')
         } else {
             record
@@ -4190,7 +4203,8 @@ impl AwkVm {
         if idx < self.field_count && self.field_limit.is_none_or(|lim| idx <= lim) {
             self.fields[idx].clone()
         } else {
-            AwkVal::Uninit
+            // A missing field is an empty string, unlike an unset variable.
+            AwkVal::Str(String::new())
         }
     }
 
@@ -6456,6 +6470,9 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
     };
     vm.field_limit = awk_field_limit(&rules);
+    vm.keep_cr = tokenize_awk(&prog_src).is_ok_and(|toks| {
+        toks.iter().any(|tok| matches!(tok, AwkTok::Regex(r) if regex_names_cr(r)))
+    });
     if prog_src.contains("ENVIRON") {
         let vars = env.iter().map(|(k, v)| {
             let value = AwkVal::from_input(v.to_string_lossy().into_owned());
@@ -8181,6 +8198,10 @@ mod tests {
             (&["{gsub(/[\\/]/, \"-\"); print}"], "a/b\n", "a-b\n"),
             (&["{sub(/z/, \"\", $1); print}"], "a   b\n", "a   b\n"),
             (&["{print NF}"], "a\u{3000}b c\n", "2\n"),
+            (&["/\\r$/ {n++} END {print n + 0}"], "a\r\nb\nc\r\n", "2\n"),
+            (&["{sub(/\\r$/, \"\"); print}"], "a\r\nb\n", "a\nb\n"),
+            (&["{print $1}"], "a\r\n", "a\n"),
+            (&["{print ($2 == 0), ($2 == \"\"), ($2 + 0 == $2)}"], "a\n", "0 1 0\n"),
             (&[r#"BEGIN {FS = ""} {print NF, $2}"#], "abc\n", "3 b\n"),
             (&[r#"BEGIN {n = split("abc", a, ""); print n, a[1] a[3]}"#], "", "3 ac\n"),
             (&[r#"BEGIN {if (a["x"] == "") print length(a)}"#], "", "1\n"),

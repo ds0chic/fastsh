@@ -1922,16 +1922,17 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
     out
 }
 
-/// Appends input to `buf` until `wanted` complete lines satisfy `is_hit`.
-/// Returns whether it reached end of file instead.
+/// Appends input to `buf` until `wanted` complete lines match, or with `invert`
+/// do not match. Returns whether it reached end of file instead.
 fn read_until_matches(
     stdin: &mut impl Read,
     buf: &mut Vec<u8>,
     wanted: u64,
-    is_hit: impl Fn(&[u8]) -> bool,
+    invert: bool,
+    is_match: impl Fn(&[u8]) -> bool,
 ) -> std::io::Result<bool> {
-    let mut chunk = [0; 16 * 1024];
-    let mut line_start = 0;
+    let mut chunk = [0; 64 * 1024];
+    let mut scanned = 0;
     let mut hits = 0;
     loop {
         let read = match stdin.read(&mut chunk) {
@@ -1940,17 +1941,22 @@ fn read_until_matches(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        let mut scan_from = buf.len();
         buf.extend_from_slice(&chunk[..read]);
         crate::capture::check_piped_len(buf.len())?;
-        while let Some(at) = buf[scan_from..].iter().position(|&b| b == b'\n') {
-            let line_end = scan_from + at;
-            hits += u64::from(is_hit(&buf[line_start..line_end]));
-            if hits >= wanted {
-                return Ok(false);
+        let Some(last) = chunk[..read].iter().rposition(|&b| b == b'\n') else {
+            continue;
+        };
+        let end = buf.len() - read + last + 1;
+        let block = &buf[scanned..end];
+        scanned = end;
+        // One search rules out most blocks without looking at each line.
+        if invert || is_match(block) {
+            for line in block.split_inclusive(|&b| b == b'\n') {
+                hits += u64::from(is_match(&line[..line.len() - 1]) != invert);
+                if hits >= wanted {
+                    return Ok(false);
+                }
             }
-            line_start = line_end + 1;
-            scan_from = line_start;
         }
     }
 }
@@ -2170,12 +2176,14 @@ pub(super) fn run_search_sync(
         } else {
             BinaryDetection::convert(b'\x00')
         };
-        let search = |buf: &[u8]| {
+        let search = |buf: &[u8], complete: bool| {
             let use_fb = encoding_mode == EncodingMode::Auto
                 && fallback_enc.is_some_and(|fb| {
                     probe_needs_fallback(
                         &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
-                        buf.len() <= FALLBACK_PROBE_BYTES,
+                        // A prefix may end inside a character, which is no sign
+                        // of a legacy encoding.
+                        complete && buf.len() <= FALLBACK_PROBE_BYTES,
                         fb,
                         text_mode,
                     )
@@ -2219,14 +2227,14 @@ pub(super) fn run_search_sync(
             let at_eof = match &mut stdin {
                 None => true,
                 Some(stdin) => match wanted {
-                    Some(n) => read_until_matches(stdin, &mut buf, n, |line| {
-                        matcher.is_match(line).unwrap_or(false) != invert_match
+                    Some(n) => read_until_matches(stdin, &mut buf, n, invert_match, |text| {
+                        matcher.is_match(text).unwrap_or(false)
                     }),
                     None => crate::capture::read_piped_input(stdin, &mut buf).map(|_| true),
                 }
                 .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?,
             };
-            let found = search(&buf)?;
+            let found = search(&buf, at_eof)?;
             if at_eof || wanted.is_some_and(|n| found.0 >= n) {
                 break found;
             }

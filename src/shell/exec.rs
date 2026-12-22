@@ -4541,6 +4541,41 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+/// Whether two writers lead to the same pipe or file, as after `2>&1`.
+#[cfg(unix)]
+fn same_target(a: &ShellPipeWriter, b: &ShellPipeWriter) -> bool {
+    use std::os::fd::AsRawFd;
+    let identity = |writer: &ShellPipeWriter| {
+        let fd = match writer {
+            ShellPipeWriter::OsPipe(pipe) => pipe.as_raw_fd(),
+            ShellPipeWriter::StdFile(file) => file.as_raw_fd(),
+            _ => return None,
+        };
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // An inode of 0 identifies nothing.
+        (unsafe { libc::fstat(fd, &mut stat) } == 0 && stat.st_ino != 0)
+            .then_some((stat.st_dev, stat.st_ino))
+    };
+    identity(a).is_some_and(|id| identity(b) == Some(id))
+}
+
+/// Whether two writers lead to the same pipe or file, as after `2>&1`.
+#[cfg(windows)]
+fn same_target(a: &ShellPipeWriter, b: &ShellPipeWriter) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let handle = |writer: &ShellPipeWriter| match writer {
+        ShellPipeWriter::OsPipe(pipe) => Some(pipe.as_raw_handle()),
+        ShellPipeWriter::StdFile(file) => Some(file.as_raw_handle()),
+        _ => None,
+    };
+    match (handle(a), handle(b)) {
+        (Some(a), Some(b)) => unsafe {
+            windows_sys::Win32::Foundation::CompareObjectHandles(a, b) != 0
+        },
+        _ => false,
+    }
+}
+
 struct PipeWriteAdapter(ShellPipeWriter);
 
 impl std::io::Write for PipeWriteAdapter {
@@ -4589,16 +4624,16 @@ impl ExternalWinCommand {
             let stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
-                let forward = |out: ShellPipeWriter, hold: Duration| {
+                let forward = |out: ShellPipeWriter| {
                     let ctx = ctx.clone();
-                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, hold, PipeWriteAdapter(out), move || {
+                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, FORWARD_HOLD, PipeWriteAdapter(out), move || {
                         ctx.abort_before_start(None, deadline)
                     })
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.
                 let report = |msg: &str| {
                     if !ctx.stats.abort_flag.load(Ordering::Acquire) {
-                        let mut sink = forward(stderr.clone(), FORWARD_HOLD);
+                        let mut sink = forward(stderr.clone());
                         sink.push(msg.as_bytes());
                         sink.push(b"\n");
                         let _ = sink.finish();
@@ -4614,11 +4649,12 @@ impl ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                // With `2>&1` both sinks share one pipe. Let the first stdout through
-                // before the first stderr, as for a command that exits at once.
-                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout, FORWARD_HOLD));
+                // With `2>&1` the child gets one pipe for both streams, so that its own
+                // write order survives. Two writers would tear each other's lines.
+                let merged = same_target(&stdout, &stderr);
+                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout));
                 let mut err_sink =
-                    runner_win::PipeSink::Forward(forward(stderr.clone(), FORWARD_HOLD * 2));
+                    (!merged).then(|| runner_win::PipeSink::Forward(forward(stderr.clone())));
                 let res = runner_win::run_external_into(
                     &exe,
                     &args,
@@ -4629,7 +4665,7 @@ impl ExternalWinCommand {
                     &ctx.stats.abort_flag,
                     ctx.abort_event.as_deref(),
                     &mut out_sink,
-                    &mut err_sink,
+                    err_sink.as_mut(),
                 );
                 if !is_readonly_external(&command_name, &args) {
                     workspace_cache::global()
@@ -4639,7 +4675,7 @@ impl ExternalWinCommand {
                     Ok(ext) => {
                         ctx.record_child(ext.reaped_helpers, ext.timed_out);
                         let written = ctx.finish_external_output(out_sink.finish(), deadline, || {
-                            err_sink.finish()
+                            err_sink.map_or(Ok(()), |sink| sink.finish())
                         });
                         if ctx.stats.abort_flag.load(Ordering::Acquire) {
                             return 124;

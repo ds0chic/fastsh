@@ -55,3 +55,5 @@ cargo build --release --locked
 4. **Never exceed UTF-8 `max_output_bytes`** or split mid-character / leave unclosed code fences.
 5. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.
 6. **Never block the `LocalSet` thread in built-ins:** Built-in commands must never perform synchronous pipe I/O (`stdout`/`stderr`/`stdin`) or filesystem/PATH I/O directly on the single-threaded `LocalSet` executor; route pipe writes through `write_pipes_async` or offload execution + I/O into `tokio::task::spawn_blocking`.
+7. **Fail loudly in `awk` and `sed`:** Syntax or semantics they do not support must exit 2 with a message, never print a result that differs from GNU.
+8. **Closed readers stop external producers:** After `cmd | head -1`, `cmd` gets a broken pipe as in bash (on Windows its job ends five seconds later), so with `pipefail` it reports a failure. Built-in `grep`, `sed` and `awk` between two pipes still read all their input.

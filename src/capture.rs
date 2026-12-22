@@ -178,7 +178,7 @@ fn submit_forward(mut job: ForwardJob) -> io::Result<()> {
 struct ForwardWriter {
     abandoned: Arc<AtomicBool>,
     done: Receiver<io::Result<()>>,
-    /// The writer's outcome, once `reader_gone` has seen it.
+    /// The writer's outcome, once `failed` has seen it.
     result: Option<io::Result<()>>,
 }
 
@@ -219,11 +219,12 @@ impl ForwardWriter {
         Ok(Self { abandoned, done, result: None })
     }
 
-    fn reader_gone(&mut self) -> bool {
+    /// Whether writing has failed for good: the reader has gone or the disk is full.
+    fn failed(&mut self) -> bool {
         if self.result.is_none() {
             self.result = self.done.try_recv().ok();
         }
-        matches!(&self.result, Some(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        matches!(self.result, Some(Err(_)))
     }
 
     fn wait(mut self, stop: &dyn Fn() -> bool) -> io::Result<()> {
@@ -266,9 +267,8 @@ pub(crate) const FORWARD_HOLD: Duration = Duration::from_millis(100);
 
 /// Lossless hand-off of one child stream to the next pipe or redirect.
 ///
-/// Output is held for a moment, so that a quick command still delivers all of
-/// stdout before stderr in one write. After `hold`, or beyond `cap`, a writer
-/// thread streams it: `ping host | head -3` must not wait for the child to exit,
+/// Output is held for a moment, so that a quick command needs only one write and
+/// no thread of its own. After `hold`, or beyond `cap`, a writer thread streams it: `ping host | head -3` must not wait for the child to exit,
 /// and memory stays bounded without dropping bytes. End of file still arrives
 /// only from `finish`, after the caller has invalidated its caches.
 pub(crate) struct ForwardSink {
@@ -307,9 +307,9 @@ impl ForwardSink {
         self.stream = Some((tx, writer));
     }
 
-    /// Streams held output that is due, and reports whether the reader has
-    /// closed its end (`| head`). The process driver calls this regularly, also
-    /// while the child is quiet.
+    /// Streams held output that is due, and reports whether writing has failed,
+    /// usually because the reader has closed its end (`| head`). The process
+    /// driver calls this regularly, also while the child is quiet.
     pub(crate) fn poll(&mut self) -> bool {
         if self.stream.is_none() && !self.buf.is_empty() && Instant::now() >= self.stream_at {
             // Without a free slot, keep holding: the output is late, not lost.
@@ -318,7 +318,7 @@ impl ForwardSink {
             }
         }
         match &mut self.stream {
-            Some((_, Ok(writer))) => writer.reader_gone(),
+            Some((_, Ok(writer))) => writer.failed(),
             _ => false,
         }
     }
@@ -344,8 +344,7 @@ impl ForwardSink {
         let mut pending = chunk.to_vec();
         loop {
             match tx.try_send(pending) {
-                // Disconnected: the writer failed. `poll` tells the driver when the
-                // reader has gone; `finish` reports any other error.
+                // Disconnected: the writer failed, as `poll` tells the driver.
                 Ok(()) | Err(TrySendError::Disconnected(_)) => return,
                 Err(TrySendError::Full(chunk)) => {
                     if (self.stop)() {

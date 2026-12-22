@@ -582,7 +582,9 @@ impl SessionManager {
         #[cfg(windows)]
         let mut child = match resolve_session_command(cmd, &resolved_cwd, &env)? {
             SessionLaunch::Direct(program, args, launch_env) => {
-                ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env, ChildMode::Session)?
+                ManagedChild::spawn(
+                    &program, &args, &resolved_cwd, &launch_env, ChildMode::Session, false,
+                )?
             }
             SessionLaunch::CmdRaw(raw_cmd) => {
                 ManagedChild::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?

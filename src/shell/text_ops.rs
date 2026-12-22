@@ -898,7 +898,9 @@ impl RegexClassState {
     }
 
     /// Records a backslash escape, whose two characters bypass `step`. Without
-    /// it, the `]` of `[\/]` would still count as a leading literal.
+    /// it, the `]` of `[\/]` would still count as a leading literal. Escapes keep
+    /// their meaning inside brackets here, so `[\d_]` matches digits; POSIX
+    /// would match a backslash and a `d`.
     pub(crate) fn step_escape(&mut self) {
         self.at_start = false;
         self.after_caret = false;
@@ -1127,10 +1129,16 @@ pub(crate) fn ere_to_rust(pat: &str, literal_brace: bool) -> String {
 
 /// Whether a regex names the carriage return, as in `s/\r$//`. The CR of a CRLF
 /// line ending is then part of the line instead of its terminator.
-fn regex_names_cr(rust_pat: &str) -> bool {
-    let mut chars = rust_pat.chars();
+pub(crate) fn regex_names_cr(pat: &str) -> bool {
+    let mut chars = pat.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\r' || (ch == '\\' && chars.next() == Some('r')) {
+        let escaped_cr = ch == '\\'
+            && match chars.next() {
+                Some('r') => true,
+                Some('x') => matches!(chars.as_str().get(..2), Some("0d" | "0D")),
+                _ => false,
+            };
+        if ch == '\r' || escaped_cr {
             return true;
         }
     }
@@ -1586,9 +1594,11 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     let keep_cr = regexes.names_cr;
-    let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> String {
+    // Returns the output and whether `q` ended the script.
+    let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> (String, bool) {
         let total = lines.len();
         let mut out = String::new();
+        let mut quit = false;
         let mut range_active = vec![false; rules.len()];
         let mut rule_caps: Vec<Option<grep_regex::RegexCaptures>> = rules
             .iter()
@@ -1613,7 +1623,6 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 line.truncate(line.len() - eol.len());
             }
             let mut deleted = false;
-            let mut quit = false;
             for (rule_idx, rule) in rules.iter().enumerate() {
                 if !rule
                     .addr
@@ -1663,7 +1672,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 break;
             }
         }
-        out
+        (out, quit)
     };
 
     if let Some(backup_ext) = in_place {
@@ -1719,7 +1728,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     let raw = decoded.text;
                     let print_eol = if !keep_cr && raw.contains("\r\n") { "\r\n" } else { "\n" };
                     let lines = raw.split_inclusive('\n').map(str::to_owned).collect();
-                    let updated = apply_lines(lines, Some(print_eol));
+                    let (updated, quit) = apply_lines(lines, Some(print_eol));
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -1751,6 +1760,8 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     };
                     let backup = backup_path.as_deref().map(|path| (path, raw_bytes.as_slice()));
                     match commit_sed_edit(&clean, &encoded, backup, ctx.root.as_deref(), aborted) {
+                        // `q` ends the whole run, so later files stay as they are.
+                        Ok(()) if quit => return code,
                         Ok(()) => {}
                         Err(SedEditError::Cancelled) => return 124,
                         Err(SedEditError::Backup(e)) => {
@@ -1781,7 +1792,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         Err(c) => return c,
     };
 
-    let out = apply_lines(lines, None);
+    let (out, _) = apply_lines(lines, None);
     if !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
@@ -2399,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn sed_regex_that_names_cr_sees_crlf_endings() {
+    fn sed_in_place_sees_a_named_cr_and_stops_at_quit() {
         let dir = std::env::temp_dir().join(format!("fastsh_sed_cr_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("crlf.txt");
@@ -2413,6 +2424,7 @@ mod tests {
             (r"s/\r$//", "a\r\nb\r\n", "a\nb\n"),
             (r"s/$/\r/", "a\nb\n", "a\r\nb\r\n"),
             (r"s/\r//", "a\r\nb", "a\nb"),
+            (r"s/\x0d$//", "a\r\nb\r\n", "a\nb\n"),
             // An escaped backslash before `r` does not name CR.
             (r"s/\\repo.*/Z/", "a\\repo x\r\n", "aZ\r\n"),
         ] {
@@ -2428,6 +2440,19 @@ mod tests {
             assert_eq!(code, 0, "{script}");
             assert_eq!(fs::read_to_string(&file).unwrap(), expected, "{script}");
         }
+        // `q` ends the run before the second file.
+        fs::write(&file, "1\n2\n").unwrap();
+        fs::write(dir.join("second.txt"), "3\n4\n").unwrap();
+        let code = super::run_sed_sync(
+            &["-i".into(), "1q".into(), "crlf.txt".into(), "second.txt".into()],
+            &dir,
+            &ctx,
+            &mut std::io::empty(),
+            &mut std::io::sink(),
+            &mut std::io::sink(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(fs::read_to_string(dir.join("second.txt")).unwrap(), "3\n4\n");
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(sed(&["-n", r"/\r/p"], "a\r\nb\n").1, "a\r\n");
     }

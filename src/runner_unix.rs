@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -443,6 +443,7 @@ impl ManagedChild {
         args: &[OsString],
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        merge_stderr: bool,
     ) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         let queue = Queue::new().map_err(|e| e.to_string())?;
@@ -453,7 +454,8 @@ impl ManagedChild {
             resolved = resolve_executable(program.as_os_str(), cwd, env)?;
             &resolved
         };
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .env_clear()
             .envs(env)
@@ -461,9 +463,20 @@ impl ManagedChild {
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
+            .stderr(Stdio::piped());
+        let mut merged = None;
+        if merge_stderr {
+            let (reader, writer) = io::pipe().map_err(|e| format!("output pipe: {e}"))?;
+            let second = writer.try_clone().map_err(|e| format!("output pipe: {e}"))?;
+            command.stdout(writer).stderr(second);
+            merged = Some(ChildStdout::from(OwnedFd::from(reader)));
+        }
+        let spawned = command.spawn();
+        drop(command); // Holds our copies of the write end, which would delay end of file.
+        let mut child = spawned.map_err(|e| format!("{}: {e}", program.display()))?;
+        if merged.is_some() {
+            child.stdout = merged;
+        }
         let stopping = Arc::new(AtomicBool::new(false));
         let job = Arc::new(OwnedHandle(Handle::Job {
             pgid: Mutex::new(Some(child.id() as i32)),
@@ -486,9 +499,12 @@ impl ManagedChild {
             cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
             #[cfg(target_os = "macos")]
             for fd in [
-                child.child.stdout.as_ref().unwrap().as_raw_fd(),
-                child.child.stderr.as_ref().unwrap().as_raw_fd(),
-            ] {
+                child.child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+                child.child.stderr.as_ref().map(AsRawFd::as_raw_fd),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 child.queue.watch(fd as usize, libc::EVFILT_READ, 0, 0)?;
             }
             #[cfg(target_os = "linux")]
@@ -513,7 +529,7 @@ impl ManagedChild {
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
-        Self::spawn(Path::new("/bin/sh"), &["-c".into(), cmd.into()], cwd, env)
+        Self::spawn(Path::new("/bin/sh"), &["-c".into(), cmd.into()], cwd, env, false)
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -597,7 +613,7 @@ impl ManagedChild {
                     Err(_) => break,
                 }
             }
-            // Nobody reads this stream any more (`| head`). Close our end, so that the
+            // Nobody takes this stream any more (`| head`). Close our end, so that the
             // child gets SIGPIPE or EPIPE from its next write, as in any shell.
             if stdout.poll() {
                 output = None;
@@ -788,7 +804,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         abort_flag,
         abort_event,
         &mut stdout_sink,
-        &mut stderr_sink,
+        Some(&mut stderr_sink),
     )?;
     Ok(ExternalResult {
         truncated: TruncatedStreams {
@@ -803,7 +819,8 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     })
 }
 
-/// Runs an external executable, handing its output to caller-owned sinks.
+/// Runs an external executable, handing its output to caller-owned sinks. Without
+/// `stderr_sink`, the child writes both streams to one pipe, read by `stdout_sink`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_external_into<R: Read + Send + 'static>(
     program: &Path,
@@ -815,7 +832,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     abort_flag: &AtomicBool,
     abort_event: Option<&OwnedHandle>,
     stdout_sink: &mut PipeSink,
-    stderr_sink: &mut PipeSink,
+    stderr_sink: Option<&mut PipeSink>,
 ) -> Result<ChildOutcome, String> {
     let cancel = cancelled(abort_flag, abort_event);
     if cancel || deadline.is_some_and(|d| Instant::now() >= d) {
@@ -825,7 +842,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
             timed_out: !cancel,
         });
     }
-    let mut child = ManagedChild::spawn(program, args, cwd, env)?;
+    let mut child = ManagedChild::spawn(program, args, cwd, env, stderr_sink.is_none())?;
     let stdin = child.take_stdin_write().expect("piped stdin");
     if let Some(mut reader) = stdin_reader {
         // A caller-supplied Read can block independently of the child. Never join it on cancellation.
@@ -848,7 +865,7 @@ pub(crate) fn run_external_into<R: Read + Send + 'static>(
     Ok(child.drive(
         ChildMode::OneShot,
         stdout_sink,
-        stderr_sink,
+        stderr_sink.unwrap_or(&mut PipeSink::capped(0)),
         deadline,
         (abort_flag, abort_event),
         ChildHooks::default(),
