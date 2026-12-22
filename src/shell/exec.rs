@@ -1491,16 +1491,18 @@ fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
     (fields, leading_ws, trailing_ws)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum EvalTextPart {
     Quoted(OsString),
     Text(OsString),
+    /// The unquoted value of a variable or a command substitution.
+    Expanded(OsString),
 }
 
 impl EvalTextPart {
     fn as_os(&self) -> &OsStr {
         match self {
-            EvalTextPart::Quoted(s) | EvalTextPart::Text(s) => s,
+            EvalTextPart::Quoted(s) | EvalTextPart::Text(s) | EvalTextPart::Expanded(s) => s,
         }
     }
 }
@@ -1515,12 +1517,15 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
 
 /// One word as a pattern for the `glob` crate: quoted text stands for itself,
 /// and bash's `[^a]` becomes `[!a]`, the only negation that the crate knows.
+/// `**` recurses only where the command itself has it. In a value it is mostly
+/// other text, such as a code comment, and means `*` as in bash by default.
 fn glob_pattern(text_parts: &[EvalTextPart]) -> Result<String, String> {
     let mut out = String::new();
     // Where the members of an open bracket expression start in `out`.
     let mut set: Option<usize> = None;
     for part in text_parts {
         let quoted = matches!(part, EvalTextPart::Quoted(_));
+        let expanded = matches!(part, EvalTextPart::Expanded(_));
         let text = part
             .as_os()
             .to_str()
@@ -1540,6 +1545,7 @@ fn glob_pattern(text_parts: &[EvalTextPart]) -> Result<String, String> {
                     out.push(c);
                     out.push(']');
                 }
+                ('*', None) if expanded && prev == '*' => {}
                 ('^' | '!', Some(start)) if !quoted && out.len() == start && out.ends_with('[') => {
                     out.push('!');
                     set = Some(start + 1);
@@ -1572,7 +1578,7 @@ async fn expand_unquoted_glob(
     if no_glob
         || !text_parts.iter().any(|p| match p {
             EvalTextPart::Quoted(_) => false,
-            EvalTextPart::Text(t) => t
+            EvalTextPart::Text(t) | EvalTextPart::Expanded(t) => t
                 .to_str()
                 .is_some_and(|s| s.chars().any(|c| matches!(c, '?' | '*' | '['))),
         })
@@ -1723,6 +1729,12 @@ fn glob_expand_blocking(
         while pattern_text.contains("**") {
             pattern_text = pattern_text.replace("**", "*");
         }
+    }
+    // `/**` would read the whole disk, also when `$DIR/**` has no DIR.
+    let below_root = pattern_text.trim_start_matches(std::path::is_separator);
+    let root_len = pattern_text.len() - below_root.len();
+    if root_len > 0 && below_root.split(std::path::is_separator).next() == Some("**") {
+        pattern_text.remove(root_len);
     }
     let mut has_glob_seg = false;
     let mut all_glob_segs_dot = true;
@@ -2355,7 +2367,7 @@ fn eval_word_parts_inner_bash<'a>(
                 "shell parse error: word expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
             ));
         }
-        let mut result: Vec<OsString> = Vec::new();
+        let mut words: Vec<Vec<EvalTextPart>> = Vec::new();
         let mut current_text: Vec<EvalTextPart> = Vec::new();
         for (index, part) in parts.into_iter().enumerate() {
             let expanded_val: Option<OsString> = match part {
@@ -2435,58 +2447,36 @@ fn eval_word_parts_inner_bash<'a>(
                 } else {
                     let lossy = val.to_string_lossy();
                     let (fields, leading_ws, trailing_ws) = split_ifs_fields(&lossy);
-                    if fields.is_empty() {
-                        if leading_ws && !current_text.is_empty() {
-                            result.extend(
-                                expand_unquoted_glob(
-                                    state,
-                                    std::mem::take(&mut current_text),
-                                    no_glob,
-                                    root,
-                                    table,
-                                )
-                                .await?,
-                            );
-                        }
-                        continue;
-                    }
                     if leading_ws && !current_text.is_empty() {
-                        result.extend(
-                            expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                                root,
-                                table,
-                            )
-                            .await?,
-                        );
+                        words.push(std::mem::take(&mut current_text));
                     }
                     let n = fields.len();
                     for (idx, f) in fields.into_iter().enumerate() {
-                        current_text.push(EvalTextPart::Text(f.into()));
+                        current_text.push(EvalTextPart::Expanded(f.into()));
                         if idx + 1 < n || trailing_ws {
-                            result.extend(
-                                expand_unquoted_glob(
-                                    state,
-                                    std::mem::take(&mut current_text),
-                                    no_glob,
-                                    root,
-                                    table,
-                                )
-                                .await?,
-                            );
+                            words.push(std::mem::take(&mut current_text));
                         }
                     }
                 }
             }
         }
         if !current_text.is_empty() {
-            if in_quotes || no_word_split {
-                result.push(text_parts_concat(current_text));
-            } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob, root, table).await?);
+            words.push(current_text);
+        }
+        if in_quotes || no_word_split {
+            return Ok(words.into_iter().map(text_parts_concat).collect());
+        }
+        // Text often repeats a word. Search the disk for it only once.
+        let mut result: Vec<OsString> = Vec::new();
+        let mut seen: HashMap<Vec<EvalTextPart>, Vec<OsString>> = HashMap::new();
+        for word in words {
+            if let Some(paths) = seen.get(&word) {
+                result.extend_from_slice(paths);
+                continue;
             }
+            let paths = expand_unquoted_glob(state, word.clone(), no_glob, root, table).await?;
+            result.extend_from_slice(&paths);
+            seen.insert(word, paths);
         }
         Ok(result)
     })

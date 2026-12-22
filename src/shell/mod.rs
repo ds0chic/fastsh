@@ -5498,6 +5498,43 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Source code in an unquoted variable must not search the whole disk, nor
+    /// the same directory once for every line.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn globs_in_unquoted_text_stay_cheap() {
+        let base = std::env::temp_dir().join(format!("fastsh-glob-text-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/sub")).unwrap();
+        fs::create_dir_all(base.join("many")).unwrap();
+        for name in ["f.js", "src/a.rs", "src/sub/b.rs"] {
+            fs::write(base.join(name), "/**\n * Text\n */\n").unwrap();
+        }
+        for n in 0..3000 {
+            fs::write(base.join(format!("many/{n}")), "").unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for (cmd, same_as) in [
+            ("V=$(cat f.js); echo $V", "echo /* * Text */"),
+            ("echo /**; echo $NONE/**; echo /**/no-such-name", "echo /*; echo /*; echo '/**/no-such-name'"),
+            ("V='2 ** 3'; echo $V", "echo 2 * 3"),
+            ("V='src/**/*.rs'; echo $V", "echo src/sub/b.rs"),
+            // `**` in the command itself recurses, also behind a variable.
+            ("echo src/**/*.rs", "echo src/a.rs src/sub/b.rs"),
+            ("D=src; echo $D/**/*.rs", "echo src/a.rs src/sub/b.rs"),
+            ("V='a?b no?'; echo $V $V", "echo 'a?b no? a?b no?'"),
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(5_000)).await.unwrap();
+            let want = run_command(same_as, Some(&cwd), Some(5_000)).await.unwrap();
+            assert_eq!(r.stdout, want.stdout, "{cmd}: {}", r.stderr);
+        }
+        let repeated = "V=$(yes 'a?b' | head -3000); echo $V | wc -w";
+        let r = run_command(repeated, Some(&format!("{cwd}/many")), Some(5_000)).await.unwrap();
+        assert_eq!(r.stdout.trim(), "3000", "{}", r.stderr);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
         let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
