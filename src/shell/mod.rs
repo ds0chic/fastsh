@@ -32,7 +32,7 @@ pub use fence::{
 };
 pub(crate) use fs_ops::{
     arg_strings, display_separators, for_each_input_line, format_path_display, stdin_is_connected,
-    utc_ymdhms_from_secs, FilterStdin, SegmentPump, TextBlocks,
+    utc_ymdhms_from_secs, filter_io, SegmentPump, TextBlocks,
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
@@ -125,6 +125,8 @@ pub struct ExecStats {
     pub reaped_helpers: AtomicUsize,
     pub timed_out: AtomicBool,
     pub abort_flag: AtomicBool,
+    /// Running external commands that print without end, such as `tail -f`.
+    pub(crate) endless_producers: AtomicUsize,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
     pub(crate) meta: parking_lot::Mutex<ExecMeta>,
@@ -4597,18 +4599,18 @@ mod tests {
             ("/usr/bin/yes | awk 'NR==3{print NR; exit}'", "3\n"),
             ("/usr/bin/yes | grep -n y | head -2", "1:y\n2:y\n"),
             ("/usr/bin/yes | rg -v n | sed s/y/z/ | awk '{print NR}' | head -2", "1\n2\n"),
-            ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | grep -o t | head -2", "t\nt\n"),
+            ("/bin/sh -c 'while :; do echo t; done' | grep -o t | head -2", "t\nt\n"),
+            ("/bin/sh -c 'while :; do echo t; done' | sed s/t/u/ | awk 1 | head -2", "u\nu\n"),
         ];
-        // cmd and ping ignore a failed write, so these also need the job to end,
-        // which takes the grace period of about five seconds each.
+        // ping ignores a failed write, so these also need the job to end, which takes
+        // the grace period of about five seconds each.
         #[cfg(windows)]
         let cases = [
-            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | head -2"#, "t\nt\n"),
             (r#"cmd /c "echo a&echo err>&2&echo b" 2>&1 | cat"#, "a\nerr\nb\n"),
             ("ping -t 127.0.0.1 | head -4 | wc -l", "4\n"),
             ("ping -t 127.0.0.1 | grep 127 | head -2 | wc -l", "2\n"),
-            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | sed 2q"#, "t\nt\n"),
-            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | awk 'NR==3{print NR; exit}'"#, "3\n"),
+            ("ping -t 127.0.0.1 | sed 2q | wc -l", "2\n"),
+            ("ping -t 127.0.0.1 | awk 'NR==3{print NR; exit}'", "3\n"),
         ];
         for (cmd, expected) in cases {
             let started = Instant::now();
@@ -4619,6 +4621,86 @@ mod tests {
             #[cfg(unix)]
             assert_eq!(out.stderr, "", "{cmd}");
             assert!(started.elapsed() < Duration::from_secs(20), "{cmd}: {:?}", started.elapsed());
+        }
+    }
+
+    /// The build falls silent, then prints, then writes a file after `head` has left.
+    #[tokio::test]
+    async fn a_build_finishes_after_the_reader_of_its_filter_has_left() {
+        let base = std::env::temp_dir().join(format!("fastsh_build_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let build = if cfg!(windows) {
+            let warnings: String = (1..=6).map(|i| format!("echo warning {i}&")).collect();
+            format!(r#"cmd /c "{warnings}ping -n 3 127.0.0.1 >nul&echo warning 7&echo warning 8&echo built> OUT""#)
+        } else {
+            let warnings: String = (1..=6).map(|i| format!("echo warning {i}; ")).collect();
+            format!("/bin/sh -c '{warnings}sleep 1.5; echo warning 7; sleep 0.1; echo warning 8; echo built > OUT'")
+        };
+        let mut cases = vec![
+            (format!("{build} | grep warning"), "warning 1\nwarning 2\n"),
+            (format!("{build} | sed s/w/W/"), "Warning 1\nWarning 2\n"),
+            (format!("{build} | awk '{{print $2}}'"), "1\n2\n"),
+            (format!("{build} | rg warning | sed s/w/W/"), "Warning 1\nWarning 2\n"),
+        ];
+        // Without a filter, only a program that ignores a failed write goes on.
+        let stubborn = if cfg!(windows) {
+            build.replace("&echo warning 8&", "&ping -n 9 127.0.0.1 >nul&")
+        } else {
+            build.replace("-c '", "-c 'trap \"\" PIPE; ")
+        };
+        cases.push((stubborn, "warning 1\nwarning 2\n"));
+        let runs = cases.iter().enumerate().map(|(i, (cmd, expected))| {
+            let file = format!("{i}.txt");
+            let cmd = format!("set -o pipefail; {} | head -2 && echo OK", cmd.replace("OUT", &file));
+            let cwd = base.to_string_lossy().into_owned();
+            let path = base.join(file);
+            async move {
+                let out = run_command(&cmd, Some(&cwd), Some(30_000)).await.unwrap();
+                assert_eq!(out.stdout.replace("\r\n", "\n"), format!("{expected}OK\n"), "{cmd}: {}", out.stderr);
+                assert_eq!(fs::read_to_string(path).unwrap().trim(), "built", "{cmd}");
+            }
+        });
+        futures::future::join_all(runs).await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn endless_producers_are_known_by_name_and_arguments() {
+        let is_endless = |cmd: &str| {
+            let mut words = cmd.split(' ');
+            let name = words.next().unwrap();
+            exec::is_endless_producer(name, &words.map(std::ffi::OsString::from).collect::<Vec<_>>())
+        };
+        for cmd in [
+            "tail -f log",
+            "/usr/bin/tail -n 5 -F log",
+            r"C:\Git\usr\bin\TAIL.EXE --follow log",
+            "tail --follow=name log",
+            "tail -fn20 log",
+            "tail -20f log",
+            "journalctl -xefu nginx",
+            "docker logs -tf web",
+            "docker compose -f dev.yml logs --follow",
+            "podman logs -f web",
+            "kubectl -n prod logs -f web",
+            if cfg!(windows) { "ping -t host" } else { "ping -n host" },
+        ] {
+            assert!(is_endless(cmd), "{cmd}");
+        }
+        for cmd in [
+            "tail -n 5 log",
+            "tail -- -f",
+            "journalctl -ufoo",
+            "docker build -f Dockerfile .",
+            "docker compose -f dev.yml up",
+            "docker logs web",
+            "kubectl apply -f x.yaml",
+            "kubectl logs -lapp=front",
+            "make -f Makefile",
+            if cfg!(windows) { "ping host" } else { "ping -nc3 host" },
+        ] {
+            assert!(!is_endless(cmd), "{cmd}");
         }
     }
 

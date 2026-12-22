@@ -1355,6 +1355,11 @@ impl PipeSink {
         }
     }
 
+    /// Whether to end the child once a downstream reader has gone.
+    fn ends_producer(&self) -> bool {
+        matches!(self, Self::Forward(sink) if sink.ends_producer)
+    }
+
     fn needs_poll(&self) -> bool {
         matches!(self, Self::Forward(sink) if sink.needs_poll())
     }
@@ -1777,9 +1782,9 @@ impl ManagedChild {
         let mut broken_pipe_deadline: Option<Instant> = None;
         const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
         const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
-        // Windows has no SIGPIPE, and tools such as `ping -t` ignore a failed write.
-        // Once nobody takes stdout, a child gets this long to finish its work before
-        // it ends as on Unix, with 128 + SIGPIPE.
+        // Once nobody takes stdout, a child's writes fail. As in any shell, it may ignore
+        // that and finish its work. But tools such as `ping -t` would go on for ever, so
+        // they end after this long as on Unix, with 128 + SIGPIPE.
         const BROKEN_PIPE_GRACE: Duration = Duration::from_secs(5);
         const BROKEN_PIPE_EXIT: u32 = 141;
         const SINK_POLL: Duration = Duration::from_millis(50);
@@ -1791,7 +1796,9 @@ impl ManagedChild {
         loop {
             if stdout_sink.poll() && !stdout_slot.closing && !stdout_slot.eof {
                 stdout_slot.stop_reading();
-                broken_pipe_deadline = Some(Instant::now() + BROKEN_PIPE_GRACE);
+                if stdout_sink.ends_producer() {
+                    broken_pipe_deadline = Some(Instant::now() + BROKEN_PIPE_GRACE);
+                }
             }
             if stderr_sink.poll() && !stderr_slot.closing && !stderr_slot.eof {
                 stderr_slot.stop_reading();

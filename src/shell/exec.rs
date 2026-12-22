@@ -4414,6 +4414,64 @@ struct ExternalWinCommand {
     deadline: Option<Instant>,
 }
 
+/// The name of a command without its directory and extension.
+fn command_stem(cmd_name: &str) -> String {
+    let base = cmd_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(cmd_name)
+        .to_ascii_lowercase();
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+/// Whether an external command prints without end by its nature, such as `tail -f`. It
+/// has no work to finish once nobody reads its output. Anything else might be a build.
+pub(super) fn is_endless_producer(cmd_name: &str, args: &[OsString]) -> bool {
+    let args = arg_strings(args);
+    // Looks for one of `flags` in clusters such as `-fn20` and `-20f`. The rest of a
+    // cluster after one of `takes_value` is its value.
+    let has = |args: &[String], flags: &str, takes_value: &str| {
+        args.iter().take_while(|arg| *arg != "--").filter_map(|arg| arg.strip_prefix('-')).any(|arg| {
+            arg == "-follow"
+                || arg.starts_with("-follow=")
+                || (!arg.starts_with('-')
+                    && arg.chars().take_while(|c| !takes_value.contains(*c)).any(|c| flags.contains(c)))
+        })
+    };
+    match command_stem(cmd_name).as_str() {
+        "tail" => has(&args, "fF", "bcns"),
+        "journalctl" => has(&args, "f", "bcDFgMnopStTuUi"),
+        // Elsewhere `-f` names a file, as in `docker build -f Dockerfile .`.
+        "docker" | "podman" | "kubectl" => args
+            .iter()
+            .position(|arg| arg == "logs")
+            .is_some_and(|at| has(&args[at..], "f", "cln")),
+        "ping" if cfg!(windows) => args.iter().any(|arg| matches!(arg.as_str(), "-t" | "/t")),
+        "ping" => !has(&args, "c", "eFIilmMNpQsStTwW"),
+        _ => false,
+    }
+}
+
+/// Counts an endless producer for as long as it runs, see [`filter_io`](super::filter_io).
+struct EndlessProducer(Arc<ExecStats>);
+
+impl EndlessProducer {
+    fn start(stats: &Arc<ExecStats>) -> Self {
+        stats.endless_producers.fetch_add(1, Ordering::AcqRel);
+        Self(stats.clone())
+    }
+}
+
+impl Drop for EndlessProducer {
+    fn drop(&mut self) {
+        self.0.endless_producers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Fail-closed classifier for external commands that are guaranteed not to mutate the workspace.
 /// Returning `false` triggers synchronous workspace cache invalidation after execution.
 pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
@@ -4426,16 +4484,8 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
         return true;
     }
 
-    let base = cmd_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(cmd_name)
-        .to_ascii_lowercase();
-    let stem = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".cmd"))
-        .or_else(|| base.strip_suffix(".bat"))
-        .unwrap_or(&base);
+    let stem = command_stem(cmd_name);
+    let stem = stem.as_str();
 
     if matches!(
         stem,
@@ -4789,6 +4839,9 @@ impl ExternalWinCommand {
             let stdout = context.stdout;
             let stderr = context.stderr;
 
+            let endless = is_endless_producer(&command_name, &args);
+            let _running = endless.then(|| EndlessProducer::start(&ctx.stats));
+
             let code = tokio::task::spawn_blocking(move || {
                 let may_write = !is_readonly_external(&command_name, &args);
                 let cache_root = ctx.root.as_deref().unwrap_or(&cwd);
@@ -4810,6 +4863,8 @@ impl ExternalWinCommand {
                     );
                     #[cfg(unix)]
                     let sink = sink.watch_reader(move || reader_gone(&watched));
+                    #[cfg(windows)]
+                    let sink = sink.end_producer(endless);
                     sink
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.

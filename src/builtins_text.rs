@@ -20,7 +20,7 @@ use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
     raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
-    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, FilterStdin, PathAccess,
+    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, filter_io, PathAccess,
     ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
@@ -3565,11 +3565,11 @@ impl ShellCommand for AwkCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
-            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let (mut stdin, mut stdout) = filter_io(context.stdin, context.stdout, &ctx);
             let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_awk_sync(&args, &cwd, &env, &ctx, &mut stdin, &mut stdout, &mut stderr)
+                let (stdout, stderr): (&mut dyn Write, &mut dyn Write) = (&mut stdout, &mut stderr);
+                run_awk_sync(&args, &cwd, &env, &ctx, &mut stdin, stdout, stderr)
             })
             .await
             .unwrap_or(2);

@@ -18,7 +18,7 @@ use super::fence::{
     ExecCtx, PathAccess,
 };
 use super::fs_ops::{
-    arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, FilterStdin, PipeReadAdapter, TextBlocks,
+    arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, filter_io, PipeReadAdapter, TextBlocks,
 };
 use super::search::basic_regex_to_rust;
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
@@ -767,11 +767,11 @@ impl ShellCommand for SedCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
-            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let (mut stdin, mut stdout) = filter_io(context.stdin, context.stdout, &ctx);
             let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_sed_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
+                let (stdout, stderr): (&mut dyn Write, &mut dyn Write) = (&mut stdout, &mut stderr);
+                run_sed_sync(&args, &cwd, &ctx, &mut stdin, stdout, stderr)
             })
             .await
             .unwrap_or(2);

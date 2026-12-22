@@ -345,6 +345,8 @@ pub(crate) struct ForwardSink {
     settle: Option<SettleHook>,
     /// Whether the reader has gone, where that shows without a write.
     reader_gone: Box<dyn Fn() -> bool + Send>,
+    #[cfg(windows)]
+    pub(crate) ends_producer: bool,
     stream: Option<ForwardStream>,
 }
 
@@ -366,6 +368,8 @@ impl ForwardSink {
             stop: Box::new(stop),
             settle: Some(Box::new(settle)),
             reader_gone: Box::new(|| false),
+            #[cfg(windows)]
+            ends_producer: false,
             stream: None,
         }
     }
@@ -374,6 +378,13 @@ impl ForwardSink {
     #[cfg(unix)]
     pub(crate) fn watch_reader(mut self, gone: impl Fn() -> bool + Send + 'static) -> Self {
         self.reader_gone = Box::new(gone);
+        self
+    }
+
+    /// Has the process driver end the child once the reader has gone.
+    #[cfg(windows)]
+    pub(crate) fn end_producer(mut self, end: bool) -> Self {
+        self.ends_producer = end;
         self
     }
 

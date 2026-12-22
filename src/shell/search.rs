@@ -37,9 +37,9 @@ use crate::workspace_cache::{
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, is_null_device, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
-    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, FilterStdin,
+    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, filter_io,
 };
-use super::{ExecStats, ShellPipeWriterAdapter};
+use super::ExecStats;
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1291,8 +1291,7 @@ impl ShellCommand for SearchCommand {
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let has_stdin = stdin_is_connected(&context.stdin);
-            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
-            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let (mut stdin, mut stdout) = filter_io(context.stdin, context.stdout, &ctx);
             let mut stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {

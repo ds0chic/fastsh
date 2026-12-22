@@ -51,27 +51,43 @@ pub(super) fn reader_gone(output: &ShellPipeWriter) -> bool {
     watch_reader(output).is_some_and(|mut fd| unsafe { libc::poll(&mut fd, 1, 0) } > 0)
 }
 
-/// Standard input of a filter that prints while it reads. Without input for a
-/// second after the reader of its output has gone, it stops waiting:
-/// `tail -f log | grep x | head -1` must not hang until the log grows. Otherwise,
-/// and always on Windows, the filter ends when it next writes, as in any shell.
+/// Bytes that GNU filters collect before they write to a pipe.
+const FILTER_BUFFER: usize = 4096;
+
+/// Standard input and output of a filter that prints while it reads. When the reader of
+/// the output has gone, the filter must not leave at once, because that would kill its
+/// producer: in `make | grep warning | head -5`, the build has to finish. So it reads on
+/// and throws its output away until a GNU filter would have noticed.
+///
+/// Only a producer that never ends by itself (`tail -f log | grep x | head -1`) has
+/// nothing to finish. The filter then leaves as soon as it can.
+pub(crate) fn filter_io(
+    stdin: ShellPipeReader,
+    stdout: ShellPipeWriter,
+    ctx: &ExecCtx,
+) -> (FilterStdin, FilterStdout) {
+    let input = FilterStdin {
+        stdin,
+        #[cfg(unix)]
+        stdout: stdout.clone(),
+        #[cfg(unix)]
+        stats: ctx.stats.clone(),
+    };
+    (input, FilterStdout { stdout, stats: ctx.stats.clone(), dropped: 0 })
+}
+
 pub(crate) struct FilterStdin {
     stdin: ShellPipeReader,
     #[cfg(unix)]
     stdout: ShellPipeWriter,
+    #[cfg(unix)]
+    stats: Arc<ExecStats>,
 }
 
 impl FilterStdin {
-    pub(crate) fn new(stdin: ShellPipeReader, stdout: &ShellPipeWriter) -> Self {
-        #[cfg(windows)]
-        let _ = stdout;
-        Self {
-            stdin,
-            #[cfg(unix)]
-            stdout: stdout.clone(),
-        }
-    }
-
+    /// Fails without input for a second after the reader has gone, if a producer is
+    /// endless. That may start later than the filter. On Windows, a filter notices
+    /// a closed reader only when it next writes.
     #[cfg(unix)]
     fn wait(&self) -> io::Result<()> {
         use std::os::fd::AsRawFd;
@@ -88,11 +104,14 @@ impl FilterStdin {
                 return Err(err);
             }
         };
-        if poll(2, -1)? || poll(1, 1000)? {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::BrokenPipe.into())
+        let mut ready = poll(2, -1)?;
+        while !ready {
+            ready = poll(1, 1000)?;
+            if !ready && self.stats.endless_producers.load(Ordering::Acquire) > 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         }
+        Ok(())
     }
 }
 
@@ -101,6 +120,33 @@ impl io::Read for FilterStdin {
         #[cfg(unix)]
         self.wait()?;
         self.stdin.read(buf)
+    }
+}
+
+pub(crate) struct FilterStdout {
+    stdout: ShellPipeWriter,
+    stats: Arc<ExecStats>,
+    /// Bytes thrown away since the reader has gone.
+    dropped: usize,
+}
+
+impl io::Write for FilterStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.dropped == 0 {
+            match self.stdout.write_all(buf) {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                written => return written.map(|()| buf.len()),
+            }
+        }
+        self.dropped += buf.len();
+        if self.dropped >= FILTER_BUFFER || self.stats.endless_producers.load(Ordering::Acquire) > 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
