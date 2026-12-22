@@ -66,6 +66,13 @@ jobs:
           test -x verify/fastsh
           cmp target/release/fastsh verify/fastsh
           python3 -u scripts/verify-unix.py verify/fastsh
+      # One Linux job is enough. macOS and Windows runners have no GNU sed, gawk and grep to compare with.
+      - name: Compare built-in sed, awk and grep with GNU
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gawk
+          python3 -u scripts/verify-gnu.py verify/fastsh
       - name: Upload verified package
         uses: actions/upload-artifact@v4
         with:
