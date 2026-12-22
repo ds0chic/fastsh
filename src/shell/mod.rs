@@ -4766,6 +4766,16 @@ mod tests {
         }
     }
 
+    /// With `-v`, the searcher itself would run on, print too much, or panic.
+    #[test]
+    fn piped_grep_stops_after_the_last_wanted_line_and_its_context() {
+        for (flag, max, expected) in [("-vB1", "-m1", "a\n"), ("-vC1", "-m2", "a\nb\nx\n"), ("-vA1", "-m1", "a\nb\n")] {
+            let mut out = Vec::new();
+            let result = run_filter(&["grep", flag, max, "x"], &mut "a\nb\nx\nx\nb\n".as_bytes(), &mut out);
+            assert_eq!((result.0, String::from_utf8(out).unwrap().as_str()), (0, expected), "{flag} {max}");
+        }
+    }
+
     #[test]
     fn filters_print_before_they_wait_and_stop_when_nobody_reads() {
         use std::{cell::RefCell, rc::Rc};
