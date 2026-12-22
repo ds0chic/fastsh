@@ -1714,19 +1714,26 @@ impl<R: Read> DecodedInput<R> {
         self.pos = 0;
         self.block.clear();
         std::mem::swap(&mut self.block, &mut self.rest);
+        // Only new bytes are searched. A block that was read before is part of a line
+        // without an end, and not ASCII.
+        let mut seen = 0;
         while self.lines.is_some() && !self.ended {
-            let len = decodable_len(&self.block);
+            let len = match memchr::memrchr(b'\n', &self.block[seen..]) {
+                Some(at) => seen + at + 1,
+                None if seen == 0 => decodable_len(&self.block),
+                None => 0,
+            };
             if len > 0 {
                 self.rest.extend_from_slice(&self.block[len..]);
                 self.block.truncate(len);
                 break;
             }
-            if !self.text_mode && memchr::memchr(0, &self.block).is_some() {
+            if !self.text_mode && memchr::memchr(0, &self.block[seen..]).is_some() {
                 // Binary data without lines. No need to collect it all.
                 self.lines = None;
                 break;
             }
-            let seen = self.block.len();
+            seen = self.block.len();
             self.block.resize(seen + FALLBACK_PROBE_BYTES, 0);
             let read = read_up_to(&mut self.input, &mut self.block[seen..])?;
             self.block.truncate(seen + read);
@@ -3935,6 +3942,20 @@ mod mixed_encoding_tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every read must not search the whole line again.
+    #[test]
+    fn one_long_line_takes_time_in_proportion_to_its_length() {
+        let file = std::env::temp_dir().join(format!("fastsh_long_line_{}", std::process::id()));
+        let text = format!("构建{} target", "-".repeat(32 << 20));
+        std::fs::write(&file, &text).unwrap();
+        let started = std::time::Instant::now();
+        let out = run(&["grep", "-c", "target", file.to_str().unwrap()], Path::new("."), None, "gbk");
+        assert_eq!(out, "1\n");
+        let elapsed = started.elapsed();
+        std::fs::remove_file(&file).unwrap();
+        assert!(elapsed.as_secs() < 10, "{elapsed:?}");
     }
 
     /// The form that a file takes when it comes from the workspace cache.
