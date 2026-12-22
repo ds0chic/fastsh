@@ -5200,6 +5200,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_fence_checks_redirects_when_they_open() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_late_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        // The check before the command starts finds no link at these paths.
+        let mut cmds = vec![
+            "mv dl d2; cat < d2/s.txt",
+            "mv dl d2; (cat) < d2/s.txt",
+            "mv dl d2; ((cat) < d2/s.txt; echo x) | cat",
+            "mv dl d2; echo $(cat < d2/s.txt)",
+            "mv dl d2; cat < d2/s.txt 2> err.txt",
+            "mv dl sub/d2; cd sub; (cat) < d2/s.txt",
+            "mv dl d2; (echo x) > d2/s.txt",
+            "mv dl d2; (echo x) >> d2/new.txt",
+            "mv dl d2; (cat missing) 2> d2/new.txt",
+            "mv dl d2; (echo x) &> d2/new.txt",
+            "mv dl d2; (echo x) > d2/new.txt 2>&1",
+            "mv dl d2; (echo a | (cat) > d2/new.txt)",
+            "mv dl d2; echo a | (cat) > d2/new.txt | cat",
+            "mv dl d2; echo x > d2/new.txt",
+        ];
+        if cfg!(unix) {
+            cmds.extend([
+                "mv flink f2; cat < f2",
+                "mv flink f2; (cat) < f2",
+                "mv flink f2; (echo x) > f2",
+                "mv flink f2; (echo x) > ./sub/../f2",
+                "mv flink f2 & sleep 0.2; (echo x) > f2",
+                "(sleep 0.2; echo x) | (sleep 0.1; cat < f2) & mv flink f2; sleep 0.3",
+            ]);
+        }
+        for cmd in cmds {
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("s.txt"), "secret\n").unwrap();
+            if !make_directory_link(&outside, &root.join("dl")) {
+                return;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(outside.join("s.txt"), root.join("flink")).unwrap();
+            let r = run_command_with_root(cmd, None, None, Some(&root)).await.unwrap();
+            let shown = format!("{}{}", r.stdout, r.stderr);
+            assert!(!shown.contains("secret"), "{cmd}: {shown}");
+            assert_eq!(fs::read(outside.join("s.txt")).unwrap(), b"secret\n", "{cmd}");
+            assert!(!outside.join("new.txt").exists(), "{cmd}");
+            #[cfg(unix)]
+            assert!(r.stderr.contains("[blocked by --root"), "{cmd}: {shown}");
+        }
+        workspace_cache::global().unwatch_root(&root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn redirected_subshells_behave_the_same_under_root() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_subsh_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("in.txt"), "in\n").unwrap();
+        let mut cases = vec![
+            ("(echo a; cd sub; echo b) > f; cat f; cat < f", 0, "a\nb\na\nb\n"),
+            ("(echo a) >> f; cat f", 0, "a\nb\na\n"),
+            ("(exit 3; echo no) > f; echo $?; (false) > f", 1, "3\n"),
+            ("(false) > f || echo or; ! (false) > f; echo $?", 0, "or\n0\n"),
+            ("set -e; (false) > f || echo or; (false) > f; echo no", 1, "or\n"),
+            ("X=1; (X=2; echo $X; cat missing) &> f; echo $X; rg -c . f", 0, "1\n2\n"),
+            ("echo p | (cat; echo q) > f; cat f", 0, "p\nq\n"),
+            ("(cat; echo x) < in.txt | cat", 0, "in\nx\n"),
+            ("((echo i) > f; echo o) > g; cat f g", 0, "i\no\n"),
+            ("(cat) < missing || echo $?; (echo x) > sub || echo $?", 0, "1\n1\n"),
+            ("(echo x) > new/ || echo $?; echo x > in.txt/ || cat in.txt", 0, "1\nin\n"),
+        ];
+        if cfg!(unix) {
+            cases.extend([
+                ("(echo x; exit 4) > /dev/null; echo $?; (cat) < /dev/null", 0, "4\n"),
+                ("((sleep 0.2; echo late) & echo now; exit 5) > f; cat f; sleep 0.5; cat f", 0,
+                    "now\nnow\nlate\n"),
+                ("(sleep 0.1; echo a) > f & (echo b) > g; sleep 0.4; cat f g", 0, "a\nb\n"),
+            ]);
+        }
+        for (cmd, code, out) in cases {
+            for root in [None, Some(base.as_path())] {
+                if cmd.contains(">> f") {
+                    fs::write(base.join("f"), "a\nb\n").unwrap();
+                }
+                let cwd = base.to_str();
+                let r = run_command_with_root(cmd, cwd, Some(10_000), root).await.unwrap();
+                assert_eq!((r.exit_code, r.stdout.as_str()), (code, out), "{cmd}: {}", r.stderr);
+            }
+        }
+        assert!(!base.join("new").exists());
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn unquoted_globs_match_case_only_on_unix() {
         let base = std::env::temp_dir().join(format!("fastsh-glob-case-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -5222,6 +5319,7 @@ mod tests {
             ("echo \"$(echo *.go)\"", "a.go", "B.GO a.go"),
             ("(echo *.go) | cat", "a.go", "B.GO a.go"),
             ("cat < A*.go || echo none", "none", "a.go"),
+            ("(cat) < A*.go || echo none", "none", "a.go"),
             ("echo aD/.X*", "aD/.X*", "aD/.x.Txt"),
             ("echo '*'.go", "*.go", "*.go"),
         ] {
@@ -5488,6 +5586,13 @@ mod tests {
             "(".repeat(MAX_SHELL_NEST_DEPTH),
             ")".repeat(MAX_SHELL_NEST_DEPTH)
         );
+        let dir = std::env::temp_dir().join(format!("fastsh_tight_stack_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ok_redirected = format!(
+            "{}echo nested_ok{}; cat f",
+            "(".repeat(MAX_SHELL_NEST_DEPTH),
+            ") > f".repeat(MAX_SHELL_NEST_DEPTH)
+        );
         std::thread::Builder::new()
             .name("shell_tight_stack".into())
             .stack_size(1024 * 1024)
@@ -5505,6 +5610,14 @@ mod tests {
                     let r_ok_sub = run_command(&ok_sub, None, Some(10_000)).await.unwrap();
                     assert_eq!(r_ok_sub.exit_code, 0, "stderr={}", r_ok_sub.stderr);
                     assert_eq!(r_ok_sub.stdout.trim(), "nested_ok");
+
+                    // Under a root, redirected subshells run in our own code.
+                    let r = run_command_with_root(&ok_redirected, None, None, Some(&dir))
+                        .await
+                        .unwrap();
+                    assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+                    assert_eq!(r.stdout.trim(), "nested_ok");
+                    let _ = fs::remove_dir_all(&dir);
                 });
             })
             .unwrap()

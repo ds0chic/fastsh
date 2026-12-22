@@ -43,7 +43,8 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
     check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, resolve_arg_path, resolve_cwd_cached, ExecCtx, PathAccess,
+    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached, ExecCtx,
+    PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -56,8 +57,8 @@ use super::fs_ops::reader_gone;
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
-    is_valid_var_assign_prefix,
-    literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
+    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, param_glob_strip,
+    parse_param_spec,
     preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
@@ -2554,6 +2555,42 @@ async fn async_err_continue(
     ExecuteResult::Continue(code, changes, Vec::new())
 }
 
+/// The path to open for a redirect: under a root the link-free path that passed
+/// the check, not the spelling that the command gave.
+fn checked_redirect_path(
+    root: Option<&Path>,
+    resolved: &Path,
+    raw: &str,
+    access: PathAccess,
+) -> Result<PathBuf, String> {
+    let Some(root) = root else {
+        return Ok(resolved.to_path_buf());
+    };
+    let mut checked = check_path_within_root_access(root, resolved, access)?;
+    if raw_implies_dir_target(raw) {
+        // The check drops the final separator that makes `> file/` fail.
+        checked.push("");
+    }
+    Ok(checked)
+}
+
+/// A checked path has no link at its end. Refuse one that a parallel part of
+/// the command puts there between the check and the open (Unix only).
+fn redirect_open_options(rooted: bool) -> std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.custom_flags(if rooted { libc::O_NOFOLLOW } else { 0 });
+        options
+    }
+    #[cfg(windows)]
+    {
+        let _ = rooted;
+        std::fs::OpenOptions::new()
+    }
+}
+
 async fn open_input_redirect_async(
     cwd: PathBuf,
     raw_path: String,
@@ -2568,10 +2605,9 @@ async fn open_input_redirect_async(
     }
     tokio::task::spawn_blocking(move || {
         let resolved = resolve_arg_path(&cwd, &raw_path);
-        if let Some(ref r) = root {
-            check_path_within_root_access(r, &resolved, PathAccess::Read)?;
-        }
-        File::open(&resolved).map(ShellPipeReader::from_std).map_err(|err| {
+        let checked = checked_redirect_path(root.as_deref(), &resolved, &raw_path, PathAccess::Read)?;
+        let file = redirect_open_options(root.is_some()).read(true).open(checked);
+        file.map(ShellPipeReader::from_std).map_err(|err| {
             format!("error opening file for redirect ({}). {err:#}", resolved.display())
         })
     })
@@ -2596,21 +2632,19 @@ async fn open_output_redirect_async(
         } else {
             resolve_arg_path(&cwd, &raw_path)
         };
-        if let Some(ref r) = root {
-            check_path_within_root_access(r, &resolved, PathAccess::Write)?;
-        }
-        let existed_before = resolved.exists();
-        workspace_cache::global().invalidate_file_mutation(&resolved, !existed_before);
-        let f = std::fs::OpenOptions::new()
+        let checked = checked_redirect_path(root.as_deref(), &resolved, &raw_path, PathAccess::Write)?;
+        let existed_before = checked.exists();
+        workspace_cache::global().invalidate_file_mutation(&checked, !existed_before);
+        let f = redirect_open_options(root.is_some())
             .write(true)
             .create(true)
             .append(is_append)
             .truncate(!is_append)
-            .open(&resolved)
+            .open(&checked)
             .map_err(|err| {
                 format!("error opening file for redirect ({}). {err:#}", resolved.display())
             })?;
-        Ok((ShellPipeWriter::from_std(f), Some((resolved, !existed_before))))
+        Ok((ShellPipeWriter::from_std(f), Some((checked, !existed_before))))
     })
     .await
     .map_err(|e| format!("redirect open task failed: {e}"))?
@@ -2915,6 +2949,7 @@ async fn dispatch_evaluated_command(
             | WORD_SETVAR_INTERNAL
             | PARAM_EXEC_INTERNAL
             | FG_DONE_INTERNAL
+            | SUBSHELL_DONE_INTERNAL
     ) || (cmd_str == MULTI_REDIR_INTERNAL && !allow_multiredir)
     {
         return async_err_continue(
@@ -2984,6 +3019,112 @@ fn is_export_assignment(prefix: &[OsString], word: &parser::Word) -> bool {
         && matches!(word.parts().first(), Some(WordPart::Text(s)) if is_valid_var_assign_prefix(s))
 }
 
+tokio::task_local! {
+    // Takes the exit status of the subshell that `execute_redirected_subshell` runs.
+    static SUBSHELL_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<i32>>>;
+}
+
+struct SubshellDoneCommand;
+
+impl ShellCommand for SubshellDoneCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let status = context.state.get_var(OsStr::new("?"));
+        let code = status.and_then(|v| v.to_str()).and_then(|s| s.parse().ok()).unwrap_or(0);
+        async move {
+            if let Ok(Some(done)) = SUBSHELL_DONE.try_with(|cell| cell.take()) {
+                let _ = done.send(code);
+            }
+            ExecuteResult::from_exit_code(0)
+        }
+        .boxed_local()
+    }
+}
+
+/// Runs `( list ) > file` with a file that we open, not deno.
+///
+/// `execute_with_pipes` kills the caller's whole tree if its list fails, and it
+/// waits for background jobs, which a subshell leaves to its parent. So run
+/// `( list ) && done || done`: `done` reports the status and always succeeds.
+async fn execute_redirected_subshell(
+    list: SequentialList,
+    redirect: parser::Redirect,
+    has_async: bool,
+    context: ShellCommandContext,
+    ctx: ExecCtx,
+    table: RewriteTable,
+) -> ExecuteResult {
+    let mut state = context.state.clone();
+    let mut redirect_guard = RedirectCacheGuard(Vec::new());
+    let mut stdin = context.stdin.clone();
+    let mut stdout = context.stdout.clone();
+    let mut stderr = context.stderr.clone();
+    let opened = match single_redirect_to_spec(redirect) {
+        Ok(spec) => {
+            apply_redirect_specs_async(
+                spec.into_iter().collect(),
+                &mut state,
+                &mut Vec::new(),
+                &context.stdin,
+                &context.stderr,
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+                &mut redirect_guard,
+                &ctx,
+                &table,
+            )
+            .await
+        }
+        Err(msg) => Err(msg),
+    };
+    if let Err(msg) = opened {
+        return async_err_continue(context.stdout, context.stderr, msg, 1, Vec::new()).await;
+    }
+
+    let done = || -> parser::Sequence {
+        parser::SimpleCommand {
+            env_vars: Vec::new(),
+            args: vec![parser::Word::new_word(SUBSHELL_DONE_INTERNAL)],
+        }
+        .into()
+    };
+    let subshell = parser::Command {
+        inner: parser::CommandInner::Subshell(Box::new(list)),
+        redirect: None,
+    };
+    let list = SequentialList {
+        items: vec![parser::SequentialListItem {
+            is_async: false,
+            ends_line: true,
+            sequence: parser::Sequence::BooleanList(Box::new(parser::BooleanList {
+                current: subshell.into(),
+                op: parser::BooleanListOperator::And,
+                next: parser::Sequence::BooleanList(Box::new(parser::BooleanList {
+                    current: done(),
+                    op: parser::BooleanListOperator::Or,
+                    next: done(),
+                })),
+            })),
+        }],
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A task of its own keeps nested subshells from using up the stack.
+    let jobs = tokio::task::spawn_local(SUBSHELL_DONE.scope(
+        std::cell::Cell::new(Some(tx)),
+        execute_with_pipes(list, state, stdin, stdout, stderr),
+    ));
+    match rx.await {
+        Ok(code) if has_async => ExecuteResult::Continue(code, Vec::new(), vec![jobs]),
+        Ok(code) => {
+            // Let it close the files.
+            let _ = jobs.await;
+            ExecuteResult::from_exit_code(code)
+        }
+        // The command was aborted before `done` could run.
+        Err(_) => ExecuteResult::from_exit_code(jobs.await.unwrap_or(1)),
+    }
+}
+
 struct WordExecCommand {
     ctx: ExecCtx,
     deadline: Option<Instant>,
@@ -2998,6 +3139,17 @@ impl ShellCommand for WordExecCommand {
             .and_then(|a| a.to_str())
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
+        if let Some(RewriteEntry::Subshell { list, redirect, has_async }) = entry {
+            return execute_redirected_subshell(
+                list,
+                redirect,
+                has_async,
+                context,
+                self.ctx.clone(),
+                self.table.clone(),
+            )
+            .boxed_local();
+        }
         let Some(RewriteEntry::ExecCmd { command, redirect }) = entry else {
             return async move {
                 async_err_continue(
@@ -3274,6 +3426,7 @@ fn build_custom_commands(
                 table: table.clone(),
             }),
         );
+        map.insert(SUBSHELL_DONE_INTERNAL.to_string(), Rc::new(SubshellDoneCommand));
         map.insert(
             MULTI_REDIR_INTERNAL.to_string(),
             Rc::new(MultiRedirExecCommand {
@@ -3467,6 +3620,7 @@ impl ShellCommand for PwdCommand {
     }
 }
 
+const SUBSHELL_DONE_INTERNAL: &str = "__fastsh_subshell_done";
 const FG_DONE_INTERNAL: &str = "__fastsh_fg_done";
 const FG_EXIT_INTERNAL: &str = "__fastsh_fg_exit";
 const BG_SESSION_HINT: &str = "use session(action=\"start\") for persistent servers";
@@ -3561,7 +3715,7 @@ impl ShellCommand for FgExitCommand {
     }
 }
 
-fn sequential_list_has_async(list: &SequentialList) -> bool {
+pub(super) fn sequential_list_has_async(list: &SequentialList) -> bool {
     list.items
         .iter()
         .any(|item| item.is_async || sequence_has_async(&item.sequence))
@@ -3898,6 +4052,7 @@ impl ShellCommand for DynExecCommand {
                 | MULTI_REDIR_INTERNAL
                 | FG_DONE_INTERNAL
                 | FG_EXIT_INTERNAL
+                | SUBSHELL_DONE_INTERNAL
         ) {
             return async move {
                 async_err_continue(

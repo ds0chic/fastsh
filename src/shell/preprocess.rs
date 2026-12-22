@@ -8,7 +8,7 @@ use deno_task_shell::parser::{
 
 use crate::args::{ArgType, FlagSpec, ParseOptions, PosixArgParser};
 
-use super::exec::{is_builtin_name, is_control_flow_builtin};
+use super::exec::{is_builtin_name, is_control_flow_builtin, sequential_list_has_async};
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
     is_null_device, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
@@ -5591,6 +5591,11 @@ pub(super) enum RewriteEntry {
         command: parser::SimpleCommand,
         redirect: Option<parser::Redirect>,
     },
+    Subshell {
+        list: SequentialList,
+        redirect: parser::Redirect,
+        has_async: bool,
+    },
     MultiRedir(Vec<MultiRedirSpec>),
 }
 
@@ -5842,7 +5847,9 @@ fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under
 fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
-            let redir_needs = cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval);
+            let redir_needs = cmd.redirect.as_ref().is_some_and(|r| {
+                redirect_needs_bash_eval(r) || (under_root && matches!(r.io_file, IoFile::Word(_)))
+            });
             let cmd_needs = simple
                 .args
                 .iter()
@@ -5867,7 +5874,26 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
             }
         }
         CommandInner::Subshell(sub) => {
+            let has_async = sequential_list_has_async(sub);
             rewrite_shell_words_into(sub, table, under_root);
+            // Files that deno opens are checked against the root only before
+            // the whole command starts, and their globs ignore case.
+            let redirect = cmd.redirect.take_if(|r| match &r.io_file {
+                IoFile::Word(w) => under_root || (cfg!(unix) && word_needs_own_expansion(w, false)),
+                IoFile::Fd(_) => false,
+            });
+            if let Some(redirect) = redirect {
+                rewrite_dynamic_commands(sub);
+                let list = std::mem::replace(&mut **sub, SequentialList { items: Vec::new() });
+                let idx = table.push(RewriteEntry::Subshell { list, redirect, has_async });
+                cmd.inner = CommandInner::Simple(parser::SimpleCommand {
+                    env_vars: Vec::new(),
+                    args: vec![
+                        parser::Word::new_word(WORD_EXEC_INTERNAL),
+                        parser::Word::new_word(&idx.to_string()),
+                    ],
+                });
+            }
         }
     }
 }
