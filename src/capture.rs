@@ -187,7 +187,7 @@ impl ForwardWriter {
         slot: tokio::sync::SemaphorePermit<'static>,
         mut out: Box<dyn Write + Send>,
         head: Vec<u8>,
-        tail: Option<Receiver<Vec<u8>>>,
+        tail: Option<(Receiver<Vec<u8>>, SettleHook)>,
     ) -> io::Result<Self> {
         let abandoned = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&abandoned);
@@ -195,7 +195,20 @@ impl ForwardWriter {
         submit_forward(Box::new(move || {
             // One writer owns the buffered prefix and its FIFO tail. Recheck
             // abandonment between short writes as well as between chunks.
-            let mut chunks = std::iter::once(head).chain(tail.into_iter().flatten());
+            let mut head = Some(head);
+            let mut chunks = std::iter::from_fn(|| {
+                let Some((rx, settle)) = &tail else { return head.take() };
+                let chunk = head.take().or_else(|| {
+                    // Settling can take milliseconds: do it once for all that is queued.
+                    let mut chunk = rx.recv().ok()?;
+                    for more in rx.try_iter().take(FORWARD_QUEUE_CHUNKS) {
+                        chunk.extend_from_slice(&more);
+                    }
+                    Some(chunk)
+                })?;
+                settle();
+                Some(chunk)
+            });
             let result: io::Result<()> = chunks.try_for_each(|chunk| {
                 let mut rest = chunk.as_slice();
                 while !rest.is_empty() {
@@ -211,7 +224,7 @@ impl ForwardWriter {
                 }
                 Ok(())
             });
-            drop(chunks);
+            drop(tail);
             drop(out);
             drop(slot);
             let _ = send.send(result);
@@ -260,6 +273,7 @@ fn final_slot() -> io::Result<tokio::sync::SemaphorePermit<'static>> {
         .map_err(|_| io::Error::other("too many pending pipe writes"))
 }
 
+type SettleHook = Box<dyn Fn() + Send>;
 type ForwardStream = (SyncSender<Vec<u8>>, io::Result<ForwardWriter>);
 
 /// How long a running child's output is held before it is streamed.
@@ -268,15 +282,19 @@ pub(crate) const FORWARD_HOLD: Duration = Duration::from_millis(100);
 /// Lossless hand-off of one child stream to the next pipe or redirect.
 ///
 /// Output is held for a moment, so that a quick command needs only one write and
-/// no thread of its own. After `hold`, or beyond `cap`, a writer thread streams it: `ping host | head -3` must not wait for the child to exit,
-/// and memory stays bounded without dropping bytes. End of file still arrives
-/// only from `finish`, after the caller has invalidated its caches.
+/// no thread of its own. After `hold`, or beyond `cap`, a writer thread streams it:
+/// `ping host | head -3` must not wait for the child to exit, and memory stays
+/// bounded without dropping bytes. End of file still arrives only from `finish`,
+/// after the caller has invalidated its caches. Before that, `settle` is called
+/// ahead of each streamed write, so that the reader finds what the child has
+/// written to files so far.
 pub(crate) struct ForwardSink {
     out: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
     cap: usize,
     stream_at: Instant,
     stop: Box<dyn Fn() -> bool + Send>,
+    settle: Option<SettleHook>,
     stream: Option<ForwardStream>,
 }
 
@@ -288,6 +306,7 @@ impl ForwardSink {
         hold: Duration,
         out: impl Write + Send + 'static,
         stop: impl Fn() -> bool + Send + 'static,
+        settle: impl Fn() + Send + 'static,
     ) -> Self {
         Self {
             out: Some(Box::new(out)),
@@ -295,15 +314,16 @@ impl ForwardSink {
             cap,
             stream_at: Instant::now() + hold,
             stop: Box::new(stop),
+            settle: Some(Box::new(settle)),
             stream: None,
         }
     }
 
     fn start_stream(&mut self, slot: io::Result<tokio::sync::SemaphorePermit<'static>>) {
-        let Some(out) = self.out.take() else { return };
+        let (Some(out), Some(settle)) = (self.out.take(), self.settle.take()) else { return };
         let head = std::mem::take(&mut self.buf);
         let (tx, rx) = sync_channel::<Vec<u8>>(FORWARD_QUEUE_CHUNKS);
-        let writer = slot.and_then(|slot| ForwardWriter::start(slot, out, head, Some(rx)));
+        let writer = slot.and_then(|slot| ForwardWriter::start(slot, out, head, Some((rx, settle))));
         self.stream = Some((tx, writer));
     }
 
@@ -380,6 +400,7 @@ impl ForwardSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// Never elapses, so that only the cap or `finish` starts a write.
     const HOLD: Duration = Duration::from_secs(3600);
@@ -387,12 +408,12 @@ mod tests {
     #[test]
     fn forward_sink_streams_held_output_and_reports_a_closed_reader() {
         let (mut reader, writer) = io::pipe().unwrap();
-        let mut held = ForwardSink::new(1024, HOLD, writer.try_clone().unwrap(), || false);
+        let mut held = ForwardSink::new(1024, HOLD, writer.try_clone().unwrap(), || false, || ());
         held.push(b"held");
         assert!(!held.poll());
         assert!(held.stream.is_none());
 
-        let mut sink = ForwardSink::new(1024, Duration::ZERO, writer, || false);
+        let mut sink = ForwardSink::new(1024, Duration::ZERO, writer, || false, || ());
         assert!(!sink.poll());
         assert!(sink.stream.is_none(), "nothing to stream yet");
         sink.push(b"line\n");
@@ -410,6 +431,42 @@ mod tests {
         }
         sink.push(b"dropped\n");
         sink.finish().unwrap();
+    }
+
+    /// A tool rewrites a file, prints its name and keeps running. Whoever reads the
+    /// name must not find the old text in a cache that is updated a little later.
+    #[test]
+    fn forward_sink_settles_caches_before_each_streamed_write() {
+        let settled = Arc::new(AtomicUsize::new(0));
+        let hook = |settled: &Arc<AtomicUsize>| {
+            let settled = Arc::clone(settled);
+            move || {
+                thread::sleep(Duration::from_millis(10));
+                settled.fetch_add(1, Ordering::AcqRel);
+            }
+        };
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut sink = ForwardSink::new(1024, Duration::ZERO, writer, || false, hook(&settled));
+        for round in 1..4 {
+            sink.push(b"name\n");
+            assert!(!sink.poll());
+            reader.read_exact(&mut [0; 5]).unwrap();
+            assert_eq!(settled.load(Ordering::Acquire), round);
+        }
+        // A flood shares the wait: one for each chunk would take over ten seconds.
+        let started = Instant::now();
+        let collector = thread::spawn(move || io::copy(&mut reader, &mut io::sink()).unwrap());
+        for _ in 0..1000 {
+            sink.push(&[b'x'; 1000]);
+        }
+        sink.finish().unwrap();
+        assert_eq!(collector.join().unwrap(), 1_000_000);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        // Held output leaves only after the caller has invalidated its caches.
+        let mut held = ForwardSink::new(1024, HOLD, io::sink(), || false, || panic!("settled"));
+        held.push(b"name\n");
+        held.finish().unwrap();
     }
 
     #[test]
@@ -436,7 +493,7 @@ mod tests {
                 reader.read_to_end(&mut got).unwrap();
                 got
             });
-            let mut sink = ForwardSink::new(8, HOLD, writer, || false);
+            let mut sink = ForwardSink::new(8, HOLD, writer, || false, || ());
             for chunk in data.chunks(3) {
                 sink.push(chunk);
             }
@@ -461,7 +518,7 @@ mod tests {
                 (io::ErrorKind::BrokenPipe, true),
                 (io::ErrorKind::StorageFull, false),
             ] {
-                let mut sink = ForwardSink::new(cap, HOLD, Failing(kind), || false);
+                let mut sink = ForwardSink::new(cap, HOLD, Failing(kind), || false, || ());
                 for _ in 0..200 {
                     sink.push(b"data");
                 }
@@ -473,7 +530,7 @@ mod tests {
     #[test]
     fn forward_sink_push_returns_on_stop_while_the_reader_is_stalled() {
         let (reader, writer) = io::pipe().unwrap();
-        let mut sink = ForwardSink::new(0, HOLD, writer, || true);
+        let mut sink = ForwardSink::new(0, HOLD, writer, || true, || ());
         for _ in 0..FORWARD_QUEUE_CHUNKS * 4 {
             sink.push(&[b'x'; 16 * 1024]);
         }
@@ -521,7 +578,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = Arc::clone(&cancel);
             let writer = Paused { entered, resume, closed, writes: 0 };
-            let mut sink = ForwardSink::new(cap, HOLD, writer, move || stop.load(Ordering::Acquire));
+            let mut sink = ForwardSink::new(cap, HOLD, writer, move || stop.load(Ordering::Acquire), || ());
             sink.push(b"first");
             sink.push(b"second");
             let caller = thread::spawn(move || sent.send(sink.finish()).unwrap());

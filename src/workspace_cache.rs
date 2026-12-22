@@ -977,6 +977,20 @@ impl WorkspaceCache {
     /// path in `invalidate_file_mutation`, which removes the mutated key
     /// itself without relying on the watcher.
     pub fn invalidate_tree_external(&self, path: &Path) {
+        self.settle(path, true);
+    }
+
+    /// Before output of an external that is still running reaches the next pipe
+    /// stage: a line may name a file that the external has just written. Gives the
+    /// same settled watchers as step 2 above. Step 1 is left to the exit, so that a
+    /// chatty external does not keep parallel readers from filling the cache.
+    ///
+    /// Windows may report a write only when the external closes the file.
+    pub fn settle_running_external(&self, path: &Path) {
+        self.settle(path, false);
+    }
+
+    fn settle(&self, path: &Path, exited: bool) {
         if !self.is_enabled() {
             return;
         }
@@ -991,7 +1005,9 @@ impl WorkspaceCache {
                 if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash)
                     || lkey_is_under(&wr.lkey, canon_clean, &canon_slash)
                 {
-                    wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
+                    if exited {
+                        wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
+                    }
                     settle_watchers.push(wr.watcher.clone());
                 }
             }

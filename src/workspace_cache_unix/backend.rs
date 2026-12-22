@@ -218,6 +218,9 @@ impl WorkspaceCache {
         self.invalidate_tree(path);
     }
 
+    // Every hit is compared with the opened file, so there is nothing to settle.
+    pub fn settle_running_external(&self, _: &Path) {}
+
     pub fn invalidate_tree(&self, path: &Path) {
         let key = invalidation_key(path);
         let mut state = self.state.lock();

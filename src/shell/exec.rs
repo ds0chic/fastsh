@@ -4624,11 +4624,22 @@ impl ExternalWinCommand {
             let stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
+                let may_write = !is_readonly_external(&command_name, &args);
+                let cache_root = ctx.root.as_deref().unwrap_or(&cwd);
                 let forward = |out: ShellPipeWriter| {
                     let ctx = ctx.clone();
-                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, FORWARD_HOLD, PipeWriteAdapter(out), move || {
-                        ctx.abort_before_start(None, deadline)
-                    })
+                    let root = may_write.then(|| cache_root.to_path_buf());
+                    ForwardSink::new(
+                        MAX_PIPE_CAPTURE_BYTES,
+                        FORWARD_HOLD,
+                        PipeWriteAdapter(out),
+                        move || ctx.abort_before_start(None, deadline),
+                        move || {
+                            if let Some(root) = &root {
+                                workspace_cache::global().settle_running_external(root);
+                            }
+                        },
+                    )
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.
                 let report = |msg: &str| {
@@ -4667,9 +4678,8 @@ impl ExternalWinCommand {
                     &mut out_sink,
                     err_sink.as_mut(),
                 );
-                if !is_readonly_external(&command_name, &args) {
-                    workspace_cache::global()
-                        .invalidate_tree_external(ctx.root.as_deref().unwrap_or(&cwd));
+                if may_write {
+                    workspace_cache::global().invalidate_tree_external(cache_root);
                 }
                 match res {
                     Ok(ext) => {

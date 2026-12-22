@@ -4613,6 +4613,33 @@ mod tests {
         }
     }
 
+    /// The reader acts on the first line while the tool that rewrote the file is
+    /// still running, so the invalidation at its exit comes too late.
+    #[tokio::test]
+    async fn a_running_tool_never_leaves_stale_text_for_the_next_stage() {
+        let base = std::env::temp_dir().join(format!("fastsh_live_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        // The tool outlives the time for which output is held, before and after.
+        let tool = if cfg!(windows) {
+            r#"cmd /c "ping -n 2 127.0.0.1 >nul&echo new> data.txt&echo data.txt&ping -n 3 127.0.0.1 >nul&echo end> data.txt""#
+        } else {
+            "/bin/sh -c 'sleep 0.2; echo new > data.txt; echo data.txt; sleep 1; echo end > data.txt'"
+        };
+        for reader in ["head -1 | xargs cat", "(head -1 >/dev/null; rg -N . data.txt)"] {
+            for prime in ["echo old > data.txt; rg old .", "sort data.txt"] {
+                let out = run_command(prime, Some(&cwd), None).await.unwrap();
+                assert!(out.stdout.contains("old"), "{prime}: {}{}", out.stdout, out.stderr);
+            }
+            let out = run_command(&format!("{tool} | {reader}"), Some(&cwd), Some(30_000)).await.unwrap();
+            assert_eq!(out.stdout.trim_end(), "new", "{reader}: {}", out.stderr);
+        }
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn merged_output_keeps_write_order_and_a_child_may_ignore_sigpipe() {
