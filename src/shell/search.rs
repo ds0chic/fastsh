@@ -3362,6 +3362,12 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     None
 }
 
+/// `[^a]` negates here, too, as in a shell glob.
+fn find_pattern(text: &str) -> Result<glob::Pattern, String> {
+    let pattern = super::exec::glob_pattern(&[super::exec::EvalTextPart::Expanded(text.into())])?;
+    glob::Pattern::new(&pattern).map_err(|e| e.to_string())
+}
+
 pub(super) fn run_find_sync(
     args: &[String],
     cwd: &Path,
@@ -3414,7 +3420,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-name requires a pattern")?;
                 let pat =
-                    glob::Pattern::new(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
+                    find_pattern(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
                 name_filters.push((next_negated, false, pat));
                 next_negated = false;
                 i += 1;
@@ -3422,7 +3428,7 @@ pub(super) fn run_find_sync(
             "-iname" => {
                 i += 1;
                 let v = args.get(i).ok_or("-iname requires a pattern")?;
-                let pat = glob::Pattern::new(&v.to_ascii_lowercase())
+                let pat = find_pattern(&v.to_ascii_lowercase())
                     .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
                 name_filters.push((next_negated, true, pat));
                 next_negated = false;
@@ -3432,7 +3438,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-path requires a pattern")?;
                 let pat =
-                    glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
+                    find_pattern(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 path_filters.push((next_negated, pat));
                 next_negated = false;
                 i += 1;

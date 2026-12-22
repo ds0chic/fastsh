@@ -3633,6 +3633,7 @@ mod tests {
         for (cmd, expected) in [
             ("find sub -maxdepth 0 -type d", "sub\n"),
             ("find sub -mindepth 1 -maxdepth 1 -iname '*.txt'", "sub/File.TXT\n"),
+            ("find sub -iname '[^n]*.txt'", "sub/File.TXT\n"),
             ("find sub -name '*.txt'", "sub/deep/note.txt\n"),
             ("find sub -type f -path '*/deep/*'", "sub/deep/note.txt\n"),
             ("find sub sub -maxdepth 1 -type f", "sub/File.TXT\nsub/File.TXT\n"),

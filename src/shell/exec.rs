@@ -1493,7 +1493,7 @@ fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum EvalTextPart {
+pub(super) enum EvalTextPart {
     Quoted(OsString),
     Text(OsString),
     /// The unquoted value of a variable or a command substitution.
@@ -1520,7 +1520,7 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
 /// and bash's `[^a]` becomes `[!a]`, the only negation that the crate knows.
 /// `**` recurses only where the command itself has it. In a value it is mostly
 /// other text, such as a code comment, and means `*` as in bash by default.
-fn glob_pattern(text_parts: &[EvalTextPart]) -> Result<String, String> {
+pub(super) fn glob_pattern(text_parts: &[EvalTextPart]) -> Result<String, String> {
     let mut out = String::new();
     // Where the members of an open bracket expression start in `out`.
     let mut set: Option<usize> = None;
