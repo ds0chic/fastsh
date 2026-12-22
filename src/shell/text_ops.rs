@@ -17,7 +17,9 @@ use super::fence::{
     check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
     ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs, read_text_lines, FileStamp, PipeReadAdapter};
+use super::fs_ops::{
+    arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, FilterStdin, PipeReadAdapter, TextBlocks,
+};
 use super::search::basic_regex_to_rust;
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
 
@@ -765,7 +767,7 @@ impl ShellCommand for SedCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
             let mut stdout = ShellPipeWriterAdapter(context.stdout);
             let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
@@ -787,18 +789,18 @@ enum SedEndpoint {
 }
 
 impl SedEndpoint {
-    fn matches(&self, lnum: usize, total_lines: usize, line: &str) -> bool {
+    fn matches(&self, lnum: usize, last: bool, line: &str) -> bool {
         match self {
             Self::Line(n) => lnum == *n,
-            Self::Last => lnum == total_lines,
+            Self::Last => last,
             Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
         }
     }
 
-    fn matches_end(&self, lnum: usize, total_lines: usize, line: &str) -> bool {
+    fn matches_end(&self, lnum: usize, last: bool, line: &str) -> bool {
         match self {
             Self::Line(n) => lnum >= *n,
-            Self::Last => lnum == total_lines,
+            Self::Last => last,
             Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
         }
     }
@@ -814,10 +816,19 @@ enum SedAddr {
 }
 
 impl SedAddr {
-    fn matches(&self, lnum: usize, total_lines: usize, line: &str, active: &mut bool) -> bool {
+    /// Whether `$` occurs, which needs to know if another line follows.
+    fn names_last(&self) -> bool {
+        match self {
+            Self::All | Self::LineRange(..) => false,
+            Self::Single(ep) | Self::FromStart(ep) => matches!(ep, SedEndpoint::Last),
+            Self::Span(start, end) => [start, end].iter().any(|ep| matches!(ep, SedEndpoint::Last)),
+        }
+    }
+
+    fn matches(&self, lnum: usize, last: bool, line: &str, active: &mut bool) -> bool {
         match self {
             Self::All => true,
-            Self::Single(ep) => ep.matches(lnum, total_lines, line),
+            Self::Single(ep) => ep.matches(lnum, last, line),
             // An end before the start still selects the start line.
             Self::LineRange(start, end) => {
                 lnum == *start || (lnum > *start && end.is_none_or(|e| lnum <= e))
@@ -827,22 +838,22 @@ impl SedAddr {
                 if *active {
                     return false;
                 }
-                *active = end_ep.matches_end(lnum, total_lines, line);
+                *active = end_ep.matches_end(lnum, last, line);
                 true
             }
             Self::Span(start_ep, end_ep) => {
                 if !*active {
-                    if start_ep.matches(lnum, total_lines, line) {
+                    if start_ep.matches(lnum, last, line) {
                         // POSIX: numeric end <= current line ends immediately; regex end starts checking on next line.
                         let end_now = matches!(end_ep, SedEndpoint::Line(n) if lnum >= *n)
-                            || (matches!(end_ep, SedEndpoint::Last) && lnum == total_lines);
+                            || (matches!(end_ep, SedEndpoint::Last) && last);
                         *active = !end_now;
                         true
                     } else {
                         false
                     }
                 } else {
-                    if end_ep.matches_end(lnum, total_lines, line) {
+                    if end_ep.matches_end(lnum, last, line) {
                         *active = false;
                     }
                     true
@@ -1538,6 +1549,82 @@ fn commit_sed_edit(
     })
 }
 
+/// One pass of a sed script over its input.
+struct SedRun<'a> {
+    rules: &'a [SedRule],
+    suppress_default: bool,
+    lnum: usize,
+    range_active: Vec<bool>,
+    rule_caps: Vec<Option<grep_regex::RegexCaptures>>,
+    out: String,
+    /// `q` ended the script.
+    quit: bool,
+}
+
+impl<'a> SedRun<'a> {
+    fn new(rules: &'a [SedRule], suppress_default: bool) -> Self {
+        Self {
+            rules,
+            suppress_default,
+            lnum: 0,
+            range_active: vec![false; rules.len()],
+            rule_caps: rules
+                .iter()
+                .map(|r| match &r.action {
+                    SedAction::Sub { matcher, .. } => matcher.new_captures().ok(),
+                    _ => None,
+                })
+                .collect(),
+            out: String::new(),
+            quit: false,
+        }
+    }
+
+    /// Runs the script on one line. An unterminated line gets `eol` only from `p`.
+    fn line(&mut self, mut line: String, last: bool, eol: &str, terminated: bool) {
+        self.lnum += 1;
+        for (rule_idx, rule) in self.rules.iter().enumerate() {
+            if !rule.addr.matches(self.lnum, last, &line, &mut self.range_active[rule_idx]) {
+                continue;
+            }
+            match &rule.action {
+                SedAction::Print => {
+                    self.out.push_str(&line);
+                    self.out.push_str(eol);
+                }
+                SedAction::Delete => return,
+                SedAction::Quit => {
+                    self.quit = true;
+                    break;
+                }
+                SedAction::Sub {
+                    matcher,
+                    repl,
+                    global,
+                    nth,
+                    print_on_match,
+                } => {
+                    if let Some(caps) = self.rule_caps[rule_idx].as_mut() {
+                        let (new_line, changed) =
+                            apply_sed_sub(&line, matcher, caps, repl, *global, *nth);
+                        line = new_line;
+                        if changed && *print_on_match {
+                            self.out.push_str(&line);
+                            self.out.push_str(eol);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.suppress_default {
+            self.out.push_str(&line);
+            if terminated {
+                self.out.push_str(eol);
+            }
+        }
+    }
+}
+
 pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
@@ -1594,87 +1681,6 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     let keep_cr = regexes.names_cr;
-    // Returns the output and whether `q` ended the script.
-    let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> (String, bool) {
-        let total = lines.len();
-        let mut out = String::new();
-        let mut quit = false;
-        let mut range_active = vec![false; rules.len()];
-        let mut rule_caps: Vec<Option<grep_regex::RegexCaptures>> = rules
-            .iter()
-            .map(|r| match &r.action {
-                SedAction::Sub { matcher, .. } => matcher.new_captures().ok(),
-                _ => None,
-            })
-            .collect();
-        for (idx, raw_line) in lines.into_iter().enumerate() {
-            let lnum = idx + 1;
-            let mut line = raw_line;
-            // Only -i keeps terminators in the input. Strip them before matching
-            // and carry each line's own ending through substitutions and deletes.
-            let (eol, terminated) = match in_place_print_eol {
-                None => ("\n", true),
-                Some(_) if !keep_cr && line.ends_with("\r\n") => ("\r\n", true),
-                Some(_) if line.ends_with('\n') => ("\n", true),
-                // Explicit p still prints a separator; default output does not.
-                Some(fallback) => (fallback, false),
-            };
-            if in_place_print_eol.is_some() && terminated {
-                line.truncate(line.len() - eol.len());
-            }
-            let mut deleted = false;
-            for (rule_idx, rule) in rules.iter().enumerate() {
-                if !rule
-                    .addr
-                    .matches(lnum, total, &line, &mut range_active[rule_idx])
-                {
-                    continue;
-                }
-                match &rule.action {
-                    SedAction::Print => {
-                        out.push_str(&line);
-                        out.push_str(eol);
-                    }
-                    SedAction::Delete => {
-                        deleted = true;
-                        break;
-                    }
-                    SedAction::Quit => {
-                        quit = true;
-                        break;
-                    }
-                    SedAction::Sub {
-                        matcher,
-                        repl,
-                        global,
-                        nth,
-                        print_on_match,
-                    } => {
-                        if let Some(caps) = rule_caps[rule_idx].as_mut() {
-                            let (new_line, changed) =
-                                apply_sed_sub(&line, matcher, caps, repl, *global, *nth);
-                            line = new_line;
-                            if changed && *print_on_match {
-                                out.push_str(&line);
-                                out.push_str(eol);
-                            }
-                        }
-                    }
-                }
-            }
-            if !deleted && !suppress_default {
-                out.push_str(&line);
-                if terminated {
-                    out.push_str(eol);
-                }
-            }
-            if quit {
-                break;
-            }
-        }
-        (out, quit)
-    };
-
     if let Some(backup_ext) = in_place {
         if files.is_empty() {
             let _ = stderr.write_line("sed: -i requires at least one file");
@@ -1727,8 +1733,23 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     }
                     let raw = decoded.text;
                     let print_eol = if !keep_cr && raw.contains("\r\n") { "\r\n" } else { "\n" };
-                    let lines = raw.split_inclusive('\n').map(str::to_owned).collect();
-                    let (updated, quit) = apply_lines(lines, Some(print_eol));
+                    let mut run = SedRun::new(&rules, suppress_default);
+                    let mut lines = raw.split_inclusive('\n').peekable();
+                    while let Some(raw_line) = lines.next().filter(|_| !run.quit) {
+                        // Strip terminators before matching and carry each line's
+                        // own ending through substitutions and deletes.
+                        let (eol, terminated) = if !keep_cr && raw_line.ends_with("\r\n") {
+                            ("\r\n", true)
+                        } else if raw_line.ends_with('\n') {
+                            ("\n", true)
+                        } else {
+                            // Explicit p still prints a separator; default output does not.
+                            (print_eol, false)
+                        };
+                        let text = if terminated { &raw_line[..raw_line.len() - eol.len()] } else { raw_line };
+                        run.line(text.to_string(), lines.peek().is_none(), eol, terminated);
+                    }
+                    let SedRun { out: updated, quit, .. } = run;
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -1787,15 +1808,49 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         return code;
     }
 
-    let lines = match read_text_lines(&files, cwd, ctx, stdin, "sed", stderr, keep_cr) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
-
-    let (out, _) = apply_lines(lines, None);
-    if !out.is_empty() {
-        let _ = stdout.write_all(out.as_bytes());
+    // Named files are read first, so that a missing one is reported before any output.
+    let files = if files.is_empty() { vec!["-".to_string()] } else { files };
+    let mut inputs = Vec::new();
+    for f in &files {
+        inputs.push(if f == "-" {
+            None
+        } else {
+            match read_text_file(f, cwd, ctx, "sed", stderr) {
+                Ok(text) => Some(text),
+                Err(code) => return code,
+            }
+        });
     }
+    let mut stdin = TextBlocks::new("sed", stdin, ctx);
+    let mut run = SedRun::new(&rules, suppress_default);
+    // With `$` in the script, a line waits here until it is known whether one follows.
+    let lookahead = rules.iter().any(|rule| rule.addr.names_last());
+    let mut held: Option<String> = None;
+    for mut input in inputs {
+        let piped = input.is_none();
+        loop {
+            let block = if piped { stdin.next(&mut run.out, stdout, stderr) } else { Ok(input.take()) };
+            let text = match block {
+                Ok(Some(text)) => text,
+                Ok(None) => break,
+                Err(code) => return code,
+            };
+            for line in text_lines(&text, keep_cr) {
+                let line = if lookahead { held.replace(line.to_string()) } else { Some(line.to_string()) };
+                if let Some(line) = line {
+                    run.line(line, false, "\n", true);
+                }
+                if run.quit {
+                    let _ = stdout.write_all(run.out.as_bytes());
+                    return 0;
+                }
+            }
+        }
+    }
+    if let Some(line) = held {
+        run.line(line, true, "\n", true);
+    }
+    let _ = stdout.write_all(run.out.as_bytes());
     0
 }
 

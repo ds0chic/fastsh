@@ -1,8 +1,9 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -23,10 +24,11 @@ use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
 
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::capture::LineBlocks;
 use crate::encoding::{
     fallback_encoding_from_env_map, file_needs_fallback, for_each_decoded_line,
-    for_each_decoded_slice_line, probe_needs_fallback, resolve_encoding_mode, to_grep_encoding,
-    EncodingMode, PipeReaderAdapter, FALLBACK_PROBE_BYTES,
+    for_each_decoded_slice_line, is_utf16_encoding, probe_needs_fallback, resolve_encoding_mode,
+    to_grep_encoding, EncodingMode, FALLBACK_PROBE_BYTES,
 };
 use crate::workspace_cache::{
     self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeLookup,
@@ -35,9 +37,9 @@ use crate::workspace_cache::{
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, is_null_device, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
-    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, PipeReadAdapter,
+    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, FilterStdin,
 };
-use super::ExecStats;
+use super::{ExecStats, ShellPipeWriterAdapter};
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1288,10 +1290,10 @@ impl ShellCommand for SearchCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
             let has_stdin = stdin_is_connected(&context.stdin);
-            let mut stdin = context.stdin;
+            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
                 match run_search_sync(
@@ -1300,6 +1302,7 @@ impl ShellCommand for SearchCommand {
                     &cwd,
                     has_stdin,
                     Some(&mut stdin),
+                    Some(&mut stdout),
                     Some(&env),
                     &ctx,
                 ) {
@@ -1562,7 +1565,6 @@ impl Sink for SearchSink<'_> {
             && !self.count_only
             && !self.files_with_matches
             && self.match_output == MatchOutput::Lines
-            && !self.out.is_empty()
         {
             self.out.push_str("--\n");
         }
@@ -1577,47 +1579,6 @@ impl Sink for SearchSink<'_> {
         self.binary_offset = finish.binary_byte_offset();
         Ok(())
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_slice_matches(
-    searcher: &mut grep_searcher::Searcher,
-    matcher: &grep_regex::RegexMatcher,
-    buf: &[u8],
-    invert_match: bool,
-    match_output: MatchOutput,
-    quiet: bool,
-    count_only: bool,
-    files_with_matches: bool,
-    line_nums: bool,
-    prefix_name: Option<&str>,
-    max_columns: Option<usize>,
-) -> Result<(u64, String, Option<u64>), String> {
-    let mut out = String::new();
-    let mut sink = SearchSink {
-        matcher,
-        prefix_name,
-        heading: false,
-        header_written: false,
-        max_columns,
-        invert_match,
-        match_output,
-        quiet,
-        count_only,
-        files_with_matches,
-        line_nums,
-        out: &mut out,
-        count: 0,
-        found_any: None,
-        abort_flag: None,
-        binary_offset: None,
-    };
-    searcher
-        .search_slice(matcher, buf, &mut sink)
-        .map_err(|e| format!("search error: {e}"))?;
-    let count = sink.count;
-    let binary_offset = sink.binary_offset;
-    Ok((count, out, binary_offset))
 }
 
 fn build_searcher(
@@ -1922,51 +1883,199 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
     out
 }
 
-/// Appends input to `buf` until `wanted` complete lines match, or with `invert`
-/// do not match. Returns whether it reached end of file instead.
-fn read_until_matches(
-    stdin: &mut impl Read,
-    buf: &mut Vec<u8>,
-    wanted: u64,
-    invert: bool,
-    is_match: impl Fn(&[u8]) -> bool,
-) -> std::io::Result<bool> {
-    let mut chunk = [0; 64 * 1024];
-    let mut scanned = 0;
-    let mut hits = 0;
-    loop {
-        let read = match stdin.read(&mut chunk) {
-            Ok(0) => return Ok(true),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        buf.extend_from_slice(&chunk[..read]);
-        crate::capture::check_piped_len(buf.len())?;
-        let Some(last) = chunk[..read].iter().rposition(|&b| b == b'\n') else {
-            continue;
-        };
-        let end = buf.len() - read + last + 1;
-        let block = &buf[scanned..end];
-        scanned = end;
-        // One search rules out most blocks without looking at each line.
-        if invert || is_match(block) {
-            for line in block.split_inclusive(|&b| b == b'\n') {
-                hits += u64::from(is_match(&line[..line.len() - 1]) != invert);
-                if hits >= wanted {
-                    return Ok(false);
-                }
-            }
+/// What the reader and the sink of a piped search share.
+#[derive(Default)]
+struct PipedSearch {
+    /// Output that the reader prints before it waits for more input.
+    out: RefCell<String>,
+    /// Offset of the first NUL that makes the input binary.
+    nul: Cell<Option<u64>>,
+}
+
+impl PipedSearch {
+    fn found_nul(&self, offset: u64) {
+        if self.nul.get().is_none() {
+            self.nul.set(Some(offset));
+            // Only a message is printed for binary input.
+            self.out.borrow_mut().clear();
         }
     }
 }
 
+/// Piped input for `Searcher::search_reader`, which searches each block of lines
+/// as it arrives.
+struct PipedInput<'a, R, W> {
+    blocks: LineBlocks<R>,
+    /// `None` keeps all output for the caller.
+    stdout: Option<W>,
+    shared: &'a PipedSearch,
+    /// The part of the input that `read` hands out next.
+    block: Vec<u8>,
+    pos: usize,
+    /// `block` is the last one.
+    ended: bool,
+    /// Length of the input before `block`.
+    offset: usize,
+    /// The searcher decodes the input and looks for NUL bytes itself, because of
+    /// an explicit encoding or a byte order mark.
+    transcode: bool,
+    bom_sniffing: bool,
+    detection: BinaryDetection,
+    fallback: Option<&'static encoding_rs::Encoding>,
+    /// The input has turned out to be in the fallback encoding.
+    decode: bool,
+    text_mode: bool,
+}
+
+impl<R: Read, W: Write> PipedInput<'_, R, W> {
+    /// Moves on to the next block, which is empty at the end of the input.
+    fn fill(&mut self) -> io::Result<()> {
+        if let Some(stdout) = &mut self.stdout {
+            let mut out = self.shared.out.borrow_mut();
+            let written = if out.is_empty() { Ok(()) } else { stdout.write_all(out.as_bytes()) };
+            written.map_err(|e| io::Error::new(e.kind(), format!("write error: {e}")))?;
+            out.clear();
+        }
+        self.offset += std::mem::take(&mut self.block).len();
+        self.pos = 0;
+        let read_error = |e: io::Error| io::Error::new(e.kind(), format!("stdin read error: {e}"));
+        let Some((block, tail)) = self.blocks.next().map_err(read_error)? else {
+            self.ended = true;
+            return Ok(());
+        };
+        if self.offset == 0 && self.bom_sniffing {
+            self.transcode |= encoding_rs::Encoding::for_bom(block).is_some();
+        }
+        if self.transcode {
+            self.block.extend_from_slice(block);
+            return Ok(());
+        }
+
+        // Only the start of the input decides whether it is in a legacy encoding
+        // or binary, as in a file. Binary lines further on count when they match.
+        let window = FALLBACK_PROBE_BYTES.saturating_sub(self.offset);
+        let mut binary_tail = memchr::memchr(0, &tail[..tail.len().min(window.saturating_sub(block.len()))]);
+        if self.fallback.is_some_and(is_utf16_encoding) {
+            // A block may end within a character.
+            self.block = self.blocks.read_rest().map_err(read_error)?;
+            binary_tail = None;
+        } else {
+            self.block.extend_from_slice(block);
+        }
+        if let Some(encoding) = self.fallback {
+            let probe = &self.block[..self.block.len().min(window)];
+            let complete = probe.len() == self.block.len();
+            self.decode = self.decode || probe_needs_fallback(probe, complete, encoding, self.text_mode);
+            if self.decode {
+                let (text, _) = encoding.decode_without_bom_handling(&self.block);
+                self.block = text.into_owned().into_bytes();
+            }
+        }
+        if self.detection == BinaryDetection::none() {
+            return Ok(());
+        }
+        let nul = memchr::memchr(0, &self.block[..self.block.len().min(window)]);
+        if let Some(at) = nul.or(binary_tail.map(|at| self.block.len() + at)) {
+            if self.detection == BinaryDetection::quit(0) {
+                self.block.clear();
+                self.ended = true;
+            } else {
+                self.shared.found_nul((self.offset + at) as u64);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read, W: Write> Read for PipedInput<'_, R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos == self.block.len() && !self.ended {
+            self.fill()?;
+        }
+        let n = (&self.block[self.pos..]).read(buf)?;
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Hands the lines found by a [`SearchSink`] over to the [`PipedInput`].
+struct PipedSink<'a> {
+    lines: SearchSink<'a>,
+    shared: &'a PipedSearch,
+    /// The byte that marks a selected line as binary, unless the searcher looks for it.
+    detection: BinaryDetection,
+    max_count: Option<u64>,
+    after_context: usize,
+}
+
+impl PipedSink<'_> {
+    /// Looks for a NUL in a selected line. Returns whether the search goes on.
+    fn check_binary(&self, offset: u64, line: &[u8]) -> bool {
+        if self.detection == BinaryDetection::none() {
+            return true;
+        }
+        if let Some(at) = memchr::memchr(0, line) {
+            self.shared.found_nul(offset + at as u64);
+            return self.detection != BinaryDetection::quit(0);
+        }
+        true
+    }
+
+    /// Takes over the text of a line. Returns whether the search goes on.
+    fn finish_line(&mut self, after_match: bool) -> bool {
+        if self.shared.nul.get().is_none() {
+            self.shared.out.borrow_mut().push_str(self.lines.out);
+        }
+        self.lines.out.clear();
+        // With `-v`, the searcher itself runs on after the last match and its
+        // context, and prints or even panics where it should have stopped.
+        if after_match && self.max_count.is_some_and(|max| self.lines.count >= max) {
+            if self.after_context == 0 {
+                return false;
+            }
+            self.after_context -= 1;
+        }
+        true
+    }
+}
+
+impl Sink for PipedSink<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, searcher: &grep_searcher::Searcher, mat: &SinkMatch<'_>) -> io::Result<bool> {
+        if !self.check_binary(mat.absolute_byte_offset(), mat.bytes()) {
+            return Ok(false);
+        }
+        let more = self.lines.matched(searcher, mat)? && self.finish_line(true);
+        // One match is enough to report binary input.
+        Ok(more && (self.lines.count_only || self.shared.nul.get().is_none()))
+    }
+
+    fn context(&mut self, searcher: &grep_searcher::Searcher, ctx: &SinkContext<'_>) -> io::Result<bool> {
+        if !self.check_binary(ctx.absolute_byte_offset(), ctx.bytes()) {
+            return Ok(false);
+        }
+        Ok(self.lines.context(searcher, ctx)? && self.finish_line(*ctx.kind() == SinkContextKind::After))
+    }
+
+    fn context_break(&mut self, searcher: &grep_searcher::Searcher) -> io::Result<bool> {
+        self.lines.context_break(searcher)
+    }
+
+    fn binary_data(&mut self, _: &grep_searcher::Searcher, offset: u64) -> io::Result<bool> {
+        self.shared.found_nul(offset);
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
     has_stdin: bool,
-    stdin: Option<&mut ShellPipeReader>,
+    stdin: Option<&mut dyn Read>,
+    stdout: Option<&mut dyn Write>,
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
@@ -2176,71 +2285,78 @@ pub(super) fn run_search_sync(
         } else {
             BinaryDetection::convert(b'\x00')
         };
-        let search = |buf: &[u8], complete: bool| {
-            let use_fb = encoding_mode == EncodingMode::Auto
-                && fallback_enc.is_some_and(|fb| {
-                    probe_needs_fallback(
-                        &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
-                        // A prefix may end inside a character, which is no sign
-                        // of a legacy encoding.
-                        complete && buf.len() <= FALLBACK_PROBE_BYTES,
-                        fb,
-                        text_mode,
-                    )
-                });
-            let searcher_enc = if use_fb {
-                fallback_enc.and_then(to_grep_encoding)
-            } else {
-                explicit_grep_enc.clone()
-            };
-            let mut searcher = build_searcher(
-                bin_det.clone(),
-                invert_match,
-                before_ctx,
-                after_ctx,
-                max_count,
-                searcher_enc,
-                if use_fb { false } else { bom_sniffing },
-            );
-            search_slice_matches(
-                &mut searcher,
-                &matcher,
-                buf,
+        let shared = PipedSearch::default();
+        let mut no_input = io::empty();
+        let mut input = PipedInput {
+            blocks: LineBlocks::new(stdin.unwrap_or(&mut no_input)),
+            stdout,
+            shared: &shared,
+            block: Vec::new(),
+            pos: 0,
+            ended: false,
+            offset: 0,
+            transcode: explicit_grep_enc.is_some(),
+            bom_sniffing,
+            detection: bin_det.clone(),
+            fallback: fallback_enc,
+            decode: false,
+            text_mode,
+        };
+        let mut lines = String::new();
+        let mut sink = PipedSink {
+            lines: SearchSink {
+                matcher: &matcher,
+                prefix_name: None,
+                heading: false,
+                header_written: false,
+                max_columns,
                 invert_match,
                 match_output,
                 quiet,
                 count_only,
                 files_with_matches,
                 line_nums,
-                None,
-                max_columns,
-            )
-            .map_err(|e| (2, format!("{cmd_name}: {e}")))
+                out: &mut lines,
+                count: 0,
+                found_any: None,
+                abort_flag: Some(&stats.abort_flag),
+                binary_offset: None,
+            },
+            shared: &shared,
+            detection: bin_det,
+            max_count,
+            after_context: after_ctx,
         };
-        let mut buf = Vec::new();
-        let mut stdin = stdin.map(|s| PipeReadAdapter(s.clone()));
-        // `-q`, `-l` and `-m N` need no more input after the last wanted match.
-        // Waiting for end of file would hang on `tail -f log | grep -m1 ready`.
-        let wanted = if quiet || files_with_matches { Some(1) } else { max_count };
-        let mut wanted = wanted.filter(|&n| n > 0 && after_ctx == 0);
-        let (match_count, mut out, binary_offset) = loop {
-            let at_eof = match &mut stdin {
-                None => true,
-                Some(stdin) => match wanted {
-                    Some(n) => read_until_matches(stdin, &mut buf, n, invert_match, |text| {
-                        matcher.is_match(text).unwrap_or(false)
-                    }),
-                    None => crate::capture::read_piped_input(stdin, &mut buf).map(|_| true),
-                }
-                .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?,
-            };
-            let found = search(&buf, at_eof)?;
-            if at_eof || wanted.is_some_and(|n| found.0 >= n) {
-                break found;
+        let search = || {
+            input.fill()?;
+            // The searcher waits for three bytes to look for a byte order mark, even
+            // if it need not. One line can be shorter, so give it a mark to remove.
+            let mut bom: &[u8] = b"\xEF\xBB\xBF";
+            let mut detection = BinaryDetection::none();
+            if input.transcode {
+                bom = b"";
+                std::mem::swap(&mut detection, &mut sink.detection);
             }
-            // The scan saw raw bytes; decoding them gave fewer matches.
-            wanted = None;
+            let mut searcher = build_searcher(
+                detection,
+                invert_match,
+                before_ctx,
+                after_ctx,
+                max_count,
+                explicit_grep_enc,
+                !input.transcode || bom_sniffing,
+            );
+            searcher.search_reader(&matcher, bom.chain(&mut input), &mut sink)
         };
+        match search() {
+            Ok(()) => {}
+            // A reader that has seen enough (`| head`) is not worth a message.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok((1, String::new(), String::new())),
+            Err(e) => return Err((2, format!("{cmd_name}: {e}"))),
+        }
+        let match_count = sink.lines.count;
+        let binary_offset = shared.nul.get();
+        let mut out = shared.out.take();
         if quiet {
             return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
         }
@@ -2471,7 +2587,7 @@ fn run_rg_counts(
     globs: &[String],
     types: &[String],
     has_stdin: bool,
-    stdin: Option<&mut ShellPipeReader>,
+    stdin: Option<&mut dyn Read>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
@@ -2548,7 +2664,7 @@ fn run_rg_counts(
         if let Some(stdin) = stdin {
             let mut seen = vec![false; patterns.len()];
             for_each_decoded_line(
-                PipeReaderAdapter(stdin.clone()),
+                stdin,
                 encoding_mode,
                 fallback_enc,
                 text_mode,
@@ -3591,7 +3707,7 @@ mod flat_listing_tests {
         let cwd = std::env::current_dir().unwrap();
         let fd = run_fd_sync(&[], &cwd, &ctx).unwrap();
         assert_eq!(fd, (124, String::new(), String::new()));
-        let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, &ctx).unwrap();
+        let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, None, &ctx).unwrap();
         assert_eq!(rg, (124, String::new(), String::new()));
     }
 }

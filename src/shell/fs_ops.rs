@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
-    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader,
+    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
 };
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::capture::LineBlocks;
+use crate::encoding::BlockDecoder;
 use crate::workspace_cache;
 
 use super::fence::{
@@ -30,6 +32,130 @@ pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
 impl io::Read for PipeReadAdapter {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
+    }
+}
+
+/// Watches the reading end of an output pipe. A closed one reports POLLERR (Linux)
+/// or POLLHUP (macOS). Linux reports both without being asked, macOS only what
+/// `events` names.
+#[cfg(unix)]
+fn watch_reader(output: &ShellPipeWriter) -> Option<libc::pollfd> {
+    use std::os::fd::AsRawFd;
+    let ShellPipeWriter::OsPipe(pipe) = output else { return None };
+    Some(libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLHUP, revents: 0 })
+}
+
+/// Whether nobody can read what is written to `output` any more.
+#[cfg(unix)]
+pub(super) fn reader_gone(output: &ShellPipeWriter) -> bool {
+    watch_reader(output).is_some_and(|mut fd| unsafe { libc::poll(&mut fd, 1, 0) } > 0)
+}
+
+/// Standard input of a filter that prints while it reads. Without input for a
+/// second after the reader of its output has gone, it stops waiting:
+/// `tail -f log | grep x | head -1` must not hang until the log grows. Otherwise,
+/// and always on Windows, the filter ends when it next writes, as in any shell.
+pub(crate) struct FilterStdin {
+    stdin: ShellPipeReader,
+    #[cfg(unix)]
+    stdout: ShellPipeWriter,
+}
+
+impl FilterStdin {
+    pub(crate) fn new(stdin: ShellPipeReader, stdout: &ShellPipeWriter) -> Self {
+        #[cfg(windows)]
+        let _ = stdout;
+        Self {
+            stdin,
+            #[cfg(unix)]
+            stdout: stdout.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (ShellPipeReader::OsPipe(input), Some(output)) = (&self.stdin, watch_reader(&self.stdout)) else {
+            return Ok(());
+        };
+        let mut fds = [libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 }, output];
+        let mut poll = |count, timeout| loop {
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout) };
+            let err = io::Error::last_os_error();
+            if ready >= 0 {
+                return Ok(fds[0].revents != 0);
+            } else if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
+        if poll(2, -1)? || poll(1, 1000)? {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+}
+
+impl io::Read for FilterStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        self.wait()?;
+        self.stdin.read(buf)
+    }
+}
+
+/// Piped text for a filter, decoded block by block. See [`LineBlocks`].
+pub(crate) struct TextBlocks<'a, R: ?Sized> {
+    cmd_name: &'static str,
+    blocks: LineBlocks<&'a mut R>,
+    decoder: BlockDecoder,
+    ctx: &'a ExecCtx,
+    started: bool,
+}
+
+impl<'a, R: Read + ?Sized> TextBlocks<'a, R> {
+    pub(crate) fn new(cmd_name: &'static str, stdin: &'a mut R, ctx: &'a ExecCtx) -> Self {
+        Self {
+            cmd_name,
+            blocks: LineBlocks::new(stdin),
+            decoder: BlockDecoder::new(ctx.fallback_preference()),
+            ctx,
+            started: false,
+        }
+    }
+
+    /// Prints `out`, then waits for the next block. `None` is the end of the input,
+    /// and an error is the exit code to stop with.
+    pub(crate) fn next<W: Write + ?Sized>(
+        &mut self,
+        out: &mut String,
+        stdout: &mut W,
+        stderr: &mut W,
+    ) -> Result<Option<String>, i32> {
+        let mut fail = |what: &str, e: io::Error, code: i32| {
+            // A reader that has seen enough (`| head`) is not worth a message.
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return 1;
+            }
+            let _ = stderr.write_line(&format!("{}: {what}: {e}", self.cmd_name));
+            code
+        };
+        if !out.is_empty() {
+            stdout.write_all(out.as_bytes()).map_err(|e| fail("write error", e, 2))?;
+            out.clear();
+        }
+        let Some((block, tail)) = self.blocks.next().map_err(|e| fail("-", e, 2))? else {
+            return Ok(None);
+        };
+        let first = !std::mem::replace(&mut self.started, true);
+        let decoded = if first && [block, tail].iter().any(|part| self.decoder.needs_whole_input(part)) {
+            let all = self.blocks.read_rest().map_err(|e| fail("-", e, 2))?;
+            crate::encoding::decode_vec_smart(all, self.ctx.fallback_preference(), true)
+        } else {
+            self.decoder.decode(block)
+        };
+        self.ctx.record_lossy_replacements(decoded.invalid_sequences);
+        Ok(Some(decoded.text))
     }
 }
 
@@ -227,19 +353,6 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     cmd_name: &str,
     stderr: &mut W,
 ) -> Result<Vec<String>, i32> {
-    read_text_lines(files, cwd, ctx, stdin, cmd_name, stderr, false)
-}
-
-/// Like [`read_text_inputs`]; `keep_cr` leaves the CR of a CRLF ending on its line.
-pub(super) fn read_text_lines<R: Read + ?Sized, W: Write + ?Sized>(
-    files: &[String],
-    cwd: &Path,
-    ctx: &ExecCtx,
-    stdin: &mut R,
-    cmd_name: &str,
-    stderr: &mut W,
-    keep_cr: bool,
-) -> Result<Vec<String>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -247,42 +360,61 @@ pub(super) fn read_text_lines<R: Read + ?Sized, W: Write + ?Sized>(
     };
     let mut lines = Vec::new();
     for f in targets {
-        if is_null_device(&f) {
-            continue;
-        }
-        let data: Arc<Vec<u8>> = if f == "-" {
+        let text = if f == "-" {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
                 return Err(2);
             }
-            Arc::new(buf)
+            decode_text(&buf, ctx)
         } else {
-            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return Err(1);
-                }
-            };
-            match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                    return Err(2);
-                }
-            }
+            read_text_file(&f, cwd, ctx, cmd_name, stderr)?
         };
-        let decoded = crate::encoding::decode_bytes_smart(&data, ctx.fallback_preference(), true);
-        ctx.record_lossy_replacements(decoded.invalid_sequences);
-        if keep_cr {
-            let text: &str = &decoded.text;
-            lines.extend(text.split_inclusive('\n').map(|l| l.strip_suffix('\n').unwrap_or(l).to_string()));
-        } else {
-            lines.extend(decoded.text.lines().map(str::to_string));
-        }
+        lines.extend(text_lines(&text, false).map(str::to_string));
     }
     Ok(lines)
+}
+
+fn decode_text(data: &[u8], ctx: &ExecCtx) -> String {
+    let decoded = crate::encoding::decode_bytes_smart(data, ctx.fallback_preference(), true);
+    ctx.record_lossy_replacements(decoded.invalid_sequences);
+    decoded.text
+}
+
+/// Decoded content of a named input file. An error is the exit code, already reported.
+pub(super) fn read_text_file<W: Write + ?Sized>(
+    f: &str,
+    cwd: &Path,
+    ctx: &ExecCtx,
+    cmd_name: &str,
+    stderr: &mut W,
+) -> Result<String, i32> {
+    if is_null_device(f) {
+        return Ok(String::new());
+    }
+    let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = stderr.write_line(&msg);
+            return Err(1);
+        }
+    };
+    match workspace_cache::global().read_file_verified(&full) {
+        Ok(data) => Ok(decode_text(&data, ctx)),
+        Err(e) => {
+            let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+            Err(2)
+        }
+    }
+}
+
+/// The lines of `text`; `keep_cr` leaves the CR of a CRLF ending on its line.
+pub(super) fn text_lines(text: &str, keep_cr: bool) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n').map(move |line| match line.strip_suffix('\n') {
+        Some(line) if !keep_cr => line.strip_suffix('\r').unwrap_or(line),
+        Some(line) => line,
+        None => line,
+    })
 }
 
 /// Per-target wrapper around the streaming line decoders. Preserves the UTF-8 BOM

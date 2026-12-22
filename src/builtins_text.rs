@@ -20,8 +20,8 @@ use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
     raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
-    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
-    ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine,
+    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, FilterStdin, PathAccess,
+    ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
@@ -3565,7 +3565,7 @@ impl ShellCommand for AwkCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdin = FilterStdin::new(context.stdin, &context.stdout);
             let mut stdout = ShellPipeWriterAdapter(context.stdout);
             let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
@@ -4073,6 +4073,66 @@ impl Default for AwkVm {
 
 const MAX_AWK_FIELD_IDX: usize = 1_000_000;
 
+fn is_blank_line(line: &str) -> bool {
+    matches!(line, "\n" | "\r\n")
+}
+
+fn trim_blank_lines(mut text: &str) -> &str {
+    while let Some(line) = text.split_inclusive('\n').next().filter(|l| is_blank_line(l)) {
+        text = &text[line.len()..];
+    }
+    text
+}
+
+/// One input file, or what has arrived of the piped input.
+struct AwkInput<'a, R: Read + ?Sized> {
+    text: String,
+    /// Where the next record starts.
+    pos: usize,
+    /// Set until the end of the piped input.
+    piped: Option<TextBlocks<'a, R>>,
+}
+
+impl<R: Read + ?Sized> AwkInput<'_, R> {
+    /// Makes sure that `text` holds the next record, or all that is left of the
+    /// input. Before it waits for more, it prints what the program has written.
+    fn fill<W: Write + ?Sized>(&mut self, vm: &mut AwkVm, stdout: &mut W, stderr: &mut W) -> Result<(), i32> {
+        let mut checked = self.pos;
+        while let Some(piped) = &mut self.piped {
+            if vm.rs.is_empty() && checked == self.pos {
+                self.pos = self.text.len() - trim_blank_lines(&self.text[self.pos..]).len();
+                checked = self.pos;
+            }
+            if vm.ends_record(&self.text[checked..]) {
+                break;
+            }
+            let _ = stderr.write_all(vm.err.as_bytes());
+            vm.err.clear();
+            let block = piped.next(&mut vm.out, stdout, stderr)?;
+            self.text.drain(..self.pos);
+            self.pos = 0;
+            checked = self.text.len();
+            let Some(block) = block else {
+                self.piped = None;
+                break;
+            };
+            self.text.push_str(&block);
+            if let Err(e) = crate::capture::check_piped_len(self.text.len()) {
+                let _ = stderr.write_line(&format!("awk: -: {e}"));
+                return Err(2);
+            }
+        }
+        Ok(())
+    }
+
+    fn next_record(&mut self, vm: &mut AwkVm) -> Result<Option<Cow<'_, str>>, String> {
+        let mut rest = &self.text[self.pos..];
+        let record = vm.next_record(&mut rest)?;
+        self.pos = self.text.len() - rest.len();
+        Ok(record)
+    }
+}
+
 impl AwkVm {
     fn aborted(&self) -> bool {
         self.stats
@@ -4156,11 +4216,8 @@ impl AwkVm {
         let mut text = *rest;
         if self.rs.is_empty() {
             // Paragraph mode: records are blocks between blank lines.
-            let is_blank = |line: &str| matches!(line, "\n" | "\r\n");
-            while let Some(line) = text.split_inclusive('\n').next().filter(|l| is_blank(l)) {
-                text = &text[line.len()..];
-            }
-            let len = text.split_inclusive('\n').take_while(|l| !is_blank(l)).map(str::len).sum();
+            text = trim_blank_lines(text);
+            let len = text.split_inclusive('\n').take_while(|l| !is_blank_line(l)).map(str::len).sum();
             let (record, tail) = text.split_at(len);
             *rest = tail;
             let record = record.strip_suffix('\n').unwrap_or(record);
@@ -4197,6 +4254,18 @@ impl AwkVm {
         } else {
             record
         })))
+    }
+
+    /// Whether RS shows that a record ends within `text`, so that no more input
+    /// can change it. `text` is cut at a line end. A regex may always match longer.
+    fn ends_record(&self, text: &str) -> bool {
+        let mut chars = self.rs.chars();
+        match (chars.next(), chars.next()) {
+            (None, _) => text.split_inclusive('\n').any(is_blank_line),
+            (Some('\n'), None) => !text.is_empty(),
+            (Some(sep), None) => text.contains(sep),
+            _ => false,
+        }
     }
 
     fn field_val(&self, idx: usize) -> AwkVal {
@@ -6514,17 +6583,15 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let has_non_begin = rules.iter().any(|r| !matches!(r.pat, AwkPat::Begin));
     if vm.exit_code.is_none() && !vm.aborted() && has_non_begin {
         let targets = if files.is_empty() { vec!["-".to_string()] } else { files };
+        let mut stdin_blocks = Some(TextBlocks::new("awk", stdin, ctx));
         for f in targets {
+            let mut piped = None;
             if vm.exit_code.is_some() || vm.aborted() {
                 break;
             }
             let data_arc: Arc<Vec<u8>> = if f == "-" {
-                let mut raw = Vec::new();
-                if let Err(e) = crate::capture::read_piped_input(stdin, &mut raw) {
-                    let _ = stderr.write_line(&format!("awk: {f}: {e}"));
-                    return 2;
-                }
-                Arc::new(raw)
+                piped = stdin_blocks.take();
+                Arc::new(Vec::new())
             } else if crate::shell::fence::is_null_device(&f) {
                 Arc::new(Vec::new())
             } else {
@@ -6546,16 +6613,18 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             let dec_in =
                 crate::encoding::decode_bytes_smart(&data_arc, ctx.fallback_preference(), true);
             ctx.record_lossy_replacements(dec_in.invalid_sequences);
-            let text = dec_in.text;
+            let mut input = AwkInput { text: dec_in.text, pos: 0, piped };
             vm.fnr = 0;
             vm.pinned &= !awk_pin("FNR");
             vm.vars.insert("FILENAME".into(), AwkVal::from_input(f.clone()));
-            let mut rest: &str = &text;
             loop {
                 if vm.exit_code.is_some() || vm.aborted() || std::mem::take(&mut vm.skip_file) {
                     break;
                 }
-                let line = match vm.next_record(&mut rest) {
+                if let Err(code) = input.fill(&mut vm, stdout, stderr) {
+                    return code;
+                }
+                let line = match input.next_record(&mut vm) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) => {

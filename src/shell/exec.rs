@@ -51,6 +51,8 @@ use super::fs_ops::{
     GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand, HeadCommand,
     LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
+#[cfg(unix)]
+use super::fs_ops::reader_gone;
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
@@ -376,16 +378,18 @@ fn d_search(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-    mut stdin: Option<ShellPipeReader>,
+    stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
     let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
+    let mut stdin = stdin.map(PipeReadAdapter);
     match run_search_sync(
         is_rg,
         args,
         cwd,
         has_stdin,
-        stdin.as_mut(),
+        stdin.as_mut().map(|s| s as &mut dyn std::io::Read),
+        None,
         Some(env),
         ctx,
     ) {
@@ -4628,8 +4632,10 @@ impl ExternalWinCommand {
                 let cache_root = ctx.root.as_deref().unwrap_or(&cwd);
                 let forward = |out: ShellPipeWriter| {
                     let ctx = ctx.clone();
+                    #[cfg(unix)]
+                    let watched = out.clone();
                     let root = may_write.then(|| cache_root.to_path_buf());
-                    ForwardSink::new(
+                    let sink = ForwardSink::new(
                         MAX_PIPE_CAPTURE_BYTES,
                         FORWARD_HOLD,
                         PipeWriteAdapter(out),
@@ -4639,7 +4645,10 @@ impl ExternalWinCommand {
                                 workspace_cache::global().settle_running_external(root);
                             }
                         },
-                    )
+                    );
+                    #[cfg(unix)]
+                    let sink = sink.watch_reader(move || reader_gone(&watched));
+                    sink
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.
                 let report = |msg: &str| {

@@ -789,7 +789,6 @@ pub(crate) struct BlockDecoder {
 }
 
 impl BlockDecoder {
-    #[allow(dead_code)]
     pub(crate) fn new(pref: FallbackPreference) -> Self {
         let sys = match pref {
             FallbackPreference::Unset => system_console_encoding(),
@@ -810,14 +809,12 @@ impl BlockDecoder {
 
     /// Whether `first`, the first block, shows input that cannot be decoded line
     /// by line, such as UTF-16. The caller must then read everything first.
-    #[allow(dead_code)]
     pub(crate) fn needs_whole_input(&self, first: &[u8]) -> bool {
         self.fallback.is_some_and(is_utf16_encoding)
             || memchr::memchr(0, first).is_some()
             || matches!(has_bom(first), Some(2))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn decode(&mut self, block: &[u8]) -> DecodedText {
         match std::str::from_utf8(block) {
             Ok(text) if self.has_utf8 || self.other_lines.is_none() => {

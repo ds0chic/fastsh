@@ -28,9 +28,57 @@ fn read_input_with_limit(
     Ok(read)
 }
 
-/// The same limit, for a caller that reads piped input piece by piece.
+/// The same limit, for a caller that collects piped input piece by piece.
 pub(crate) fn check_piped_len(len: usize) -> io::Result<()> {
     check_len(len, MAX_PIPED_INPUT_BYTES)
+}
+
+/// Piped input in blocks of whole lines, each handed out as soon as it arrives.
+/// Only the last block can lack its newline.
+pub(crate) struct LineBlocks<R> {
+    reader: R,
+    /// The block handed out last, then the start of a line still to be completed.
+    buf: Vec<u8>,
+    block_len: usize,
+}
+
+impl<R: Read> LineBlocks<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self { reader, buf: Vec::new(), block_len: 0 }
+    }
+
+    /// Waits for the next block. `None` is the end of the input. Also returns the
+    /// start of the next line, as far as it has arrived.
+    pub(crate) fn next(&mut self) -> io::Result<Option<(&[u8], &[u8])>> {
+        self.buf.drain(..self.block_len);
+        self.block_len = 0;
+        loop {
+            let len = self.buf.len();
+            check_piped_len(len)?; // A line that never ends.
+            self.buf.resize(len + 64 * 1024, 0);
+            let read = self.reader.read(&mut self.buf[len..]);
+            self.buf.truncate(len + *read.as_ref().unwrap_or(&0));
+            match read {
+                Ok(0) => self.block_len = len,
+                Ok(_) => match memchr::memrchr(b'\n', &self.buf[len..]) {
+                    Some(at) => self.block_len = len + at + 1,
+                    None => continue,
+                },
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            return Ok((self.block_len > 0).then(|| self.buf.split_at(self.block_len)));
+        }
+    }
+
+    /// The current block and everything after it, for input that cannot be split.
+    pub(crate) fn read_rest(&mut self) -> io::Result<Vec<u8>> {
+        self.block_len = 0;
+        let mut all = std::mem::take(&mut self.buf);
+        read_piped_input(&mut self.reader, &mut all)?;
+        check_piped_len(all.len())?;
+        Ok(all)
+    }
 }
 
 fn check_len(len: usize, limit: usize) -> io::Result<()> {
@@ -295,6 +343,8 @@ pub(crate) struct ForwardSink {
     stream_at: Instant,
     stop: Box<dyn Fn() -> bool + Send>,
     settle: Option<SettleHook>,
+    /// Whether the reader has gone, where that shows without a write.
+    reader_gone: Box<dyn Fn() -> bool + Send>,
     stream: Option<ForwardStream>,
 }
 
@@ -315,8 +365,16 @@ impl ForwardSink {
             stream_at: Instant::now() + hold,
             stop: Box::new(stop),
             settle: Some(Box::new(settle)),
+            reader_gone: Box::new(|| false),
             stream: None,
         }
+    }
+
+    /// Lets `poll` notice a closed reader while the child is quiet, too.
+    #[cfg(unix)]
+    pub(crate) fn watch_reader(mut self, gone: impl Fn() -> bool + Send + 'static) -> Self {
+        self.reader_gone = Box::new(gone);
+        self
     }
 
     fn start_stream(&mut self, slot: io::Result<tokio::sync::SemaphorePermit<'static>>) {
@@ -338,7 +396,7 @@ impl ForwardSink {
             }
         }
         match &mut self.stream {
-            Some((_, Ok(writer))) => writer.failed(),
+            Some((_, Ok(writer))) => writer.failed() || (self.reader_gone)(),
             _ => false,
         }
     }

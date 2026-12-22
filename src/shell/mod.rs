@@ -32,7 +32,7 @@ pub use fence::{
 };
 pub(crate) use fs_ops::{
     arg_strings, display_separators, for_each_input_line, format_path_display, stdin_is_connected,
-    utc_ymdhms_from_secs, SegmentPump,
+    utc_ymdhms_from_secs, FilterStdin, SegmentPump, TextBlocks,
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
@@ -4592,6 +4592,12 @@ mod tests {
             ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | head -3", "t\nt\nt\n"),
             ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | grep -q t && echo ok", "ok\n"),
             ("/bin/sh -c 'while :; do echo e >&2; sleep 0.05; done' 2>&1 | head -1", "e\n"),
+            ("/usr/bin/yes | sed 2q", "y\ny\n"),
+            ("/usr/bin/yes | sed -n '3p;3q'", "y\n"),
+            ("/usr/bin/yes | awk 'NR==3{print NR; exit}'", "3\n"),
+            ("/usr/bin/yes | grep -n y | head -2", "1:y\n2:y\n"),
+            ("/usr/bin/yes | rg -v n | sed s/y/z/ | awk '{print NR}' | head -2", "1\n2\n"),
+            ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | grep -o t | head -2", "t\nt\n"),
         ];
         // cmd and ping ignore a failed write, so these also need the job to end,
         // which takes the grace period of about five seconds each.
@@ -4600,6 +4606,9 @@ mod tests {
             (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | head -2"#, "t\nt\n"),
             (r#"cmd /c "echo a&echo err>&2&echo b" 2>&1 | cat"#, "a\nerr\nb\n"),
             ("ping -t 127.0.0.1 | head -4 | wc -l", "4\n"),
+            ("ping -t 127.0.0.1 | grep 127 | head -2 | wc -l", "2\n"),
+            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | sed 2q"#, "t\nt\n"),
+            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | awk 'NR==3{print NR; exit}'"#, "3\n"),
         ];
         for (cmd, expected) in cases {
             let started = Instant::now();
@@ -4638,6 +4647,195 @@ mod tests {
         }
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `tail` has nothing more to print, so no failed write shows that `head` has gone.
+    /// Only GNU `tail` notices by itself that its output is closed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn quiet_producers_end_when_the_reader_has_gone() {
+        for (filter, expected) in [
+            ("", "[package]\n"),
+            ("grep name |", "name = \"fastsh\"\n"),
+            ("sed -n /name/p |", "name = \"fastsh\"\n"),
+            ("awk '/name/{print $1}' |", "name\n"),
+        ] {
+            let started = Instant::now();
+            let cmd = format!("tail -n +1 -f Cargo.toml | {filter} head -1");
+            let out = run_command(&cmd, None, Some(30_000)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.as_str()), (0, expected), "{cmd}: {}", out.stderr);
+            assert!(started.elapsed() < Duration::from_secs(20), "{cmd}: {:?}", started.elapsed());
+        }
+        // One write that fits is enough, even if the reader does not wait for the end.
+        let out = run_command("set -o pipefail; seq 3 | grep 2 | head -1", None, None).await.unwrap();
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, "2\n"));
+    }
+
+    /// Runs `grep`, `rg`, `sed` or `awk` on piped input. Returns the exit code and stderr.
+    fn run_filter(argv: &[&str], input: &mut dyn std::io::Read, out: &mut dyn std::io::Write) -> (i32, String) {
+        let ctx = ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        let args: Vec<String> = argv[1..].iter().map(|a| a.to_string()).collect();
+        let cwd = std::env::temp_dir();
+        let env = Default::default();
+        let mut errors = Vec::new();
+        let err: &mut dyn std::io::Write = &mut errors;
+        let code = match argv[0] {
+            "sed" => text_ops::run_sed_sync(&args, &cwd, &ctx, input, &mut *out, &mut *err),
+            "awk" => {
+                crate::builtins_text::run_awk_sync(&args, &cwd, &env, &ctx, input, &mut *out, &mut *err)
+            }
+            name => match search::run_search_sync(
+                name == "rg", &args, &cwd, true, Some(input), Some(&mut *out), Some(&env), &ctx,
+            ) {
+                Ok((code, rest, _)) => {
+                    let _ = out.write_all(rest.as_bytes());
+                    code
+                }
+                Err((code, msg)) => {
+                    let _ = err.write_line(&msg);
+                    code
+                }
+            },
+        };
+        (code, String::from_utf8(errors).unwrap())
+    }
+
+    #[test]
+    fn filters_give_the_same_result_however_the_input_is_split() {
+        struct Chunks<'a>(&'a [u8], usize);
+        impl std::io::Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(buf.len());
+                (&mut self.0).take(n as u64).read(buf)
+            }
+        }
+        let inputs: [&[u8]; 8] = [
+            "b 1\nab 2\n构建 a\n\nc 3\nb 4\nd\ne\nf a\n".as_bytes(),
+            b"a 1\r\nb 2\r\n\r\n\r\nc a\r\nb",
+            b"\n\na\nb c\n\n\nb\n\n",
+            b"\xef\xbb\xbfa\nb\n",
+            b"\xff\xfea\0\n\0b\0\n\0",
+            b"\0a\nb\n",
+            b"a",
+            b"",
+        ];
+        let commands: &[&[&str]] = &[
+            &["grep", "a"],
+            &["grep", "-nv", "a"],
+            &["grep", "-nC1", "b"],
+            &["grep", "-A1", "-m1", "b"],
+            &["grep", "-c", "^$"],
+            &["grep", "-on", "[ab]"],
+            &["grep", "-l", "a"],
+            &["grep", "-q", "z"],
+            &["grep", "-I", "a"],
+            &["rg", "-vm2", "b"],
+            &["rg", "--counts", "a"],
+            &["sed", "s/a/X/"],
+            &["sed", "$d"],
+            &["sed", "-n", "$p"],
+            &["sed", "-n", "/a/,/b/p"],
+            &["sed", "2,$s/$/;/"],
+            &["sed", "2q"],
+            &["sed", "s/\\r$/<CR>/"],
+            &["awk", "{print NR, $1} END {print $0}"],
+            &["awk", "NR == 2 {exit 3} {print}"],
+            &["awk", "BEGIN {RS = \"\"} {print NR \"|\" $0}"],
+            &["awk", "BEGIN {RS = \"b\"} {print NR \"|\" $0}"],
+            &["awk", "BEGIN {RS = \"\\n+\"} {print NR \"|\" $0}"],
+            &["awk", "NR == 1 {RS = \"\"} {print NR \"|\" $0}"],
+            &["awk", "BEGIN {RS = \" \"} NR == 1 {RS = \"\\n\"} {print NR \"|\" $0}"],
+            &["awk", "{print FNR; nextfile}", "-", "-"],
+        ];
+        for argv in commands {
+            for input in inputs {
+                let run = |chunk| {
+                    let mut out = Vec::new();
+                    (run_filter(argv, &mut Chunks(input, chunk), &mut out), out)
+                };
+                let whole = run(usize::MAX);
+                for chunk in [1, 2, 3, 5] {
+                    assert_eq!(run(chunk), whole, "{argv:?} {input:?} in chunks of {chunk}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filters_print_before_they_wait_and_stop_when_nobody_reads() {
+        use std::{cell::RefCell, rc::Rc};
+        /// Endless lines. Each must have been answered before the next is read.
+        struct Lines(Rc<RefCell<Vec<u8>>>, usize);
+        impl std::io::Read for Lines {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(*self.0.borrow(), b"1\n".repeat(self.1));
+                self.1 += 1;
+                buf[..2].copy_from_slice(b"1\n");
+                Ok(2)
+            }
+        }
+        struct Out(Rc<RefCell<Vec<u8>>>);
+        impl std::io::Write for Out {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let mut out = self.0.borrow_mut();
+                if out.len() == 6 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                out.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for argv in [
+            &["grep", "1"][..],
+            &["rg", "-v", "x"],
+            &["grep", "-o", "-A1", "1"],
+            &["sed", "-n", "p"],
+            &["awk", "{print $1} END {print \"end\"}"],
+        ] {
+            let out = Rc::default();
+            let result = run_filter(argv, &mut Lines(Rc::clone(&out), 0), &mut Out(Rc::clone(&out)));
+            assert_eq!(result, (1, String::new()), "{argv:?}");
+            assert_eq!(*out.borrow(), b"1\n1\n1\n", "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn filters_do_not_collect_input_beyond_the_limit() {
+        use std::io::Read;
+        let line = [&[b'x'; 64 * 1024 - 1][..], b"\n"].concat();
+        let lines = crate::capture::MAX_PIPED_INPUT_BYTES / line.len() + 1;
+        /// The same line over and over.
+        struct Repeat<'a>(&'a [u8], usize);
+        impl Read for Repeat<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = (&self.0[self.1..]).read(buf)?;
+                self.1 = (self.1 + n) % self.0.len();
+                Ok(n)
+            }
+        }
+        for (argv, expected) in [
+            (&["grep", "-c", "x"][..], format!("{lines}\n")),
+            (&["sed", "-n", "/y/p"], String::new()),
+            (&["awk", "END {print NR}"], format!("{lines}\n")),
+        ] {
+            let mut input = Repeat(&line, 0).take((lines * line.len()) as u64);
+            let mut out = Vec::new();
+            assert_eq!(run_filter(argv, &mut input, &mut out), (0, String::new()), "{argv:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{argv:?}");
+        }
+        // Splitting at a regex needs everything.
+        let mut input = Repeat(&line, 0).take((lines * line.len()) as u64);
+        let result = run_filter(&["awk", "BEGIN {RS = \"y+\"} {print NR}"], &mut input, &mut Vec::new());
+        assert_eq!(result.0, 2);
+        assert!(result.1.contains("piped input exceeds"), "{}", result.1);
     }
 
     #[cfg(unix)]
