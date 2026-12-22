@@ -26,9 +26,9 @@ use parking_lot::Mutex;
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::capture::LineBlocks;
 use crate::encoding::{
-    fallback_encoding_from_env_map, file_needs_fallback, for_each_decoded_line,
-    for_each_decoded_slice_line, is_utf16_encoding, probe_needs_fallback, resolve_encoding_mode,
-    to_grep_encoding, EncodingMode, FALLBACK_PROBE_BYTES,
+    fallback_encoding_from_env_map, for_each_decoded_line, for_each_decoded_slice_line,
+    is_utf16_encoding, probe_needs_fallback, read_up_to, resolve_encoding_mode, to_grep_encoding,
+    BlockDecoder, EncodingMode, FALLBACK_PROBE_BYTES,
 };
 use crate::workspace_cache::{
     self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeLookup,
@@ -1642,6 +1642,142 @@ impl CaseMode {
     }
 }
 
+/// Whether the start of the input shows text in `utf16`, the fallback encoding.
+fn is_utf16_text(bytes: &[u8], utf16: Option<&'static encoding_rs::Encoding>, text_mode: bool) -> bool {
+    let complete = bytes.len() <= FALLBACK_PROBE_BYTES;
+    let head = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
+    utf16.is_some_and(|encoding| probe_needs_fallback(head, complete, encoding, text_mode))
+}
+
+fn has_utf16_bom(bytes: &[u8]) -> bool {
+    encoding_rs::Encoding::for_bom(bytes).is_some_and(|(encoding, _)| is_utf16_encoding(encoding))
+}
+
+/// Decodes a whole file to be searched. `None` leaves it as it is.
+fn decode_file(raw: &[u8], lines: Option<&BlockDecoder>) -> Option<String> {
+    let lines = lines.filter(|_| !has_utf16_bom(raw) && std::str::from_utf8(raw).is_err())?;
+    lines.clone().decode_for_search(raw)
+}
+
+/// Input that is decoded piece by piece while it is searched, see [`BlockDecoder`].
+/// Each `read` fills its buffer up to the end of the input, as if it came straight from
+/// a file, because the searcher looks for NUL bytes read by read.
+struct DecodedInput<R> {
+    input: R,
+    /// `None` hands out the input as it is.
+    lines: Option<BlockDecoder>,
+    text_mode: bool,
+    /// What `read` hands out next.
+    block: Vec<u8>,
+    pos: usize,
+    /// Input after `block` that cannot be decoded yet.
+    rest: Vec<u8>,
+    /// All input has been read.
+    ended: bool,
+    /// The input is in the fallback encoding UTF-16, which the searcher has to decode.
+    is_utf16: bool,
+}
+
+/// Length of the part of `bytes` that can be decoded before the next bytes are known: the
+/// whole lines, and the start of another one if that is ASCII.
+fn decodable_len(bytes: &[u8]) -> usize {
+    let line = memchr::memrchr(b'\n', bytes).map_or(0, |at| at + 1);
+    if bytes[line..].is_ascii() { bytes.len() } else { line }
+}
+
+impl<R: Read> DecodedInput<R> {
+    fn new(
+        mut input: R,
+        utf16: Option<&'static encoding_rs::Encoding>,
+        lines: Option<&BlockDecoder>,
+        text_mode: bool,
+    ) -> io::Result<Self> {
+        let has_fallback = utf16.is_some() || lines.is_some();
+        let head_len = if has_fallback { FALLBACK_PROBE_BYTES + 1 } else { 0 };
+        let mut head = vec![0; head_len];
+        let read = read_up_to(&mut input, &mut head)?;
+        head.truncate(read);
+        Ok(Self {
+            input,
+            lines: lines.filter(|_| !has_utf16_bom(&head)).cloned(),
+            text_mode,
+            block: Vec::new(),
+            pos: 0,
+            ended: read < head_len,
+            is_utf16: is_utf16_text(&head, utf16, text_mode),
+            rest: head,
+        })
+    }
+
+    /// Moves on to the next block, which starts with `rest`.
+    fn fill(&mut self) -> io::Result<()> {
+        self.pos = 0;
+        self.block.clear();
+        std::mem::swap(&mut self.block, &mut self.rest);
+        while self.lines.is_some() && !self.ended {
+            let len = decodable_len(&self.block);
+            if len > 0 {
+                self.rest.extend_from_slice(&self.block[len..]);
+                self.block.truncate(len);
+                break;
+            }
+            if !self.text_mode && memchr::memchr(0, &self.block).is_some() {
+                // Binary data without lines. No need to collect it all.
+                self.lines = None;
+                break;
+            }
+            let seen = self.block.len();
+            self.block.resize(seen + FALLBACK_PROBE_BYTES, 0);
+            let read = read_up_to(&mut self.input, &mut self.block[seen..])?;
+            self.block.truncate(seen + read);
+            self.ended = read < FALLBACK_PROBE_BYTES;
+        }
+        if let Some(text) = self.lines.as_mut().and_then(|lines| lines.decode_for_search(&self.block)) {
+            self.block = text.into_bytes();
+        }
+        Ok(())
+    }
+
+    /// Reads straight into `buf`, and returns how much of it need not be decoded. The
+    /// other bytes become `block` and `rest`.
+    fn read_utf8(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = read_up_to(&mut self.input, buf)?;
+        self.ended = read < buf.len();
+        let Some(lines) = &mut self.lines else {
+            return Ok(read);
+        };
+        let len = if self.ended { read } else { decodable_len(&buf[..read]) };
+        self.rest.extend_from_slice(&buf[len..read]);
+        let Some(text) = lines.decode_for_search(&buf[..len]) else {
+            return Ok(len);
+        };
+        self.block = text.into_bytes();
+        self.pos = 0;
+        Ok(0)
+    }
+}
+
+impl<R: Read> Read for DecodedInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let free = &mut buf[filled..];
+            if self.pos < self.block.len() {
+                let n = (&self.block[self.pos..]).read(free)?;
+                self.pos += n;
+                filled += n;
+            } else if !self.rest.is_empty() {
+                self.fill()?;
+            } else if self.ended {
+                break;
+            } else {
+                filled += self.read_utf8(free)?;
+            }
+        }
+        Ok(filled)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_one_file(
     path: &Path,
@@ -1651,7 +1787,7 @@ fn search_one_file(
     watched: bool,
     matcher: &grep_regex::RegexMatcher,
     active_searcher: &mut grep_searcher::Searcher,
-    fallback_searcher: Option<&mut grep_searcher::Searcher>,
+    utf16_searcher: Option<&mut grep_searcher::Searcher>,
     invert_match: bool,
     match_output: MatchOutput,
     quiet: bool,
@@ -1663,7 +1799,8 @@ fn search_one_file(
     line_nums: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
-    fallback_enc: Option<&'static encoding_rs::Encoding>,
+    utf16: Option<&'static encoding_rs::Encoding>,
+    lines: Option<&BlockDecoder>,
     found_any: &AtomicBool,
     abort_flag: &AtomicBool,
 ) -> Result<Option<String>, io::Error> {
@@ -1700,41 +1837,36 @@ fn search_one_file(
         None
     };
 
-    if let Some(bytes) = bytes_opt {
-        let use_fb = encoding_mode == EncodingMode::Auto
-            && fallback_enc.is_some_and(|fb| {
-                probe_needs_fallback(
-                    &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
-                    bytes.len() <= FALLBACK_PROBE_BYTES,
-                    fb,
-                    text_mode,
-                )
-            });
+    if let Some(raw) = bytes_opt {
+        let text = decode_file(&raw, lines);
+        let is_utf16 = is_utf16_text(&raw, utf16, text_mode);
+        let bytes = text.as_ref().map_or(raw.as_slice(), |text| text.as_bytes());
         let can_fast_reject = !is_explicit
             && !invert_match
-            && !use_fb
+            && !is_utf16
             && !matches!(encoding_mode, EncodingMode::Explicit(_))
             && !bytes.starts_with(b"\xEF\xBB\xBF")
             && !(encoding_mode.bom_sniffing()
                 && (bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF")));
-        if can_fast_reject && !matcher.is_match(&bytes).unwrap_or(true) {
+        if can_fast_reject && !matcher.is_match(bytes).unwrap_or(true) {
             return Ok(None);
         }
-        let s = if use_fb {
-            fallback_searcher.unwrap_or(active_searcher)
+        let s = if is_utf16 {
+            utf16_searcher.unwrap_or(active_searcher)
         } else {
             active_searcher
         };
-        s.search_slice(matcher, &bytes, &mut sink)?;
+        s.search_slice(matcher, bytes, &mut sink)?;
+    } else if lines.is_none() && utf16.is_none() {
+        active_searcher.search_path(matcher, path, &mut sink)?;
     } else {
-        let use_fb = encoding_mode == EncodingMode::Auto
-            && fallback_enc.is_some_and(|fb| file_needs_fallback(path, fb, text_mode));
-        let s = if use_fb {
-            fallback_searcher.unwrap_or(active_searcher)
+        let input = DecodedInput::new(File::open(path)?, utf16, lines, text_mode)?;
+        let s = if input.is_utf16 {
+            utf16_searcher.unwrap_or(active_searcher)
         } else {
             active_searcher
         };
-        s.search_path(matcher, path, &mut sink)?;
+        s.search_reader(matcher, input, &mut sink)?;
     }
 
     let count = sink.count;
@@ -1916,14 +2048,14 @@ struct PipedInput<'a, R, W> {
     ended: bool,
     /// Length of the input before `block`.
     offset: usize,
-    /// The searcher decodes the input and looks for NUL bytes itself, because of
-    /// an explicit encoding or a byte order mark.
+    /// The searcher looks for NUL bytes itself, and decodes the input or removes its
+    /// byte order mark, because of an explicit encoding or such a mark.
     transcode: bool,
     bom_sniffing: bool,
     detection: BinaryDetection,
-    fallback: Option<&'static encoding_rs::Encoding>,
-    /// The input has turned out to be in the fallback encoding.
-    decode: bool,
+    /// The fallback encoding if it is UTF-16, else `lines` decodes.
+    utf16: Option<&'static encoding_rs::Encoding>,
+    lines: Option<BlockDecoder>,
     text_mode: bool,
 }
 
@@ -1945,31 +2077,29 @@ impl<R: Read, W: Write> PipedInput<'_, R, W> {
         };
         if self.offset == 0 && self.bom_sniffing {
             self.transcode |= encoding_rs::Encoding::for_bom(block).is_some();
-        }
-        if self.transcode {
-            self.block.extend_from_slice(block);
-            return Ok(());
+            if has_utf16_bom(block) {
+                self.lines = None;
+            }
         }
 
-        // Only the start of the input decides whether it is in a legacy encoding
-        // or binary, as in a file. Binary lines further on count when they match.
+        // Only the start of the input decides whether it is binary, as in a file.
+        // Binary lines further on count when they match.
         let window = FALLBACK_PROBE_BYTES.saturating_sub(self.offset);
         let mut binary_tail = memchr::memchr(0, &tail[..tail.len().min(window.saturating_sub(block.len()))]);
-        if self.fallback.is_some_and(is_utf16_encoding) {
+        if let Some(encoding) = self.utf16.filter(|_| !self.transcode) {
             // A block may end within a character.
             self.block = self.blocks.read_rest().map_err(read_error)?;
             binary_tail = None;
-        } else {
-            self.block.extend_from_slice(block);
-        }
-        if let Some(encoding) = self.fallback {
-            let probe = &self.block[..self.block.len().min(window)];
-            let complete = probe.len() == self.block.len();
-            self.decode = self.decode || probe_needs_fallback(probe, complete, encoding, self.text_mode);
-            if self.decode {
+            if is_utf16_text(&self.block, self.utf16, self.text_mode) {
                 let (text, _) = encoding.decode_without_bom_handling(&self.block);
                 self.block = text.into_owned().into_bytes();
             }
+        } else {
+            let text = self.lines.as_mut().and_then(|lines| lines.decode_for_search(block));
+            self.block = text.map_or_else(|| block.to_vec(), String::into_bytes);
+        }
+        if self.transcode {
+            return Ok(());
         }
         if self.detection == BinaryDetection::none() {
             return Ok(());
@@ -2220,6 +2350,11 @@ pub(super) fn run_search_sync(
         None
     };
 
+    // Decodes text that is in the fallback encoding, or mixes it with UTF-8, before the search.
+    // UTF-16 cannot be split into lines, so the searcher does that one.
+    let lines = fallback_enc.and_then(|_| BlockDecoder::for_search(env, text_mode));
+    let utf16 = fallback_enc.filter(|encoding| is_utf16_encoding(encoding));
+
     // Keep original labels for --counts; plain patterns need no extra copies.
     let translated;
     let matcher_patterns = if basic_regexp && patterns.iter().any(|p| p.contains(BRE_OPERATORS) || p.contains('[')) {
@@ -2245,7 +2380,8 @@ pub(super) fn run_search_sync(
             no_ignore,
             text_mode,
             encoding_mode,
-            fallback_enc,
+            utf16,
+            lines.as_ref(),
             no_messages,
             max_depth,
             &globs,
@@ -2298,8 +2434,8 @@ pub(super) fn run_search_sync(
             transcode: explicit_grep_enc.is_some(),
             bom_sniffing,
             detection: bin_det.clone(),
-            fallback: fallback_enc,
-            decode: false,
+            utf16,
+            lines,
             text_mode,
         };
         let mut lines = String::new();
@@ -2406,7 +2542,7 @@ pub(super) fn run_search_sync(
         local_errs: Vec<String>,
         walk_searcher: grep_searcher::Searcher,
         explicit_searcher: Option<grep_searcher::Searcher>,
-        fallback_walk_searcher: Option<grep_searcher::Searcher>,
+        utf16_searcher: Option<grep_searcher::Searcher>,
     }
 
     let visit_outcome = WorkspaceWalk::visit_entries_parallel(
@@ -2445,27 +2581,23 @@ pub(super) fn run_search_sync(
             } else {
                 None
             };
-            let fallback_walk_searcher = if encoding_mode == EncodingMode::Auto {
-                fallback_enc.and_then(to_grep_encoding).map(|ge| {
-                    build_searcher(
-                        walk_bin_det,
-                        invert_match,
-                        before_ctx,
-                        after_ctx,
-                        max_count,
-                        Some(ge),
-                        false,
-                    )
-                })
-            } else {
-                None
-            };
+            let utf16_searcher = utf16.and_then(to_grep_encoding).map(|encoding| {
+                build_searcher(
+                    walk_bin_det,
+                    invert_match,
+                    before_ctx,
+                    after_ctx,
+                    max_count,
+                    Some(encoding),
+                    false,
+                )
+            });
             SearchWorkerState {
                 local: Vec::new(),
                 local_errs: Vec::new(),
                 walk_searcher,
                 explicit_searcher,
-                fallback_walk_searcher,
+                utf16_searcher,
             }
         },
         |ws, entry, preloaded| {
@@ -2490,7 +2622,7 @@ pub(super) fn run_search_sync(
                         || (!is_explicit && explicit_grep_enc.is_none() && fallback_enc.is_none())),
                 &matcher,
                 active_searcher,
-                ws.fallback_walk_searcher.as_mut(),
+                ws.utf16_searcher.as_mut(),
                 invert_match,
                 match_output,
                 quiet,
@@ -2502,7 +2634,8 @@ pub(super) fn run_search_sync(
                 line_nums,
                 text_mode,
                 encoding_mode,
-                fallback_enc,
+                utf16,
+                lines.as_ref(),
                 &found_any,
                 &stats.abort_flag,
             ) {
@@ -2581,7 +2714,8 @@ fn run_rg_counts(
     no_ignore: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
-    fallback_enc: Option<&'static encoding_rs::Encoding>,
+    utf16: Option<&'static encoding_rs::Encoding>,
+    lines: Option<&BlockDecoder>,
     no_messages: bool,
     max_depth: Option<usize>,
     globs: &[String],
@@ -2663,14 +2797,13 @@ fn run_rg_counts(
     if roots.is_empty() && has_stdin {
         if let Some(stdin) = stdin {
             let mut seen = vec![false; patterns.len()];
-            for_each_decoded_line(
-                stdin,
-                encoding_mode,
-                fallback_enc,
-                text_mode,
-                |line| count_line(line, &mut counts, &mut seen),
-            )
-            .map_err(|e| (2, format!("rg: {e}")))?;
+            DecodedInput::new(stdin, utf16, lines, text_mode)
+                .and_then(|input| {
+                    for_each_decoded_line(input, encoding_mode, utf16, text_mode, |line| {
+                        count_line(line, &mut counts, &mut seen)
+                    })
+                })
+                .map_err(|e| (2, format!("rg: {e}")))?;
         }
     } else if !roots.is_empty() {
         let walk_cfg = WalkConfig {
@@ -2713,7 +2846,7 @@ fn run_rg_counts(
                     Ok(SearchReadResult::Bytes(b))
                 } else if entry.watched
                     && (cfg!(windows)
-                        || (fallback_enc.is_none() && !matches!(encoding_mode, EncodingMode::Explicit(_))))
+                        || (lines.is_none() && utf16.is_none() && !matches!(encoding_mode, EncodingMode::Explicit(_))))
                 {
                     workspace_cache::global().read_or_probe_for_search(entry.abs_path, text_mode)
                 } else {
@@ -2721,11 +2854,12 @@ fn run_rg_counts(
                 };
                 let res = match bytes_res {
                     Ok(SearchReadResult::SkipBinary) => Ok(()),
-                    Ok(SearchReadResult::Bytes(bytes)) => {
+                    Ok(SearchReadResult::Bytes(raw)) => {
+                        let text = decode_file(&raw, lines);
                         for_each_decoded_slice_line(
-                            &bytes,
+                            text.as_ref().map_or(raw.as_slice(), |text| text.as_bytes()),
                             encoding_mode,
-                            fallback_enc,
+                            utf16,
                             text_mode,
                             |line| count_line(line, &mut ws.local, &mut ws.seen),
                         );
@@ -2733,9 +2867,9 @@ fn run_rg_counts(
                     }
                     Ok(SearchReadResult::StreamFromDisk) => File::open(entry.abs_path).and_then(|file| {
                         for_each_decoded_line(
-                            file,
+                            DecodedInput::new(file, utf16, lines, text_mode)?,
                             encoding_mode,
-                            fallback_enc,
+                            utf16,
                             text_mode,
                             |line| count_line(line, &mut ws.local, &mut ws.seen),
                         )
@@ -3709,5 +3843,140 @@ mod flat_listing_tests {
         assert_eq!(fd, (124, String::new(), String::new()));
         let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, None, &ctx).unwrap();
         assert_eq!(rg, (124, String::new(), String::new()));
+    }
+}
+
+#[cfg(test)]
+mod mixed_encoding_tests {
+    use super::*;
+
+    /// Hands out at most `1` bytes per read, like a pipe.
+    struct Pieces<'a>(&'a [u8], usize);
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(self.1);
+            self.0.read(&mut buf[..len])
+        }
+    }
+
+    fn run(argv: &[&str], cwd: &Path, input: Option<&mut dyn Read>, fallback: &str) -> String {
+        let mut out = Vec::new();
+        run_to(argv, cwd, input, fallback, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn run_to(argv: &[&str], cwd: &Path, input: Option<&mut dyn Read>, fallback: &str, out: &mut dyn Write) {
+        let ctx = ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        let args: Vec<String> = argv[1..].iter().map(|arg| arg.to_string()).collect();
+        let env = HashMap::from([("FASTSH_FALLBACK_ENCODING".into(), fallback.into())]);
+        let (has_stdin, is_rg) = (input.is_some(), argv[0] == "rg");
+        let (_, rest, err) =
+            run_search_sync(is_rg, &args, cwd, has_stdin, input, Some(&mut *out), Some(&env), &ctx).unwrap();
+        assert_eq!(err, "", "{argv:?}");
+        out.write_all(rest.as_bytes()).unwrap();
+    }
+
+    /// Lines with `@` are to be in GBK.
+    fn encode(text: &str) -> Vec<u8> {
+        text.split_inclusive('\n')
+            .flat_map(|line| match line.strip_prefix('@') {
+                Some(line) => encoding_rs::GBK.encode(line).0.into_owned(),
+                None => line.as_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_decodes_only_the_lines_that_are_not_utf8() {
+        let dir = std::env::temp_dir().join(format!("fastsh_mixed_search_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let utf8 = "构建模块 ok 12\nplain\n".repeat(3_000);
+        let french = "le café a été fermé\nplain\n".repeat(5_000); // Without proof up to 64 KiB.
+        let gbk = "@拒绝访问 ok\nplain\n".repeat(5_000);
+        for text in [
+            "构建完成 utf8\n@错误 gbk\n警告 target\n".to_string(),
+            "@错误 gbk\r\n警告: 构建完成\r\n\r\n@文件 target".to_string(),
+            "\u{FEFF}head\n@错误 target\n".to_string(),
+            format!("{utf8}@错误 target\n构建\n"),
+            format!("{french}@错误 target\nfermé\n"),
+            format!("{gbk}警告: 构建完成 target\n@错误\n"),
+        ] {
+            let start: String = text.chars().take(9).collect();
+            std::fs::write(dir.join("mixed"), encode(&text)).unwrap();
+            std::fs::write(dir.join("utf8"), text.replace('@', "")).unwrap();
+            let raw = std::fs::read(dir.join("mixed")).unwrap();
+            let decoded = std::fs::read(dir.join("utf8")).unwrap();
+            for argv in [
+                &["grep", "target"][..],
+                &["grep", "-n", "错误"],
+                &["grep", "-c", "构建"],
+                &["grep", "-n", "-C1", "target"],
+                &["grep", "-a", "-m2", "构建"],
+                &["rg", "-n", "."],
+                &["rg", "-n", "-o", "[a-z]+ .*"],
+                &["rg", "-v", "ok"],
+                &["rg", "--counts", "-e", "错误", "-e", "构建", "-e", "é"],
+            ] {
+                let in_file = |name| run(&[argv, &[name]].concat(), &dir, None, "gbk");
+                assert!(in_file("mixed") == in_file("utf8"), "{argv:?} in a file, {start}");
+                let want = run(argv, &dir, Some(&mut &decoded[..]), "none");
+                for size in [7, 1000, usize::MAX] {
+                    if size < 1000 && raw.len() > 1000 {
+                        continue;
+                    }
+                    let got = run(argv, &dir, Some(&mut Pieces(&raw, size)), "gbk");
+                    assert!(got == want, "{argv:?} piped by {size}, {start}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The form that a file takes when it comes from the workspace cache.
+    #[test]
+    fn cached_files_are_decoded_only_if_needed() {
+        let env = HashMap::from([("FASTSH_FALLBACK_ENCODING".into(), "gbk".into())]);
+        let lines = BlockDecoder::for_search(Some(&env), false);
+        let decode = |raw: &[u8]| decode_file(raw, lines.as_ref());
+        assert_eq!(decode(&encode("构建完成\n@错误\n")).as_deref(), Some("构建完成\n错误\n"));
+        assert_eq!(decode(&encode("@错误\n@拒绝访问\n")).as_deref(), Some("错误\n拒绝访问\n"));
+        assert_eq!(decode("构建完成\n".as_bytes()), None);
+        assert_eq!(decode(&[&b"\0"[..], &encode("@错误\n")].concat()), None);
+        assert_eq!(decode(b"\xFF\xFE\x22\x6F"), None);
+    }
+
+    #[test]
+    fn piped_mixed_text_is_printed_before_more_is_awaited() {
+        type Shared = std::rc::Rc<RefCell<Vec<u8>>>;
+        const LINES: [&str; 4] = ["错误 1\n", "构建完成 2\n", "拒绝 3\n", "警告: 目录 4\n"];
+        /// Lines in GBK and UTF-8 by turns. Each must be out before the next is read.
+        struct Input(Shared, usize);
+        impl Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(String::from_utf8_lossy(&self.0.borrow()), LINES[..self.1].concat());
+                let Some(line) = LINES.get(self.1) else { return Ok(0) };
+                self.1 += 1;
+                let bytes = if self.1 % 2 == 1 { encode(&format!("@{line}")) } else { line.as_bytes().to_vec() };
+                bytes.as_slice().read(buf)
+            }
+        }
+        struct Out(Shared);
+        impl Write for Out {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Shared::default();
+        let mut input = Input(out.clone(), 0);
+        run_to(&["grep", "."], Path::new("."), Some(&mut input), "gbk", &mut Out(out.clone()));
+        assert_eq!(String::from_utf8_lossy(&out.borrow()), LINES.concat());
     }
 }

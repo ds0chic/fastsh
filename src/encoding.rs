@@ -509,19 +509,36 @@ impl<'a> Iterator for Utf8Runs<'a> {
     }
 }
 
+/// The lines of `text` that are not plain ASCII, without searching for all the others.
+fn non_ascii_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let bytes = text.as_bytes();
+        let at = Encoding::ascii_valid_up_to(bytes);
+        if at == bytes.len() {
+            return None;
+        }
+        let start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |pos| pos + 1);
+        let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |pos| at + pos);
+        let line = &text[start..end];
+        text = &text[end..];
+        Some(line)
+    })
+}
+
 fn without_line_end(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// Whether text that is not valid UTF-8 as a whole holds lines that surely are, and
-/// so has to be decoded line by line. One such line decides for the whole text; a text
-/// without any is wholly in `fallback`, whatever single lines look like.
+/// so has to be decoded line by line. One such line or a byte order mark decides for the
+/// whole text; a text without any is wholly in `fallback`, whatever single lines look like.
 fn has_utf8_lines(bytes: &[u8], fallback: &'static Encoding) -> bool {
-    Utf8Runs(bytes).any(|run| match run {
-        Ok(text) => !text.is_ascii() && text.lines().any(|line| is_surely_utf8(line, fallback)),
-        Err(line) => is_cut_utf8(without_line_end(line)),
-    })
+    has_bom(bytes) == Some(3)
+        || Utf8Runs(bytes).any(|run| match run {
+            Ok(text) => non_ascii_lines(text).any(|line| is_surely_utf8(line, fallback)),
+            Err(line) => is_cut_utf8(without_line_end(line)),
+        })
 }
 
 /// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
@@ -776,19 +793,33 @@ enum OtherLines {
 ///
 /// The result is the same as decoding all blocks at once, except that a block cannot
 /// know what comes after it: valid UTF-8 without proof (see [`is_surely_utf8`]) follows
-/// what has been seen before it, and is UTF-8 if nothing has. The checks on the 64 KiB
+/// what has been seen before it, and is UTF-8 if nothing has. 64 KiB of such lines with
+/// nothing else before them are taken as proof. The checks on the 64 KiB
 /// after the first error end with the block.
+#[derive(Clone)]
 pub(crate) struct BlockDecoder {
     pref: FallbackPreference,
     fallback: Option<&'static Encoding>,
     /// Some line was surely UTF-8, so every valid line is.
     has_utf8: bool,
+    /// Bytes in lines with characters that may be UTF-8, before any that are not.
+    unproven: usize,
     /// Decided by the first line that is not valid UTF-8.
     other_lines: Option<OtherLines>,
     reported_error: bool,
+    /// NUL bytes do not make the input binary.
+    text_mode: bool,
 }
 
 impl BlockDecoder {
+    /// For `rg` and `grep` without `-E`. `None` if there is no fallback, or one that
+    /// cannot be decoded line by line.
+    pub(crate) fn for_search(env: Option<&HashMap<OsString, OsString>>, text_mode: bool) -> Option<Self> {
+        let decoder = Self::new(fallback_preference_from_env_map(env));
+        decoder.fallback.filter(|enc| !is_utf16_encoding(enc))?;
+        Some(Self { text_mode, ..decoder })
+    }
+
     pub(crate) fn new(pref: FallbackPreference) -> Self {
         let sys = match pref {
             FallbackPreference::Unset => system_console_encoding(),
@@ -802,8 +833,10 @@ impl BlockDecoder {
             pref,
             fallback: fallback_encoding_with_system(pref, sys),
             has_utf8: false,
+            unproven: 0,
             other_lines: None,
             reported_error: false,
+            text_mode: false,
         }
     }
 
@@ -816,18 +849,47 @@ impl BlockDecoder {
     }
 
     pub(crate) fn decode(&mut self, block: &[u8]) -> DecodedText {
-        match std::str::from_utf8(block) {
-            Ok(text) if self.has_utf8 || self.other_lines.is_none() => {
-                self.look_for_utf8(block);
-                DecodedText {
-                    text: text.to_string(),
-                    invalid_sequences: 0,
-                    is_binary: false,
-                }
-            }
-            Ok(_) => self.decode_from_error(block, block.len()),
-            Err(e) => self.decode_from_error(block, e.valid_up_to()),
+        match self.plain_text(block) {
+            Ok(text) => DecodedText {
+                text: text.to_string(),
+                invalid_sequences: 0,
+                is_binary: false,
+            },
+            Err(err_offset) => self.decode_from_error(block, err_offset),
         }
+    }
+
+    /// Decodes a block to be searched. `None` leaves it as it is, because it is UTF-8 or
+    /// nothing that can be decoded.
+    pub(crate) fn decode_for_search(&mut self, block: &[u8]) -> Option<String> {
+        let err_offset = self.plain_text(block).err()?;
+        let decoded = self.decode_from_error(block, err_offset);
+        match self.other_lines {
+            Some(OtherLines::Binary) => None,
+            Some(OtherLines::Lossy) if !self.has_utf8 => None,
+            _ => Some(decoded.text),
+        }
+    }
+
+    /// `block` if it is UTF-8, or else where to start decoding.
+    fn plain_text<'b>(&mut self, block: &'b [u8]) -> Result<&'b str, usize> {
+        // Several times as fast as the standard library if there is much but ASCII.
+        let valid_len = Encoding::utf8_valid_up_to(block);
+        if valid_len < block.len() || (self.other_lines.is_some() && !self.has_utf8) {
+            return Err(valid_len);
+        }
+        // SAFETY: it has just been checked.
+        let text = unsafe { std::str::from_utf8_unchecked(block) };
+        if let Some(enc) = self.fallback.filter(|_| !self.has_utf8) {
+            // Only valid lines for so long are proof as well, and save the slow search
+            // for a better one.
+            self.has_utf8 = has_bom(block) == Some(3)
+                || non_ascii_lines(text).any(|line| {
+                    self.unproven += line.len();
+                    self.unproven >= FALLBACK_PROBE_BYTES || is_surely_utf8(line, enc)
+                });
+        }
+        Ok(text)
     }
 
     fn look_for_utf8(&mut self, block: &[u8]) {
@@ -837,7 +899,7 @@ impl BlockDecoder {
 
     /// Decodes a block that is not valid UTF-8 from `err_offset` on, or that follows one.
     fn decode_from_error(&mut self, block: &[u8], err_offset: usize) -> DecodedText {
-        if self.other_lines.is_none() && has_nul_near(block, err_offset) {
+        if self.other_lines.is_none() && !self.text_mode && has_nul_near(block, err_offset) {
             self.other_lines = Some(OtherLines::Binary);
         }
         let is_binary = self.other_lines == Some(OtherLines::Binary);
@@ -851,7 +913,7 @@ impl BlockDecoder {
         let other_lines = *self.other_lines.get_or_insert_with(|| {
             let window = error_window(block, err_offset);
             let complete = err_offset + window.len() == block.len();
-            if guessed && !self.has_utf8 && !probe_needs_fallback(window, complete, enc, false) {
+            if guessed && !self.has_utf8 && !probe_needs_fallback(window, complete, enc, self.text_mode) {
                 OtherLines::Lossy
             } else {
                 OtherLines::Fallback
@@ -1059,7 +1121,7 @@ pub(crate) fn probe_needs_fallback(
     }
 }
 
-fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match reader.read(&mut buf[total..]) {
@@ -1070,24 +1132,6 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(total)
-}
-
-/// Probes the first `FALLBACK_PROBE_BYTES` of `path` to decide whether fallback transcoding applies.
-pub(crate) fn file_needs_fallback(
-    path: &Path,
-    fallback: &'static Encoding,
-    text_mode: bool,
-) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let mut buf = vec![0u8; FALLBACK_PROBE_BYTES + 1];
-    let Ok(n) = read_up_to(&mut file, &mut buf) else {
-        return false;
-    };
-    let complete = n <= FALLBACK_PROBE_BYTES;
-    let probe = &buf[..n.min(FALLBACK_PROBE_BYTES)];
-    probe_needs_fallback(probe, complete, fallback, text_mode)
 }
 
 struct LinePlan {
@@ -3080,6 +3124,15 @@ mod tests {
         let mut decoder = new();
         assert_eq!(decoder.decode(&encoded("目录\n", gbk)).text, "Ŀ¼\n");
         assert_eq!(decoder.decode(&encoded("拒绝访问\n目录\n", gbk)).text, "拒绝访问\n目录\n");
+
+        // "é" is valid GBK, but so much of it is UTF-8.
+        let mut decoder = new();
+        assert_eq!(decoder.decode("fermé\n".as_bytes()).text, "fermé\n");
+        assert_eq!(decoder.decode(&encoded("拒绝访问\n目录\n", gbk)).text, "拒绝访问\n目录\n");
+        let mut decoder = new();
+        assert_eq!(decoder.decode("fermé\n".repeat(20_000).as_bytes()).text, "fermé\n".repeat(20_000));
+        let late = ["fermé\n".as_bytes(), &encoded("拒绝访问\n", gbk)].concat();
+        assert_eq!(decoder.decode(&late).text, "fermé\n拒绝访问\n");
 
         let explicit = |enc| BlockDecoder::new(FallbackPreference::Explicit(enc));
         assert!(explicit(UTF_16LE).needs_whole_input(b"a\n"));
