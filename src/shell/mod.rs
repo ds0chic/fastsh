@@ -4930,6 +4930,19 @@ mod tests {
         assert!(result.1.contains("piped input exceeds"), "{}", result.1);
     }
 
+    /// `env` and `time` collect the output, so nothing else ends an endless producer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapped_filters_fail_on_input_beyond_the_limit() {
+        let line = "x".repeat(64_000);
+        for filter in ["env A=1 grep x", "time sed -n /z/p"] {
+            let cmd = format!("/usr/bin/yes {line} | {filter} | wc -c");
+            let out = run_command(&cmd, None, Some(60_000)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.trim()), (0, "0"), "{filter}");
+            assert!(out.stderr.contains("piped input exceeds"), "{filter}: {}", out.stderr);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn merged_output_keeps_write_order_and_a_child_may_ignore_sigpipe() {

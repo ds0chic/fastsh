@@ -32,7 +32,7 @@ use crate::builtins_text::{
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
 use crate::capture::{
-    CappedWriter, ForwardSink, TruncatedStreams, FORWARD_HOLD, MAX_PIPE_CAPTURE_BYTES,
+    CappedWriter, ForwardSink, LimitedInput, TruncatedStreams, FORWARD_HOLD, MAX_PIPE_CAPTURE_BYTES,
 };
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
@@ -384,7 +384,7 @@ fn d_search(
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
     let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
-    let mut stdin = stdin.map(PipeReadAdapter);
+    let mut stdin = stdin.map(|st| LimitedInput::new(PipeReadAdapter(st)));
     match run_search_sync(
         is_rg,
         args,
@@ -509,7 +509,9 @@ fn d_sed(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    run_captured_direct(ctx, stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| {
+        run_sed_sync(args, cwd, ctx, &mut LimitedInput::new(st), out, err)
+    })
 }
 
 fn d_diff(
@@ -843,7 +845,9 @@ fn d_awk(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    run_captured_direct(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, env, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| {
+        run_awk_sync(args, cwd, env, ctx, &mut LimitedInput::new(st), out, err)
+    })
 }
 
 fn d_env(

@@ -33,6 +33,27 @@ pub(crate) fn check_piped_len(len: usize) -> io::Result<()> {
     check_len(len, MAX_PIPED_INPUT_BYTES)
 }
 
+/// Piped input under the same limit, for a filter whose output is collected as well.
+pub(crate) struct LimitedInput<R> {
+    reader: R,
+    read: usize,
+}
+
+impl<R: Read> LimitedInput<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self { reader, read: 0 }
+    }
+}
+
+impl<R: Read> Read for LimitedInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        self.read += read;
+        check_piped_len(self.read)?;
+        Ok(read)
+    }
+}
+
 /// Piped input in blocks of whole lines, each handed out as soon as it arrives.
 /// Only the last block can lack its newline.
 pub(crate) struct LineBlocks<R> {
