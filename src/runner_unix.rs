@@ -204,6 +204,14 @@ impl PipeSink {
         }
     }
 
+    /// Streams output that is due. True once a downstream reader has gone.
+    fn poll(&mut self) -> bool {
+        match self {
+            Self::Forward(sink) => sink.poll(),
+            Self::Capped(_) | Self::Stream(_) => false,
+        }
+    }
+
     fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Capped(writer) => writer.into_vec(),
@@ -588,6 +596,14 @@ impl ManagedChild {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
+            }
+            // Nobody reads this stream any more (`| head`). Close our end, so that the
+            // child gets SIGPIPE or EPIPE from its next write, as in any shell.
+            if stdout.poll() {
+                output = None;
+            }
+            if stderr.poll() {
+                error = None;
             }
             if (aborted || primary.is_some()) && output.is_none() && error.is_none() {
                 break;

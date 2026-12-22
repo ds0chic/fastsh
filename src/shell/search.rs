@@ -1922,6 +1922,39 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
     out
 }
 
+/// Appends input to `buf` until `wanted` complete lines satisfy `is_hit`.
+/// Returns whether it reached end of file instead.
+fn read_until_matches(
+    stdin: &mut impl Read,
+    buf: &mut Vec<u8>,
+    wanted: u64,
+    is_hit: impl Fn(&[u8]) -> bool,
+) -> std::io::Result<bool> {
+    let mut chunk = [0; 16 * 1024];
+    let mut line_start = 0;
+    let mut hits = 0;
+    loop {
+        let read = match stdin.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut scan_from = buf.len();
+        buf.extend_from_slice(&chunk[..read]);
+        crate::capture::check_piped_len(buf.len())?;
+        while let Some(at) = buf[scan_from..].iter().position(|&b| b == b'\n') {
+            let line_end = scan_from + at;
+            hits += u64::from(is_hit(&buf[line_start..line_end]));
+            if hits >= wanted {
+                return Ok(false);
+            }
+            line_start = line_end + 1;
+            scan_from = line_start;
+        }
+    }
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2129,11 +2162,6 @@ pub(super) fn run_search_sync(
 
     // Piped stdin search when no path arguments are given and stdin is connected
     if use_stdin {
-        let mut buf = Vec::new();
-        if let Some(stdin) = stdin {
-            crate::capture::read_piped_input(&mut PipeReadAdapter(stdin.clone()), &mut buf)
-                .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
-        }
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
@@ -2142,43 +2170,69 @@ pub(super) fn run_search_sync(
         } else {
             BinaryDetection::convert(b'\x00')
         };
-        let use_fb = encoding_mode == EncodingMode::Auto
-            && fallback_enc.is_some_and(|fb| {
-                probe_needs_fallback(
-                    &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
-                    buf.len() <= FALLBACK_PROBE_BYTES,
-                    fb,
-                    text_mode,
-                )
-            });
-        let searcher_enc = if use_fb {
-            fallback_enc.and_then(to_grep_encoding)
-        } else {
-            explicit_grep_enc
+        let search = |buf: &[u8]| {
+            let use_fb = encoding_mode == EncodingMode::Auto
+                && fallback_enc.is_some_and(|fb| {
+                    probe_needs_fallback(
+                        &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
+                        buf.len() <= FALLBACK_PROBE_BYTES,
+                        fb,
+                        text_mode,
+                    )
+                });
+            let searcher_enc = if use_fb {
+                fallback_enc.and_then(to_grep_encoding)
+            } else {
+                explicit_grep_enc.clone()
+            };
+            let mut searcher = build_searcher(
+                bin_det.clone(),
+                invert_match,
+                before_ctx,
+                after_ctx,
+                max_count,
+                searcher_enc,
+                if use_fb { false } else { bom_sniffing },
+            );
+            search_slice_matches(
+                &mut searcher,
+                &matcher,
+                buf,
+                invert_match,
+                match_output,
+                quiet,
+                count_only,
+                files_with_matches,
+                line_nums,
+                None,
+                max_columns,
+            )
+            .map_err(|e| (2, format!("{cmd_name}: {e}")))
         };
-        let mut searcher = build_searcher(
-            bin_det,
-            invert_match,
-            before_ctx,
-            after_ctx,
-            max_count,
-            searcher_enc,
-            if use_fb { false } else { bom_sniffing },
-        );
-        let (match_count, mut out, binary_offset) = search_slice_matches(
-            &mut searcher,
-            &matcher,
-            &buf,
-            invert_match,
-            match_output,
-            quiet,
-            count_only,
-            files_with_matches,
-            line_nums,
-            None,
-            max_columns,
-        )
-        .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+        let mut buf = Vec::new();
+        let mut stdin = stdin.map(|s| PipeReadAdapter(s.clone()));
+        // `-q`, `-l` and `-m N` need no more input after the last wanted match.
+        // Waiting for end of file would hang on `tail -f log | grep -m1 ready`.
+        let wanted = if quiet || files_with_matches { Some(1) } else { max_count };
+        let mut wanted = wanted.filter(|&n| n > 0 && after_ctx == 0);
+        let (match_count, mut out, binary_offset) = loop {
+            let at_eof = match &mut stdin {
+                None => true,
+                Some(stdin) => match wanted {
+                    Some(n) => read_until_matches(stdin, &mut buf, n, |line| {
+                        matcher.is_match(line).unwrap_or(false) != invert_match
+                    }),
+                    None => crate::capture::read_piped_input(stdin, &mut buf).map(|_| true),
+                }
+                .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?,
+            };
+            let found = search(&buf)?;
+            if at_eof || wanted.is_some_and(|n| found.0 >= n) {
+                break found;
+            }
+            // The scan saw raw bytes; decoding them gave fewer matches.
+            wanted = None;
+        };
         if quiet {
             return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
         }

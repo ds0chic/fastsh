@@ -31,7 +31,9 @@ use crate::builtins_text::{
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
-use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
+use crate::capture::{
+    CappedWriter, ForwardSink, TruncatedStreams, FORWARD_HOLD, MAX_PIPE_CAPTURE_BYTES,
+};
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
@@ -4587,16 +4589,16 @@ impl ExternalWinCommand {
             let stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
-                let forward = |out: ShellPipeWriter| {
+                let forward = |out: ShellPipeWriter, hold: Duration| {
                     let ctx = ctx.clone();
-                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
+                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, hold, PipeWriteAdapter(out), move || {
                         ctx.abort_before_start(None, deadline)
                     })
                 };
                 // A diagnostic may itself be redirected to a stalled pipe.
                 let report = |msg: &str| {
                     if !ctx.stats.abort_flag.load(Ordering::Acquire) {
-                        let mut sink = forward(stderr.clone());
+                        let mut sink = forward(stderr.clone(), FORWARD_HOLD);
                         sink.push(msg.as_bytes());
                         sink.push(b"\n");
                         let _ = sink.finish();
@@ -4612,8 +4614,11 @@ impl ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout));
-                let mut err_sink = runner_win::PipeSink::Forward(forward(stderr.clone()));
+                // With `2>&1` both sinks share one pipe. Let the first stdout through
+                // before the first stderr, as for a command that exits at once.
+                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout, FORWARD_HOLD));
+                let mut err_sink =
+                    runner_win::PipeSink::Forward(forward(stderr.clone(), FORWARD_HOLD * 2));
                 let res = runner_win::run_external_into(
                     &exe,
                     &args,

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -24,13 +24,23 @@ fn read_input_with_limit(
     limit: usize,
 ) -> io::Result<usize> {
     let read = reader.take(limit as u64 + 1).read_to_end(buf)?;
-    if read > limit {
+    check_len(read, limit)?;
+    Ok(read)
+}
+
+/// The same limit, for a caller that reads piped input piece by piece.
+pub(crate) fn check_piped_len(len: usize) -> io::Result<()> {
+    check_len(len, MAX_PIPED_INPUT_BYTES)
+}
+
+fn check_len(len: usize, limit: usize) -> io::Result<()> {
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             format!("piped input exceeds {limit} bytes; write it to a file or filter it first"),
         ));
     }
-    Ok(read)
+    Ok(())
 }
 
 /// Loss observed at any capture boundary during a command. Never insert
@@ -128,6 +138,9 @@ const FORWARD_QUEUE_CHUNKS: usize = 64;
 // each. Multiple batches or longer pipelines may need more: fail explicitly
 // instead of queuing behind a writer that needs this very output drained.
 static FORWARD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+// Streams of a child that is still running hold a slot for its whole life. They
+// have their own budget, so that they can never starve the final writes above.
+static STREAM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 // Keep two stream pairs warm, not the peak batch thread count.
 const MAX_IDLE_WRITERS: usize = 4;
 const FORWARD_POLL: Duration = Duration::from_millis(5);
@@ -165,17 +178,17 @@ fn submit_forward(mut job: ForwardJob) -> io::Result<()> {
 struct ForwardWriter {
     abandoned: Arc<AtomicBool>,
     done: Receiver<io::Result<()>>,
+    /// The writer's outcome, once `reader_gone` has seen it.
+    result: Option<io::Result<()>>,
 }
 
 impl ForwardWriter {
     fn start(
+        slot: tokio::sync::SemaphorePermit<'static>,
         mut out: Box<dyn Write + Send>,
         head: Vec<u8>,
         tail: Option<Receiver<Vec<u8>>>,
     ) -> io::Result<Self> {
-        let slot = FORWARD_SLOTS
-            .try_acquire()
-            .map_err(|_| io::Error::other("too many pending pipe writes"))?;
         let abandoned = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&abandoned);
         let (send, done) = sync_channel(1);
@@ -203,10 +216,20 @@ impl ForwardWriter {
             drop(slot);
             let _ = send.send(result);
         }))?;
-        Ok(Self { abandoned, done })
+        Ok(Self { abandoned, done, result: None })
     }
 
-    fn wait(self, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    fn reader_gone(&mut self) -> bool {
+        if self.result.is_none() {
+            self.result = self.done.try_recv().ok();
+        }
+        matches!(&self.result, Some(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+    }
+
+    fn wait(mut self, stop: &dyn Fn() -> bool) -> io::Result<()> {
+        if let Some(result) = self.result.take() {
+            return result;
+        }
         // Give ready output priority, including partial output on cancellation.
         // Poll the caller's existing stop condition, not a fresh drain timeout.
         loop {
@@ -230,17 +253,29 @@ impl Drop for ForwardWriter {
     }
 }
 
+fn final_slot() -> io::Result<tokio::sync::SemaphorePermit<'static>> {
+    FORWARD_SLOTS
+        .try_acquire()
+        .map_err(|_| io::Error::other("too many pending pipe writes"))
+}
+
 type ForwardStream = (SyncSender<Vec<u8>>, io::Result<ForwardWriter>);
+
+/// How long a running child's output is held before it is streamed.
+pub(crate) const FORWARD_HOLD: Duration = Duration::from_millis(100);
 
 /// Lossless hand-off of one child stream to the next pipe or redirect.
 ///
-/// Output up to `cap` is held until the child exits, so cache invalidation and
-/// stdout-before-stderr ordering stay unchanged. Larger output is streamed by a
-/// writer thread, keeping memory bounded without dropping bytes.
+/// Output is held for a moment, so that a quick command still delivers all of
+/// stdout before stderr in one write. After `hold`, or beyond `cap`, a writer
+/// thread streams it: `ping host | head -3` must not wait for the child to exit,
+/// and memory stays bounded without dropping bytes. End of file still arrives
+/// only from `finish`, after the caller has invalidated its caches.
 pub(crate) struct ForwardSink {
     out: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
     cap: usize,
+    stream_at: Instant,
     stop: Box<dyn Fn() -> bool + Send>,
     stream: Option<ForwardStream>,
 }
@@ -250,6 +285,7 @@ impl ForwardSink {
     /// process driver cannot kill the child while it waits for the reader.
     pub(crate) fn new(
         cap: usize,
+        hold: Duration,
         out: impl Write + Send + 'static,
         stop: impl Fn() -> bool + Send + 'static,
     ) -> Self {
@@ -257,9 +293,40 @@ impl ForwardSink {
             out: Some(Box::new(out)),
             buf: Vec::new(),
             cap,
+            stream_at: Instant::now() + hold,
             stop: Box::new(stop),
             stream: None,
         }
+    }
+
+    fn start_stream(&mut self, slot: io::Result<tokio::sync::SemaphorePermit<'static>>) {
+        let Some(out) = self.out.take() else { return };
+        let head = std::mem::take(&mut self.buf);
+        let (tx, rx) = sync_channel::<Vec<u8>>(FORWARD_QUEUE_CHUNKS);
+        let writer = slot.and_then(|slot| ForwardWriter::start(slot, out, head, Some(rx)));
+        self.stream = Some((tx, writer));
+    }
+
+    /// Streams held output that is due, and reports whether the reader has
+    /// closed its end (`| head`). The process driver calls this regularly, also
+    /// while the child is quiet.
+    pub(crate) fn poll(&mut self) -> bool {
+        if self.stream.is_none() && !self.buf.is_empty() && Instant::now() >= self.stream_at {
+            // Without a free slot, keep holding: the output is late, not lost.
+            if let Ok(slot) = STREAM_SLOTS.try_acquire() {
+                self.start_stream(Ok(slot));
+            }
+        }
+        match &mut self.stream {
+            Some((_, Ok(writer))) => writer.reader_gone(),
+            _ => false,
+        }
+    }
+
+    /// Whether `poll` has something to do before more output arrives.
+    #[cfg(windows)]
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.stream.is_some() || !self.buf.is_empty()
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
@@ -267,22 +334,18 @@ impl ForwardSink {
             self.buf.extend_from_slice(chunk);
             return;
         }
-        let (tx, writer) = self.stream.get_or_insert_with(|| {
-            let out = self.out.take().expect("forward target");
-            let head = std::mem::take(&mut self.buf);
-            let (tx, rx) = sync_channel::<Vec<u8>>(FORWARD_QUEUE_CHUNKS);
-            let writer = ForwardWriter::start(out, head, Some(rx));
-            (tx, writer)
-        });
-        let Ok(writer) = writer else { return };
+        if self.stream.is_none() {
+            self.start_stream(final_slot());
+        }
+        let Some((tx, Ok(writer))) = &mut self.stream else { return };
         if writer.abandoned.load(Ordering::Acquire) {
             return;
         }
         let mut pending = chunk.to_vec();
         loop {
             match tx.try_send(pending) {
-                // Disconnected: the writer failed and `finish` reports why. Keep
-                // consuming so the child can still run to completion.
+                // Disconnected: the writer failed. `poll` tells the driver when the
+                // reader has gone; `finish` reports any other error.
                 Ok(()) | Err(TrySendError::Disconnected(_)) => return,
                 Err(TrySendError::Full(chunk)) => {
                     if (self.stop)() {
@@ -303,7 +366,9 @@ impl ForwardSink {
                 drop(tx);
                 writer?
             }
-            (None, Some(out)) if !self.buf.is_empty() => ForwardWriter::start(out, self.buf, None)?,
+            (None, Some(out)) if !self.buf.is_empty() => {
+                ForwardWriter::start(final_slot()?, out, self.buf, None)?
+            }
             _ => return Ok(()),
         };
         match writer.wait(&self.stop) {
@@ -316,6 +381,37 @@ impl ForwardSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Never elapses, so that only the cap or `finish` starts a write.
+    const HOLD: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn forward_sink_streams_held_output_and_reports_a_closed_reader() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut held = ForwardSink::new(1024, HOLD, writer.try_clone().unwrap(), || false);
+        held.push(b"held");
+        assert!(!held.poll());
+        assert!(held.stream.is_none());
+
+        let mut sink = ForwardSink::new(1024, Duration::ZERO, writer, || false);
+        assert!(!sink.poll());
+        assert!(sink.stream.is_none(), "nothing to stream yet");
+        sink.push(b"line\n");
+        assert!(!sink.poll());
+        let mut line = [0; 5];
+        reader.read_exact(&mut line).unwrap(); // Arrives before `finish`.
+        assert_eq!(&line, b"line\n");
+
+        drop(reader);
+        sink.push(b"more\n");
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !sink.poll() {
+            assert!(Instant::now() < limit, "closed reader not noticed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        sink.push(b"dropped\n");
+        sink.finish().unwrap();
+    }
 
     #[test]
     fn piped_input_over_the_limit_is_an_error_not_a_prefix() {
@@ -341,7 +437,7 @@ mod tests {
                 reader.read_to_end(&mut got).unwrap();
                 got
             });
-            let mut sink = ForwardSink::new(8, writer, || false);
+            let mut sink = ForwardSink::new(8, HOLD, writer, || false);
             for chunk in data.chunks(3) {
                 sink.push(chunk);
             }
@@ -366,7 +462,7 @@ mod tests {
                 (io::ErrorKind::BrokenPipe, true),
                 (io::ErrorKind::StorageFull, false),
             ] {
-                let mut sink = ForwardSink::new(cap, Failing(kind), || false);
+                let mut sink = ForwardSink::new(cap, HOLD, Failing(kind), || false);
                 for _ in 0..200 {
                     sink.push(b"data");
                 }
@@ -378,7 +474,7 @@ mod tests {
     #[test]
     fn forward_sink_push_returns_on_stop_while_the_reader_is_stalled() {
         let (reader, writer) = io::pipe().unwrap();
-        let mut sink = ForwardSink::new(0, writer, || true);
+        let mut sink = ForwardSink::new(0, HOLD, writer, || true);
         for _ in 0..FORWARD_QUEUE_CHUNKS * 4 {
             sink.push(&[b'x'; 16 * 1024]);
         }
@@ -426,7 +522,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let stop = Arc::clone(&cancel);
             let writer = Paused { entered, resume, closed, writes: 0 };
-            let mut sink = ForwardSink::new(cap, writer, move || stop.load(Ordering::Acquire));
+            let mut sink = ForwardSink::new(cap, HOLD, writer, move || stop.load(Ordering::Acquire));
             sink.push(b"first");
             sink.push(b"second");
             let caller = thread::spawn(move || sent.send(sink.finish()).unwrap());

@@ -4564,6 +4564,54 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Each producer would run far beyond the limit unless its output streams and
+    /// a closed reader stops it.
+    #[tokio::test]
+    async fn early_exiting_readers_end_the_pipeline() {
+        #[cfg(unix)]
+        let cases = [
+            ("/usr/bin/yes | head -1", "y\n"),
+            ("/usr/bin/yes | grep -m2 y", "y\ny\n"),
+            ("/usr/bin/yes no | rg -v -m1 y", "no\n"),
+            ("/usr/bin/yes | cat | head -1", "y\n"),
+            ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | head -3", "t\nt\nt\n"),
+            ("/bin/sh -c 'while :; do echo t; sleep 0.05; done' | grep -q t && echo ok", "ok\n"),
+            ("/bin/sh -c 'while :; do echo e >&2; sleep 0.05; done' 2>&1 | head -1", "e\n"),
+        ];
+        // cmd and ping ignore a failed write, so these also need the job to end.
+        #[cfg(windows)]
+        let cases = [
+            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | head -2"#, "t\r\nt\r\n"),
+            (r#"cmd /c "for /L %i in (1,0,2) do @echo t" | grep -q t && echo ok"#, "ok\n"),
+            ("ping -t 127.0.0.1 | head -4 | wc -l", "4\n"),
+        ];
+        for (cmd, expected) in cases {
+            let started = Instant::now();
+            let out = run_command(cmd, None, Some(30_000)).await.unwrap();
+            assert_eq!(out.stdout.replace("\r\n", "\n"), expected.replace("\r\n", "\n"), "{cmd}");
+            assert_eq!((out.exit_code, out.stderr.as_str()), (0, ""), "{cmd}");
+            assert!(started.elapsed() < Duration::from_secs(15), "{cmd}: {:?}", started.elapsed());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_keeps_short_output_order_and_lets_a_child_ignore_sigpipe() {
+        let quick = run_command("/bin/sh -c 'echo err >&2; echo out' 2>&1 | cat", None, None);
+        assert_eq!(quick.await.unwrap().stdout, "out\nerr\n");
+
+        let mark = std::env::temp_dir().join(format!("fastsh_sigpipe_{}", std::process::id()));
+        let _ = fs::remove_file(&mark);
+        let cmd = format!(
+            "/bin/sh -c 'trap \"\" PIPE; for i in 1 2 3 4 5 6; do echo $i; sleep 0.05; done 2>/dev/null; echo end > {}' | head -1",
+            mark.display()
+        );
+        let out = run_command(&cmd, None, Some(30_000)).await.unwrap();
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, "1\n"), "{}", out.stderr);
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "end\n");
+        fs::remove_file(&mark).unwrap();
+    }
+
     #[tokio::test]
     async fn after_any_cleanup_runs_when_the_producer_has_no_output() {
         let job = |id: Option<&str>, cmd: &str, after: &[&str], after_any: &[&str]| BatchJob {

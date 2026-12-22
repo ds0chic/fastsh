@@ -1081,7 +1081,10 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
         if !number_all && !number_nonblank && !squeeze_blank && lines_remaining.is_none() {
             if path_str == "-" {
                 if let Err(e) = io::copy(&mut *stdin, &mut *stdout) {
-                    let _ = stderr.write_line(&format!("cat: {e}"));
+                    // A reader that has seen enough (`| head`) is not worth a message.
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        let _ = stderr.write_line(&format!("cat: {e}"));
+                    }
                     exit_code = 1;
                 }
             } else {

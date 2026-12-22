@@ -1333,6 +1333,18 @@ impl PipeSink {
         }
     }
 
+    /// Streams output that is due. True once a downstream reader has gone.
+    fn poll(&mut self) -> bool {
+        match self {
+            Self::Forward(sink) => sink.poll(),
+            Self::Capped(_) | Self::Stream(_) => false,
+        }
+    }
+
+    fn needs_poll(&self) -> bool {
+        matches!(self, Self::Forward(sink) if sink.needs_poll())
+    }
+
     fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Capped(writer) => writer.into_vec(),
@@ -1399,6 +1411,8 @@ struct PipeReadSlot {
     buf: Box<[u8; 16 * 1024]>,
     pending: bool,
     eof: bool,
+    /// Downstream closed its end, so this handle closes as soon as no read is pending.
+    reader_gone: bool,
 }
 
 // Safe because `overlapped` is heap-allocated and only accessed while owned by a single thread.
@@ -1412,7 +1426,24 @@ impl PipeReadSlot {
             buf: Box::new([0u8; 16 * 1024]),
             pending: false,
             eof: false,
+            reader_gone: false,
         }
+    }
+
+    /// Closes our end, so that the child's next write fails instead of being
+    /// read and dropped. A pending read must complete before its buffer is free.
+    fn stop_reading(&mut self) {
+        self.reader_gone = true;
+        if self.pending {
+            self.cancel_io();
+        } else {
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        self.eof = true;
+        self.handle = OwnedHandle(null_mut());
     }
 
     fn issue_read(&mut self) -> bool {
@@ -1715,14 +1746,37 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        let mut broken_pipe_deadline: Option<Instant> = None;
         const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
         const ORPHAN_MAX_GRACE: Duration = Duration::from_secs(2);
+        // Windows has no SIGPIPE, and tools such as `ping -t` ignore a failed write.
+        // Give the child a moment to stop by itself, then report 128 + SIGPIPE.
+        const BROKEN_PIPE_GRACE: Duration = Duration::from_secs(1);
+        const BROKEN_PIPE_EXIT: u32 = 141;
+        const SINK_POLL: Duration = Duration::from_millis(50);
         let orphan_deadline = |exited_at: Instant| {
             let grace = (Instant::now() + ORPHAN_PIPE_GRACE).min(exited_at + ORPHAN_MAX_GRACE);
             deadline.map_or(grace, |dl| grace.min(dl))
         };
 
         loop {
+            for (slot, sink) in [
+                (&mut stdout_slot, &mut *stdout_sink),
+                (&mut stderr_slot, &mut *stderr_sink),
+            ] {
+                if sink.poll() && !slot.reader_gone && !slot.eof {
+                    slot.stop_reading();
+                    broken_pipe_deadline
+                        .get_or_insert_with(|| Instant::now() + BROKEN_PIPE_GRACE);
+                }
+            }
+            if primary_exit.is_none() && broken_pipe_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                broken_pipe_deadline = None;
+                unsafe {
+                    TerminateJobObject(self.job.raw(), BROKEN_PIPE_EXIT);
+                }
+            }
+
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
             if pipes_done && (job_zero || primary_exit.is_some()) {
                 if mode == ChildMode::OneShot && !job_zero && !reaped_done {
@@ -1774,7 +1828,10 @@ impl ManagedChild {
                 }
             }
 
-            let next_dl = [deadline, reap_deadline, zero_fallback_deadline]
+            let sink_poll = (stdout_sink.needs_poll() || stderr_sink.needs_poll())
+                .then(|| Instant::now() + SINK_POLL);
+            let broken_pipe = broken_pipe_deadline.filter(|_| primary_exit.is_none());
+            let next_dl = [deadline, reap_deadline, zero_fallback_deadline, broken_pipe, sink_poll]
                 .into_iter()
                 .flatten()
                 .min();
@@ -1944,7 +2001,7 @@ fn handle_pipe_packet(
         } else {
             let n = (bytes_transferred as usize).min(slot.buf.len());
             sink.push(&slot.buf[..n]);
-            if reissue {
+            if reissue && !slot.reader_gone {
                 if !slot.issue_read() {
                     hooks.notify_pipe_eof(is_stdout);
                 }
@@ -1960,6 +2017,9 @@ fn handle_pipe_packet(
         }
         slot.eof = true;
         hooks.notify_pipe_eof(is_stdout);
+    }
+    if slot.reader_gone {
+        slot.close();
     }
 }
 
