@@ -1513,6 +1513,52 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
     out
 }
 
+/// One word as a pattern for the `glob` crate: quoted text stands for itself,
+/// and bash's `[^a]` becomes `[!a]`, the only negation that the crate knows.
+fn glob_pattern(text_parts: &[EvalTextPart]) -> Result<String, String> {
+    let mut out = String::new();
+    // Where the members of an open bracket expression start in `out`.
+    let mut set: Option<usize> = None;
+    for part in text_parts {
+        let quoted = matches!(part, EvalTextPart::Quoted(_));
+        let text = part
+            .as_os()
+            .to_str()
+            .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
+        let mut prev = '\0';
+        for c in text.chars() {
+            match (c, set) {
+                ('[', None) if !quoted => {
+                    out.push(c);
+                    // Except in Windows paths, `\[` opens nothing.
+                    if cfg!(windows) || prev != '\\' {
+                        set = Some(out.len());
+                    }
+                }
+                ('?' | '*' | '[' | ']', None) if quoted => {
+                    out.push('[');
+                    out.push(c);
+                    out.push(']');
+                }
+                ('^' | '!', Some(start)) if !quoted && out.len() == start && out.ends_with('[') => {
+                    out.push('!');
+                    set = Some(start + 1);
+                }
+                // A quoted `!` or `]` is a member. No name has the NUL before it.
+                ('!', Some(start)) if out.len() == start => out.push_str("\0!"),
+                (']', Some(start)) if quoted => out.insert(start, c),
+                (']', Some(start)) if out.len() > start => {
+                    out.push(c);
+                    set = None;
+                }
+                _ => out.push(c),
+            }
+            prev = c;
+        }
+    }
+    Ok(out)
+}
+
 /// Glob-expands one unquoted word. The no-glob fast path stays inline; the
 /// directory walk (and the `--root` checks) run on the blocking pool so the
 /// LocalSet never touches the filesystem (AGENTS.md invariant #6).
@@ -1534,38 +1580,15 @@ async fn expand_unquoted_glob(
         return Ok(vec![text_parts_concat(text_parts)]);
     }
 
-    let mut current_text = String::new();
-    for part in text_parts {
-        match part {
-            EvalTextPart::Quoted(text) => {
-                let s = text
-                    .to_str()
-                    .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
-                for c in s.chars() {
-                    if matches!(c, '?' | '*' | '[' | ']') {
-                        current_text.push('[');
-                        current_text.push(c);
-                        current_text.push(']');
-                    } else {
-                        current_text.push(c);
-                    }
-                }
-            }
-            EvalTextPart::Text(text) => {
-                let s = text
-                    .to_str()
-                    .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
-                current_text.push_str(s);
-            }
-        }
-    }
+    let pattern_text = glob_pattern(&text_parts)?;
+    let literal = text_parts_concat(text_parts);
 
     let cwd = state.cwd().clone();
     let options = state.shell_options();
     let root = root.map(Path::to_path_buf);
     let budget = table.walk_budget.clone();
     tokio::task::spawn_blocking(move || {
-        glob_expand_blocking(current_text, &cwd, options, root.as_deref(), || {
+        glob_expand_blocking(pattern_text, literal, &cwd, options, root.as_deref(), || {
             budget.as_ref().is_some_and(|(ctx, deadline)| ctx.abort_before_start(None, *deadline))
         })
     })
@@ -1685,7 +1708,8 @@ fn rooted_glob(
 }
 
 fn glob_expand_blocking(
-    current_text: String,
+    mut pattern_text: String,
+    literal: OsString,
     cwd: &Path,
     options: ShellOptions,
     root: Option<&Path>,
@@ -1694,16 +1718,12 @@ fn glob_expand_blocking(
     if cancelled() {
         return Err("glob: cancelled".into());
     }
-    let is_abs = Path::new(&current_text).is_absolute();
-    let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
-        let mut res = current_text.clone();
-        while res.contains("**") {
-            res = res.replace("**", "*");
+    let is_abs = Path::new(&pattern_text).is_absolute();
+    if !options.contains(ShellOptions::GLOBSTAR) {
+        while pattern_text.contains("**") {
+            pattern_text = pattern_text.replace("**", "*");
         }
-        res
-    } else {
-        current_text.clone()
-    };
+    }
     let mut has_glob_seg = false;
     let mut all_glob_segs_dot = true;
     for seg in pattern_text.split(std::path::is_separator) {
@@ -1748,7 +1768,7 @@ fn glob_expand_blocking(
                 } else if options.contains(ShellOptions::NULLGLOB) {
                     Ok(Vec::new())
                 } else {
-                    Ok(vec![current_text.into()])
+                    Ok(vec![literal])
                 }
             } else if is_abs {
                 Ok(paths.into_iter().map(|p| p.into_os_string()).collect())
@@ -1775,7 +1795,7 @@ fn glob_expand_blocking(
             } else if options.contains(ShellOptions::NULLGLOB) {
                 Ok(Vec::new())
             } else {
-                Ok(vec![current_text.into()])
+                Ok(vec![literal])
             }
         }
     }
@@ -6617,10 +6637,10 @@ mod tests {
         }
         let root = canonicalize_clean(&path).unwrap();
         let set = glob_expand_blocking(
-            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || false,
+            "**/*.txt".into(), "".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || false,
         ).unwrap();
         let cancelled = glob_expand_blocking(
-            "**/*.txt".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || true,
+            "**/*.txt".into(), "".into(), &root, ShellOptions::GLOBSTAR, Some(&root), || true,
         );
         assert_eq!(cancelled.unwrap_err(), "glob: cancelled");
         assert!(set.contains(&OsString::from("one.txt")));

@@ -5447,6 +5447,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caret_negates_a_bracket_expression_like_an_exclamation_mark() {
+        let base = std::env::temp_dir().join(format!("fastsh-glob-caret-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for name in ["!e.go", "^x.go", "a.go", "b.go", "[^a]lit"] {
+            fs::write(base.join(name), name).unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for (cmd, want) in [
+            ("echo [!a]*.go", "!e.go ^x.go b.go"),
+            ("echo [^a]*.go", "!e.go ^x.go b.go"),
+            ("echo {[^a],x}*.go", "!e.go ^x.go b.go x*.go"),
+            ("echo [^a\"b\"]*.go", "!e.go ^x.go"),
+            ("echo [^^a]*.go", "!e.go b.go"),
+            ("echo $(echo [^a]*.go)", "!e.go ^x.go b.go"),
+            ("cat < [^a]e.go; cat < [^!^a]*.go", "!e.gob.go"),
+            // `^` stands for itself here.
+            ("echo [a^]*.go", "^x.go a.go"),
+            ("echo [\"^\"a]*.go", "^x.go a.go"),
+            ("echo [a[^b]*.go", "^x.go a.go b.go"),
+            ("echo \"[^a]\"* '['^a]*", "[^a]lit [^a]lit"),
+            ("echo [^!^ab]*.go \"[^a]\"", "[^!^ab]*.go [^a]"),
+        ] {
+            for root in [None, Some(base.as_path())] {
+                let r = run_command_with_root(cmd, Some(&cwd), None, root).await.unwrap();
+                if !r.stderr.contains("glob shell redirection is not allowed") {
+                    assert_eq!(r.stdout.trim(), want, "{cmd}: {}", r.stderr);
+                }
+            }
+        }
+        // Without a root Windows leaves these words to deno_task_shell.
+        for (cmd, want) in [
+            ("P='[^a]*.go'; echo $P", "!e.go ^x.go b.go"),
+            ("echo [\"!\"a]*.go", "!e.go a.go"),
+            ("echo \"[\"*.zz", "[*.zz"),
+        ] {
+            for root in [None, Some(base.as_path())] {
+                if cfg!(unix) || root.is_some() {
+                    let r = run_command_with_root(cmd, Some(&cwd), None, root).await.unwrap();
+                    assert_eq!(r.stdout.trim(), want, "{cmd}: {}", r.stderr);
+                }
+            }
+        }
+        let r = run_command("rm -f [^a]*.go", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(base.join("a.go").exists());
+        assert!(!base.join("b.go").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
         let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

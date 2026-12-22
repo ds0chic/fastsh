@@ -5723,7 +5723,8 @@ fn text_has_dot_glob(s: &str) -> bool {
 
 fn word_needs_bash_eval(w: &parser::Word) -> bool {
     w.parts().iter().any(|p| match p {
-        WordPart::Text(s) => text_has_dot_glob(s),
+        // Deno's matcher does not know `[^a]`.
+        WordPart::Text(s) => text_has_dot_glob(s) || s.contains("[^"),
         // Deno splits a home directory with spaces and expands `"a"~`.
         WordPart::Tilde => true,
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
