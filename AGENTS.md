@@ -49,6 +49,8 @@ cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
 
+On Linux with `gawk`, `python3 scripts/verify-gnu.py [binary]` compares built-in `sed`, `awk` and `grep` with GNU. Add a case to `scripts/gnu_cases.py` with every change to them, and delete the known difference that you fix.
+
 1. **Keep strictly 3 MCP tools** (`run`, `run_batch`, `session`) with **0** `anyOf`/`oneOf` and `_meta: {"anthropic/alwaysLoad": true}` (`mcp_schema_has_zero_anyof_and_keeps_three_tools` + CI live check).
 2. **Route all built-in paths through `--root`:** `ctx.resolve_path(..., PathAccess::Read | Write | Unlink)`. Note that `--root` / `FASTSH_ROOT` is a built-in FS fence + `cwd` guardrail (not an OS process/network sandbox for spawned external binaries), and `fetch` enforces `LoopbackOnly` (+ optional `FASTSH_SSRF_ALLOW_CIDRS`) on direct `fetch` vs `Strict` (blocking loopback + IMDS/RFC1918) on cross-origin redirects and `websearch --fetch`, using route-first proxy/WinINET resolution.
 3. **Invalidate `workspace_cache::global()`** on every file-mutating built-in.
