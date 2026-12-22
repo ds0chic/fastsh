@@ -1480,7 +1480,8 @@ fn expand_word_braces_depth(
 }
 
 fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
-    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    // In bash a carriage return is no separator.
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n') || (cfg!(windows) && c == '\r');
     let leading_ws = raw.chars().next().is_some_and(is_ws);
     let trailing_ws = raw.chars().next_back().is_some_and(is_ws);
     let fields: Vec<String> = raw

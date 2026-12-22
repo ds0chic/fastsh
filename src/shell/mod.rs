@@ -5498,6 +5498,16 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn carriage_return_separates_unquoted_fields_only_on_windows() {
+        let cmd = "V=\"$(printf 'a\\rb c\\r\\nd')\"; printf '[%s]' $V";
+        // With a root Windows also splits the value itself.
+        let root = canonicalize_clean(&std::env::temp_dir()).unwrap();
+        let r = run_command_with_root(cmd, None, None, Some(&root)).await.unwrap();
+        let want = if cfg!(windows) { "[a][b][c][d]" } else { "[a\rb][c\r][d]" };
+        assert_eq!(r.stdout, want, "{}", r.stderr);
+    }
+
     /// Source code in an unquoted variable must not search the whole disk, nor
     /// the same directory once for every line.
     #[cfg(unix)]
