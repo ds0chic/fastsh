@@ -56,6 +56,7 @@ use super::fs_ops::reader_gone;
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
+    is_valid_var_assign_prefix,
     literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
     preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
@@ -1715,8 +1716,8 @@ fn glob_expand_blocking(
         format!("{}/{}", glob::Pattern::escape(&cwd.to_string_lossy()), pattern_text)
     };
     let opts = glob::MatchOptions {
-        // Preserve the existing unrooted shell engine's matching contract.
-        case_sensitive: root.is_some() && cfg!(unix),
+        // As in bash, also on macOS where the filesystem itself ignores case.
+        case_sensitive: cfg!(unix),
         require_literal_separator: true,
         // `glob 0.3.4` drops all dotfiles whenever `require_literal_leading_dot` is true, even for
         // patterns that explicitly start with `.` (like `.*` or `.g*`). Disable it only when every
@@ -1738,7 +1739,7 @@ fn glob_expand_blocking(
         Ok(paths) => {
             if paths.is_empty() {
                 if options.contains(ShellOptions::FAILGLOB) {
-                    Err(format!("glob: no matches found '{pattern}'"))
+                    Err(format!("glob: no matches found '{pattern}' (run `shopt -u failglob` to pass unmatched glob patterns literally)"))
                 } else if options.contains(ShellOptions::NULLGLOB) {
                     Ok(Vec::new())
                 } else {
@@ -2472,7 +2473,8 @@ fn dirs_home_for_state(state: &ShellState) -> Option<OsString> {
             .or_else(|| state.get_var(OsStr::new("HOME")))
             .cloned()
     } else {
-        state.get_var(OsStr::new("HOME")).cloned()
+        let fallback = || std::env::home_dir().map(PathBuf::into_os_string);
+        state.get_var(OsStr::new("HOME")).cloned().or_else(fallback)
     }
 }
 
@@ -2976,6 +2978,12 @@ fn is_fetch_url_operand(prefix: &[OsString], word: &parser::Word) -> bool {
             .is_ok_and(|parsed| parsed.positionals().is_empty())
 }
 
+/// `export NAME=$value` is an assignment: no field splitting, no globbing.
+fn is_export_assignment(prefix: &[OsString], word: &parser::Word) -> bool {
+    prefix.first().is_some_and(|name| name.eq_ignore_ascii_case("export"))
+        && matches!(word.parts().first(), Some(WordPart::Text(s)) if is_valid_var_assign_prefix(s))
+}
+
 struct WordExecCommand {
     ctx: ExecCtx,
     deadline: Option<Instant>,
@@ -3018,13 +3026,12 @@ impl ShellCommand for WordExecCommand {
             let mut evaluated_args = Vec::new();
             let command_start = if allow_multiredir { 2 } else { 0 };
             for w in command.args {
-                let url_operand = ctx.root.is_some()
-                    && evaluated_args.get(command_start..).is_some_and(|prefix| {
-                        is_fetch_url_operand(prefix, &w)
-                    });
+                let prefix = evaluated_args.get(command_start..).unwrap_or_default();
+                let url_operand = ctx.root.is_some() && is_fetch_url_operand(prefix, &w);
+                let assignment = is_export_assignment(prefix, &w);
                 match eval_word_parts_bash(
                     w.into_parts(),
-                    false,
+                    assignment,
                     url_operand,
                     &mut eval_state,
                     &mut changes,
@@ -5581,8 +5588,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     if has_async {
         rewrite_top_level_exit(&mut list);
     }
-    // Under --root, unquoted `$VAR` / `$(...)` words go through WordExec so
-    // their glob expansion is root-checked (deno's own globbing is not).
+    // Under --root and on Unix, unquoted globs and `$VAR` / `$(...)` words go
+    // through WordExec: deno's own globbing is not root-checked and ignores case.
     rewrite_shell_words_into(&mut list, &rewrite_table, root_owned.is_some());
     rewrite_dynamic_commands(&mut list);
     if has_async {

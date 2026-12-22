@@ -5200,6 +5200,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unquoted_globs_match_case_only_on_unix() {
+        let base = std::env::temp_dir().join(format!("fastsh-glob-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("aD")).unwrap();
+        for name in ["a.go", "B.GO", "aD/B1.txt", "aD/b2.TXT", "aD/.x.Txt"] {
+            fs::write(base.join(name), name).unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        // Command, exact-case result, result when case is ignored.
+        for (cmd, exact, any) in [
+            ("echo *.go", "a.go", "B.GO a.go"),
+            ("echo {x,}*.go", "x*.go a.go", "x*.go B.GO a.go"),
+            ("echo [a-b].*", "a.go", "B.GO a.go"),
+            ("echo [!a].go", "[!a].go", "B.GO"),
+            ("echo A?go", "A?go", "a.go"),
+            ("echo $(printf '%s ' a*/B*.txt)", "aD/B1.txt", "aD/B1.txt aD/b2.TXT"),
+            ("shopt -s globstar; printf '%s ' **/b*", "aD/b2.TXT", "B.GO aD/B1.txt aD/b2.TXT"),
+            ("V='*.go'; echo $V", "a.go", "B.GO a.go"),
+            ("echo \"$(echo *.go)\"", "a.go", "B.GO a.go"),
+            ("(echo *.go) | cat", "a.go", "B.GO a.go"),
+            ("cat < A*.go || echo none", "none", "a.go"),
+            ("echo aD/.X*", "aD/.X*", "aD/.x.Txt"),
+            ("echo '*'.go", "*.go", "*.go"),
+        ] {
+            for root in [None, Some(base.as_path())] {
+                let r = run_command_with_root(cmd, Some(&cwd), None, root).await.unwrap();
+                if r.stderr.contains("glob shell redirection is not allowed") {
+                    continue;
+                }
+                let out = r.stdout.trim().replace('\\', "/");
+                assert_eq!(out, if cfg!(unix) { exact } else { any }, "{cmd}: {}", r.stderr);
+            }
+        }
+        let r = run_command("rm *.go", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(!base.join("a.go").exists());
+        assert_eq!(base.join("B.GO").exists(), cfg!(unix));
+
+        // The values of unquoted variables now take the same path.
+        #[cfg(unix)]
+        for (cmd, expected) in [
+            ("V=\"$(printf 'a b\\nc')\"; export A=$V; echo \"$A\"", "a b\nc\n"),
+            ("export A=aD/*; echo \"$A\"", "aD/*\n"),
+            ("shopt -s failglob; echo *.zz", ""),
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.stdout, expected, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stderr.contains("shopt -u failglob"), expected.is_empty(), "{cmd}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
         let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

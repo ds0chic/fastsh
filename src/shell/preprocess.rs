@@ -117,7 +117,7 @@ fn match_unc_start(bytes: &[u8], pos: usize, in_dq: bool) -> bool {
     )
 }
 
-fn is_valid_var_assign_prefix(raw: &str) -> bool {
+pub(super) fn is_valid_var_assign_prefix(raw: &str) -> bool {
     let Some((name, _)) = raw.split_once('=') else {
         return false;
     };
@@ -5783,14 +5783,15 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
     }
 }
 
-/// Rooted expansion uses the checked walker for both literal patterns and
-/// unquoted values that may expand to patterns.
-fn word_needs_bash_eval_for_root(w: &parser::Word, under_root: bool) -> bool {
+/// `deno_task_shell` never checks a glob against the root and always ignores
+/// case. Expand literal patterns and unquoted values that may expand to
+/// patterns ourselves under `--root` and, for bash's exact case, on Unix.
+fn word_needs_own_expansion(w: &parser::Word, under_root: bool) -> bool {
     word_needs_bash_eval(w)
-        || (under_root && w.parts().iter().any(|part| match part {
+        || ((under_root || cfg!(unix)) && w.parts().iter().any(|part| match part {
             WordPart::Variable(_) | WordPart::Command(_) => true,
             WordPart::Text(s) => s != "[" && s.contains(['*', '?', '[']),
-            WordPart::Brace(words) => words.iter().any(|word| word_needs_bash_eval_for_root(word, true)),
+            WordPart::Brace(words) => words.iter().any(|word| word_needs_own_expansion(word, under_root)),
             _ => false,
         }))
 }
@@ -5845,7 +5846,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
             let cmd_needs = simple
                 .args
                 .iter()
-                .any(|w| word_needs_bash_eval_for_root(w, under_root))
+                .any(|w| word_needs_own_expansion(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs;
             if cmd_needs {
