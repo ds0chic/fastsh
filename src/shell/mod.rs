@@ -5629,7 +5629,8 @@ mod tests {
         fs::create_dir_all(&empty_dir).unwrap();
         let cwd_empty = empty_dir.to_string_lossy().to_string();
         let r_empty_dot = run_command("rm -rf .*", Some(&cwd_empty), None).await.unwrap();
-        assert_eq!(r_empty_dot.exit_code, 0);
+        // Without a match the pattern stays, and Windows allows no `*` in a file name.
+        assert_eq!(r_empty_dot.exit_code, i32::from(cfg!(windows)), "{}", r_empty_dot.stderr);
         assert!(empty_dir.is_dir());
         assert!(base.join("keep").join("k.txt").is_file());
         let _ = cwd_root;
