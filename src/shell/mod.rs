@@ -4659,7 +4659,8 @@ mod tests {
             async move {
                 let out = run_command(&cmd, Some(&cwd), Some(30_000)).await.unwrap();
                 assert_eq!(out.stdout.replace("\r\n", "\n"), format!("{expected}OK\n"), "{cmd}: {}", out.stderr);
-                assert_eq!(fs::read_to_string(path).unwrap().trim(), "built", "{cmd}");
+                // The old bash on macOS repeats the failed echoes there first.
+                assert!(fs::read_to_string(path).unwrap().trim().ends_with("built"), "{cmd}");
             }
         });
         futures::future::join_all(runs).await;
