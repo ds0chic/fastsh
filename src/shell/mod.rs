@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use batch::run_batch;
 pub(crate) use batch::run_batch_borrowed;
 #[allow(unused_imports)]
-pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel, run_batch_with_root};
+pub use batch::run_batch_with_opts_cancel;
 pub(crate) use exec::{dispatch_subcommand, is_builtin_enabled, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
@@ -795,7 +795,7 @@ mod tests {
                 after_any: vec![],
             },
         ];
-        let out = run_batch_with_opts(jobs, Some(4), None, false).await;
+        let out = run_batch_with_opts_cancel(jobs, Some(4), None, false, None).await;
         assert_eq!(out.results[1].as_ref().unwrap().stdout.trim(), "got_payload_42");
         assert!(out.results[3]
             .as_ref()
@@ -1215,7 +1215,7 @@ mod tests {
             after: vec![],
             after_any: vec![],
         }];
-        let bad_out = run_batch_with_opts(bad_dag, None, None, false).await;
+        let bad_out = run_batch_with_opts_cancel(bad_dag, None, None, false, None).await;
         assert!(bad_out.results[0].is_err());
 
         let dup_dag = vec![
@@ -1236,7 +1236,7 @@ mod tests {
                 after_any: vec![],
             },
         ];
-        let dup_out = run_batch_with_opts(dup_dag, None, None, false).await;
+        let dup_out = run_batch_with_opts_cancel(dup_dag, None, None, false, None).await;
         assert!(dup_out.results[0].is_err());
 
         let fail_fast_dag = vec![
@@ -1257,7 +1257,7 @@ mod tests {
                 after_any: vec!["bad".into()],
             },
         ];
-        let ff_out = run_batch_with_opts(fail_fast_dag, Some(2), None, true).await;
+        let ff_out = run_batch_with_opts_cancel(fail_fast_dag, Some(2), None, true, None).await;
         assert_eq!(ff_out.results[1].as_ref().unwrap().stdout.trim(), "cleaned_up");
 
         let awk_multi = run_command(
@@ -1637,7 +1637,7 @@ mod tests {
                 after_any: vec![],
             },
         ];
-        let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
+        let batch_res = run_batch_with_opts_cancel(jobs, Some(2), Some(&base), false, None).await;
         let b_out = batch_res.results[1].as_ref().unwrap();
         assert_eq!(b_out.exit_code, 0, "stderr: {}", b_out.stderr);
         assert!(b_out.stdout.contains("tiny_payload"), "stdout: {}", b_out.stdout);
@@ -5470,7 +5470,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_fail_fast_after_any_and_file_dependency() {
-        let batch = run_batch_with_opts(
+        let batch = run_batch_with_opts_cancel(
             vec![
                 BatchJob {
                     id: Some("a".into()),
@@ -5512,6 +5512,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await;
         let res = batch.results;

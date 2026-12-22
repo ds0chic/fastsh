@@ -801,7 +801,7 @@ impl MetricsWriter {
         self.enqueue_to_path(metrics_path(), event)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -1012,11 +1012,6 @@ fn lock_handle(file: &File, exclusive: bool, timeout: Duration) -> bool {
             thread::sleep(sleep_dur);
             backoff_ms = (backoff_ms * 2).min(10);
         }
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (file, exclusive, timeout);
-        true
     }
 }
 

@@ -536,7 +536,6 @@ pub struct DirWatcher {
     pub(crate) reset_epoch: Arc<AtomicU64>,
     pub(crate) mutation_seq: Arc<AtomicU64>,
     /// Bumped by the watcher thread AFTER its invalidation batch has removed stale keys.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) settled_seq: Arc<AtomicU64>,
     stop_event: Option<Arc<OwnedHandle>>,
     thread_handle: Mutex<Option<thread::JoinHandle<()>>>,

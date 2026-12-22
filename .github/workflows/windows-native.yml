@@ -91,8 +91,6 @@ jobs:
           )
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
-          } elseif ($env:GITHUB_REF -eq 'refs/heads/release/fastsh-1.5.0') {
-            $argsList += @('-CheckTag', 'v1.5.0')
           } elseif ($env:GITHUB_REF -eq 'refs/heads/release/fastsh-1.5.6') {
             $argsList += @('-CheckTag', 'v1.5.6')
           }

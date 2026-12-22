@@ -214,8 +214,6 @@ def verify(binary, base):
     info = json.loads(binary.with_name("BUILD.json").read_text(encoding="utf-8"))
     version = cli("--version").strip()
     require(version == "fastsh " + info["version"], ("version mismatch", version, info))
-    if os.environ.get("GITHUB_REF") == "refs/heads/release/fastsh-1.5.0":
-        require(version == "fastsh 1.5.0", "wrong version for v1.5.0")
     require(info["sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest(), "binary digest")
     print(version)
     cmd = 'word=lower; WORD=upper; printf "%s %s" "$word" "$WORD" | /usr/bin/tr a-z A-Z; cat /dev/null'

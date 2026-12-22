@@ -2,7 +2,7 @@ name: Native Unix packages
 
 on:
   push:
-    branches: [main, port/fastsh-unix-next, release/fastsh-1.5.0]
+    branches: [main, port/fastsh-unix-next]
   pull_request:
   workflow_dispatch:
   workflow_call:

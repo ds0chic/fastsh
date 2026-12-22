@@ -1595,7 +1595,7 @@ fn client_for_hop(
 
 #[cfg(windows)]
 /// Validates a strict public URL (honoring live env + WinINET proxies & `FASTSH_SSRF_ALLOW_CIDRS`)
-/// and returns the matching `reqwest::Client`. Used by `websearch` providers and `fastsh update`.
+/// and returns the matching `reqwest::Client`. Used by `fastsh update`.
 pub(crate) async fn client_for_strict_url(
     url_str: &str,
     env: Option<&HashMap<OsString, OsString>>,

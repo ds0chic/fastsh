@@ -38,11 +38,6 @@ fn opened_file_identity(_file: &File, meta: &Metadata) -> Option<FileIdentity> {
     Some((meta.dev(), meta.ino()))
 }
 
-#[cfg(not(any(windows, unix)))]
-fn opened_file_identity(_file: &File, _meta: &Metadata) -> Option<FileIdentity> {
-    None
-}
-
 impl LedgerReader {
     pub fn new(path: PathBuf) -> Self {
         Self {

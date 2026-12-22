@@ -14,16 +14,7 @@ use super::{BatchJob, BatchOutput, CancelHandle, RunOutput};
 
 /// Runs N independent commands in parallel across CPU threads.
 pub async fn run_batch(jobs: Vec<BatchJob>, max_concurrency: Option<usize>) -> BatchOutput {
-    run_batch_with_root(jobs, max_concurrency, None).await
-}
-
-/// Runs N commands in parallel, optionally fenced inside canonical `root`.
-pub async fn run_batch_with_root(
-    jobs: Vec<BatchJob>,
-    max_concurrency: Option<usize>,
-    root: Option<&Path>,
-) -> BatchOutput {
-    run_batch_with_opts(jobs, max_concurrency, root, false).await
+    run_batch_with_opts_cancel(jobs, max_concurrency, None, false, None).await
 }
 
 struct JobDone {
@@ -248,16 +239,6 @@ fn validate_batch_dag(jobs: &[BatchJob]) -> Result<(), String> {
         return Err("dependency cycle detected in run_batch `after` graph".into());
     }
     Ok(())
-}
-
-/// Runs N commands in parallel or topological DAG order, with optional fail-fast cancellation.
-pub async fn run_batch_with_opts(
-    jobs: Vec<BatchJob>,
-    max_concurrency: Option<usize>,
-    root: Option<&Path>,
-    fail_fast: bool,
-) -> BatchOutput {
-    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None).await
 }
 
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation.

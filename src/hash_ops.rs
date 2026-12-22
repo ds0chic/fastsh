@@ -382,7 +382,6 @@ pub(crate) fn sha256_reader(reader: impl Read) -> io::Result<String> {
 }
 
 /// Computes lowercase hex SHA-256 of an in-memory byte slice using the native digest provider.
-#[allow(dead_code)]
 pub(crate) fn sha256_bytes(data: &[u8]) -> io::Result<String> {
     let alg = AlgHandle::open(HashAlgo::Sha256)?;
     let mut handle = HashHandle::create(&alg)?;

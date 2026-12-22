@@ -4793,7 +4793,6 @@ pub(super) struct AstWalkInfo {
     pub has_unpiped_fetch: bool,
     pub is_single_fetch: bool,
     pub sim_cwd: Option<PathBuf>,
-    pub subst_depth: usize,
     pub extra_env_upper: HashSet<String>,
     pub output_redirects: Vec<PathBuf>,
     pub has_dynamic_output_redirect: bool,
@@ -4983,14 +4982,7 @@ fn check_flat_glob_within_root(
     parts: &[WordPart],
     sim_cwd: Option<&Path>,
     root: &Path,
-    is_cmd_head: bool,
 ) -> Result<(), String> {
-    if is_cmd_head
-        && parts.len() == 1
-        && matches!(&parts[0], WordPart::Text(t) if t == "[" || t == "]")
-    {
-        return Ok(());
-    }
     if parts.len() == 1 && matches!(&parts[0], WordPart::Text(t) if t == "[" || t == "]") {
         return Ok(());
     }
@@ -5046,14 +5038,12 @@ fn check_flat_glob_within_root(
     let first_glob = pattern_text
         .find(['*', '?', '['])
         .unwrap_or(pattern_text.len());
-    let after_glob = &pattern_text[first_glob..];
     if pattern_text.split(std::path::is_separator).any(|seg| seg == "..") {
         return Err(
             "[blocked by --root: parent traversal inside glob is not allowed under --root]"
                 .to_string(),
         );
     }
-    let _ = after_glob;
 
     let static_prefix = &pattern_text[..first_glob];
     let lower_prefix = static_prefix.to_ascii_lowercase();
@@ -5094,11 +5084,10 @@ fn check_word_globs_within_root(
     word: &parser::Word,
     sim_cwd: Option<&Path>,
     root: &Path,
-    is_cmd_head: bool,
 ) -> Result<(), String> {
     let expanded = expand_word_parts_for_root_glob(word.parts())?;
     for parts in expanded {
-        check_flat_glob_within_root(&parts, sim_cwd, root, is_cmd_head)?;
+        check_flat_glob_within_root(&parts, sim_cwd, root)?;
     }
     Ok(())
 }
@@ -5179,7 +5168,7 @@ fn collect_sequence_inner(
             }
             info.has_builtin = true;
             if let Some(r) = root {
-                check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
+                check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r)?;
             }
             collect_word_subcommands(&ev.value, cwd, root, table, info)?;
         }
@@ -5438,24 +5427,13 @@ fn collect_command(
                     );
                 }
                 if let Some(r) = root {
-                    check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
+                    check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r)?;
                 }
                 collect_word_subcommands(&ev.value, cwd, root, table, info)?;
             }
-            let is_multiredir = simple
-                .args
-                .first()
-                .and_then(literal_word_text)
-                .as_deref()
-                == Some(MULTI_REDIR_INTERNAL);
-            for (idx, w) in simple.args.iter().enumerate() {
+            for w in &simple.args {
                 if let Some(r) = root {
-                    check_word_globs_within_root(
-                        w,
-                        info.sim_cwd.as_deref(),
-                        r,
-                        idx == 0 || (is_multiredir && idx == 2),
-                    )?;
+                    check_word_globs_within_root(w, info.sim_cwd.as_deref(), r)?;
                 }
                 collect_word_subcommands(w, cwd, root, table, info)?;
             }
@@ -5511,9 +5489,7 @@ fn collect_word_parts_subcommands(
         match part {
             WordPart::Command(sub) => {
                 let saved_cwd = info.sim_cwd.clone();
-                info.subst_depth += 1;
                 let res = collect_ast_commands_inner(sub, cwd, root, table, info, false);
-                info.subst_depth -= 1;
                 info.sim_cwd = saved_cwd;
                 res?;
             }

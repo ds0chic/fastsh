@@ -837,7 +837,6 @@ fn spawn_ui_watchdog_with_timings(
     })
 }
 
-#[allow(dead_code)]
 pub fn run_ui_server(
     port: u16,
     no_open: bool,

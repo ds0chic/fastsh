@@ -2,7 +2,6 @@ name: Release
 
 on:
   push:
-    branches: [release/fastsh-1.5.0]
     tags:
       - "v*"
       # These versions are staged as single releases with all six native artifacts.
