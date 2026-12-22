@@ -1801,10 +1801,11 @@ fn search_one_file(
 
 const BRE_OPERATORS: [char; 10] = ['(', ')', '{', '}', '+', '?', '|', '^', '$', '*'];
 
+/// Translates a POSIX basic regex (`grep`, `sed`) to Rust regex syntax.
 /// In basic grep a quantifier at a branch start or after an anchor is a
 /// literal, and can itself be repeated. Preserve Rust escapes; an inner
 /// opening bracket in a BRE class is literal except for POSIX subclasses.
-fn basic_regex_to_rust(pattern: &str) -> String {
+pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
     #[derive(PartialEq)]
     enum Prev {
         BranchStart,

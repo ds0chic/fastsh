@@ -227,6 +227,19 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     cmd_name: &str,
     stderr: &mut W,
 ) -> Result<Vec<String>, i32> {
+    read_text_lines(files, cwd, ctx, stdin, cmd_name, stderr, false)
+}
+
+/// Like [`read_text_inputs`]; `keep_cr` leaves the CR of a CRLF ending on its line.
+pub(super) fn read_text_lines<R: Read + ?Sized, W: Write + ?Sized>(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &mut R,
+    cmd_name: &str,
+    stderr: &mut W,
+    keep_cr: bool,
+) -> Result<Vec<String>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -262,8 +275,11 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
         };
         let decoded = crate::encoding::decode_bytes_smart(&data, ctx.fallback_preference(), true);
         ctx.record_lossy_replacements(decoded.invalid_sequences);
-        for line in decoded.text.lines() {
-            lines.push(line.to_string());
+        if keep_cr {
+            let text: &str = &decoded.text;
+            lines.extend(text.split_inclusive('\n').map(|l| l.strip_suffix('\n').unwrap_or(l).to_string()));
+        } else {
+            lines.extend(decoded.text.lines().map(str::to_string));
         }
     }
     Ok(lines)

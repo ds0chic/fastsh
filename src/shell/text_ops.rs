@@ -17,7 +17,8 @@ use super::fence::{
     check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
     ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs, FileStamp, PipeReadAdapter};
+use super::fs_ops::{arg_strings, read_text_inputs, read_text_lines, FileStamp, PipeReadAdapter};
+use super::search::basic_regex_to_rust;
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
 
 // ============================================================================
@@ -808,6 +809,8 @@ enum SedAddr {
     Single(SedEndpoint),
     LineRange(usize, Option<usize>),
     Span(SedEndpoint, SedEndpoint),
+    /// GNU `0,/re/`: active from the start, so line 1 may already end it.
+    FromStart(SedEndpoint),
 }
 
 impl SedAddr {
@@ -815,7 +818,18 @@ impl SedAddr {
         match self {
             Self::All => true,
             Self::Single(ep) => ep.matches(lnum, total_lines, line),
-            Self::LineRange(start, end) => lnum >= *start && end.map(|e| lnum <= e).unwrap_or(true),
+            // An end before the start still selects the start line.
+            Self::LineRange(start, end) => {
+                lnum == *start || (lnum > *start && end.is_none_or(|e| lnum <= e))
+            }
+            // `active` starts out false for every rule, so here it means "ended".
+            Self::FromStart(end_ep) => {
+                if *active {
+                    return false;
+                }
+                *active = end_ep.matches_end(lnum, total_lines, line);
+                true
+            }
             Self::Span(start_ep, end_ep) => {
                 if !*active {
                     if start_ep.matches(lnum, total_lines, line) {
@@ -844,7 +858,7 @@ enum SedAction {
     Quit,
     Sub {
         matcher: grep_regex::RegexMatcher,
-        repl: String,
+        repl: Vec<ReplPart>,
         global: bool,
         nth: Option<usize>,
         print_on_match: bool,
@@ -854,6 +868,15 @@ enum SedAction {
 struct SedRule {
     addr: SedAddr,
     action: SedAction,
+}
+
+/// Regex state shared by every `-e` script of one sed run.
+#[derive(Default)]
+struct SedRegexes {
+    extended: bool,
+    /// The regex an empty `//` refers to, in Rust syntax.
+    last: Option<String>,
+    names_cr: bool,
 }
 
 /// Shared POSIX bracket-expression (`[...]`, `[]...]`, `[^]...]`, `[:...:]`, `[....]`, `[=..=]`)
@@ -872,6 +895,14 @@ impl RegexClassState {
     #[inline]
     pub(crate) fn in_class(&self) -> bool {
         self.in_class
+    }
+
+    /// Records a backslash escape, whose two characters bypass `step`. Without
+    /// it, the `]` of `[\/]` would still count as a leading literal.
+    pub(crate) fn step_escape(&mut self) {
+        self.at_start = false;
+        self.after_caret = false;
+        self.posix_closing = false;
     }
 
     pub(crate) fn step(&mut self, ch: char, next: Option<char>) {
@@ -934,8 +965,7 @@ impl RegexClassState {
 
 fn parse_sed_regex_addr<'a>(
     s: &'a str,
-    extended: bool,
-    last_regex: &mut Option<String>,
+    regexes: &mut SedRegexes,
 ) -> Result<(grep_regex::RegexMatcher, &'a str), String> {
     let rest_after_slash = s
         .strip_prefix('/')
@@ -951,6 +981,7 @@ fn parse_sed_regex_addr<'a>(
                     pat.push('\\');
                 }
                 pat.push(next_ch);
+                class_state.step_escape();
             }
         } else if ch == '/' && !class_state.in_class() {
             end_idx = Some(idx + 1);
@@ -962,33 +993,17 @@ fn parse_sed_regex_addr<'a>(
         }
     }
     let end = end_idx.ok_or("sed: unterminated regex address")?;
-    let effective_pat = if pat.is_empty() {
-        last_regex
-            .clone()
-            .ok_or_else(|| "sed: no previous regular expression".to_string())?
-    } else {
-        let ere = if extended {
-            pat.clone()
-        } else {
-            bre_to_ere_parens(&pat)
-        };
-        *last_regex = Some(ere.clone());
-        ere
-    };
-    let matcher = RegexMatcherBuilder::new()
-        .build(&effective_pat)
-        .map_err(|e| format!("sed: invalid address regex '{effective_pat}': {e}"))?;
+    let matcher = regexes.build(&pat, false)?;
     Ok((matcher, rest_after_slash[end..].trim_start()))
 }
 
 fn parse_sed_endpoint<'a>(
     s: &'a str,
-    extended: bool,
-    last_regex: &mut Option<String>,
+    regexes: &mut SedRegexes,
 ) -> Result<Option<(SedEndpoint, &'a str)>, String> {
     let trimmed = s.trim_start();
     if trimmed.starts_with('/') {
-        let (m, rest) = parse_sed_regex_addr(trimmed, extended, last_regex)?;
+        let (m, rest) = parse_sed_regex_addr(trimmed, regexes)?;
         return Ok(Some((SedEndpoint::Regex(m), rest)));
     }
     if let Some(rest) = trimmed.strip_prefix('$') {
@@ -1006,28 +1021,34 @@ fn parse_sed_endpoint<'a>(
     Ok(None)
 }
 
+const SED_LINE_ZERO: &str = "sed: line address 0 is only valid as '0,/regex/'";
+
 fn parse_sed_addr_prefix<'a>(
     s: &'a str,
-    extended: bool,
-    last_regex: &mut Option<String>,
+    regexes: &mut SedRegexes,
 ) -> Result<(SedAddr, &'a str), String> {
     let trimmed = s.trim_start();
     if trimmed.is_empty() {
         return Err("empty sed command".to_string());
     }
-    let Some((first_ep, rest)) = parse_sed_endpoint(trimmed, extended, last_regex)? else {
+    let Some((first_ep, rest)) = parse_sed_endpoint(trimmed, regexes)? else {
         return Ok((SedAddr::All, trimmed));
     };
     if let Some(after_comma) = rest.strip_prefix(',') {
-        let Some((second_ep, rem)) = parse_sed_endpoint(after_comma, extended, last_regex)? else {
+        let Some((second_ep, rem)) = parse_sed_endpoint(after_comma, regexes)? else {
             return Err("sed: invalid range end".to_string());
         };
         let addr = match (first_ep, second_ep) {
+            (SedEndpoint::Line(0), end @ SedEndpoint::Regex(_)) => SedAddr::FromStart(end),
+            (SedEndpoint::Line(0), _) => return Err(SED_LINE_ZERO.to_string()),
             (SedEndpoint::Line(a), SedEndpoint::Line(b)) => SedAddr::LineRange(a, Some(b)),
             (SedEndpoint::Line(a), SedEndpoint::Last) => SedAddr::LineRange(a, None),
             (a, b) => SedAddr::Span(a, b),
         };
         return Ok((addr, rem));
+    }
+    if matches!(first_ep, SedEndpoint::Line(0)) {
+        return Err(SED_LINE_ZERO.to_string());
     }
     Ok((SedAddr::Single(first_ep), rest))
 }
@@ -1049,6 +1070,7 @@ fn parse_delimited_part(
                     out.push('\\');
                     out.push(next_ch);
                 }
+                class_state.step_escape();
             } else {
                 out.push('\\');
             }
@@ -1065,38 +1087,92 @@ fn parse_delimited_part(
     Err(format!("sed: unterminated '{delim}' delimiter"))
 }
 
-fn bre_to_ere_parens(pat: &str) -> String {
+/// Translates a POSIX extended regex (`sed -E`, `awk`) to Rust regex syntax.
+///
+/// Rust reads `[`, `&&` and `~~` inside a bracket expression as nested classes
+/// and set operations; POSIX has only literals there. With `literal_brace`, a
+/// `{` that does not open a valid interval is literal too, as in awk.
+pub(crate) fn ere_to_rust(pat: &str, literal_brace: bool) -> String {
     let mut out = String::with_capacity(pat.len());
-    let mut chars = pat.chars().peekable();
+    let mut chars = pat.chars();
     let mut class_state = RegexClassState::default();
+    let mut has_atom = false;
     while let Some(ch) = chars.next() {
+        let was_in_class = class_state.in_class();
         if ch == '\\' {
-            match chars.next() {
-                Some(esc @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) if !class_state.in_class() => {
-                    out.push(esc)
-                }
-                Some(next) => {
-                    out.push('\\');
-                    out.push(next);
-                }
-                None => out.push('\\'),
-            }
-        } else if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') && !class_state.in_class() {
-            out.push('\\');
             out.push(ch);
-        } else {
-            let next_ch = chars.peek().copied();
-            class_state.step(ch, next_ch);
-            out.push(ch);
+            out.extend(chars.next());
+            class_state.step_escape();
+            has_atom = true;
+            continue;
         }
+        let rest = chars.as_str();
+        let next = rest.chars().next();
+        let in_named_class = class_state.posix_inner.is_some();
+        class_state.step(ch, next);
+        if was_in_class {
+            if !in_named_class
+                && (matches!(ch, '&' | '~') || (ch == '[' && class_state.posix_inner.is_none()))
+            {
+                out.push('\\');
+            }
+        } else if literal_brace && ch == '{' && !(has_atom && opens_interval(rest)) {
+            out.push('\\');
+        }
+        has_atom = !matches!(ch, '(' | '|' | '^') || class_state.in_class();
+        out.push(ch);
     }
     out
 }
 
+/// Whether a regex names the carriage return, as in `s/\r$//`. The CR of a CRLF
+/// line ending is then part of the line instead of its terminator.
+fn regex_names_cr(rust_pat: &str) -> bool {
+    let mut chars = rust_pat.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || (ch == '\\' && chars.next() == Some('r')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the text after a `{` is an interval body such as `2}`, `2,}` or `2,5}`.
+fn opens_interval(rest: &str) -> bool {
+    let Some((body, _)) = rest.split_once('}') else {
+        return false;
+    };
+    let (min, max) = body.split_once(',').unwrap_or((body, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    !min.is_empty() && digits(min) && digits(max)
+}
+
+impl SedRegexes {
+    fn build(&mut self, pat: &str, ignore_case: bool) -> Result<grep_regex::RegexMatcher, String> {
+        let rust_pat = if pat.is_empty() {
+            self.last
+                .clone()
+                .ok_or_else(|| "sed: no previous regular expression".to_string())?
+        } else if self.extended {
+            ere_to_rust(pat, false)
+        } else {
+            basic_regex_to_rust(pat)
+        };
+        // Only an earlier `s///` can put a newline in the line; `.` matches it.
+        let matcher = RegexMatcherBuilder::new()
+            .case_insensitive(ignore_case)
+            .dot_matches_new_line(true)
+            .build(&rust_pat)
+            .map_err(|e| format!("sed: invalid regex '{pat}': {e}"))?;
+        self.names_cr |= regex_names_cr(&rust_pat);
+        self.last = Some(rust_pat);
+        Ok(matcher)
+    }
+}
+
 fn parse_sed_script(
     script: &str,
-    extended: bool,
-    last_regex: &mut Option<String>,
+    regexes: &mut SedRegexes,
 ) -> Result<Vec<SedRule>, String> {
     let mut rules = Vec::new();
     let mut rem = script.trim();
@@ -1105,7 +1181,7 @@ fn parse_sed_script(
         if rem.is_empty() {
             break;
         }
-        let (addr, cmd_rest) = parse_sed_addr_prefix(rem, extended, last_regex)?;
+        let (addr, cmd_rest) = parse_sed_addr_prefix(rem, regexes)?;
         let Some(first) = cmd_rest.chars().next() else {
             return Err("sed: missing command after address".to_string());
         };
@@ -1178,23 +1254,8 @@ fn parse_sed_script(
                     }
                     Some(n)
                 };
-                let regex_pat = if pat.is_empty() {
-                    last_regex
-                        .clone()
-                        .ok_or_else(|| "sed: no previous regular expression".to_string())?
-                } else {
-                    let ere = if extended {
-                        pat.clone()
-                    } else {
-                        bre_to_ere_parens(&pat)
-                    };
-                    *last_regex = Some(ere.clone());
-                    ere
-                };
-                let matcher = RegexMatcherBuilder::new()
-                    .case_insensitive(case_insensitive)
-                    .build(&regex_pat)
-                    .map_err(|e| format!("sed: invalid pattern '{regex_pat}': {e}"))?;
+                let matcher = regexes.build(&pat, case_insensitive)?;
+                let repl = parse_sed_replacement(&repl, matcher.capture_count())?;
                 rules.push(SedRule {
                     addr,
                     action: SedAction::Sub {
@@ -1213,41 +1274,166 @@ fn parse_sed_script(
     Ok(rules)
 }
 
-fn expand_sed_replacement(repl: &str, bytes: &[u8], caps: &impl Captures) -> String {
-    let mut out = String::with_capacity(repl.len());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseOp {
+    Upper,
+    Lower,
+    End,
+    UpperNext,
+    LowerNext,
+}
+
+/// One piece of a parsed `s///` replacement.
+enum ReplPart {
+    Text(String),
+    Group(usize),
+    Case(CaseOp),
+}
+
+/// Parses the replacement once, so that a bad reference or escape is an error
+/// before any input is read. An escape without a special meaning is the plain
+/// character, as in GNU sed. `group_count` includes group 0.
+fn parse_sed_replacement(repl: &str, group_count: usize) -> Result<Vec<ReplPart>, String> {
+    fn flush(text: &mut Vec<u8>, parts: &mut Vec<ReplPart>) -> Result<(), String> {
+        if !text.is_empty() {
+            // `\xHH` writes a raw byte; several may spell one UTF-8 character.
+            let text = String::from_utf8(std::mem::take(text)).map_err(|_| {
+                "sed: numeric escapes in the replacement are not valid UTF-8".to_string()
+            })?;
+            parts.push(ReplPart::Text(text));
+        }
+        Ok(())
+    }
+    let mut parts = Vec::new();
+    let mut text = Vec::new();
     let mut chars = repl.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '&' {
-            if let Some(m) = caps.get(0) {
-                out.push_str(&String::from_utf8_lossy(&bytes[m.start()..m.end()]));
-            }
-        } else if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('&') => out.push('&'),
-                Some('\\') => out.push('\\'),
-                Some(d) if d.is_ascii_digit() => {
-                    let idx = (d as u8 - b'0') as usize;
-                    if let Some(m) = caps.get(idx) {
-                        out.push_str(&String::from_utf8_lossy(&bytes[m.start()..m.end()]));
-                    }
-                }
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
+        let part = if ch == '&' {
+            ReplPart::Group(0)
+        } else if ch != '\\' {
+            text.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
         } else {
-            out.push(ch);
+            let Some(esc) = chars.next() else {
+                return Err("sed: replacement ends with an unfinished '\\'".to_string());
+            };
+            match esc {
+                '0'..='9' => {
+                    let idx = usize::from(esc as u8 - b'0');
+                    if idx >= group_count {
+                        return Err(format!("sed: invalid reference \\{idx} in the replacement"));
+                    }
+                    ReplPart::Group(idx)
+                }
+                'U' => ReplPart::Case(CaseOp::Upper),
+                'L' => ReplPart::Case(CaseOp::Lower),
+                'E' => ReplPart::Case(CaseOp::End),
+                'u' => ReplPart::Case(CaseOp::UpperNext),
+                'l' => ReplPart::Case(CaseOp::LowerNext),
+                _ => {
+                    let number = match esc {
+                        'x' => take_number(&mut chars, 16, 2),
+                        'o' => take_number(&mut chars, 8, 3),
+                        'd' => take_number(&mut chars, 10, 3),
+                        _ => None,
+                    };
+                    match (number, esc) {
+                        (Some(byte), _) => text.push(byte),
+                        (None, 'n') => text.push(b'\n'),
+                        (None, 't') => text.push(b'\t'),
+                        (None, 'r') => text.push(b'\r'),
+                        (None, 'f') => text.push(0x0c),
+                        (None, 'v') => text.push(0x0b),
+                        (None, 'a') => text.push(0x07),
+                        (None, 'c') => match chars.next() {
+                            Some(c) if c.is_ascii() && c != '\\' => {
+                                text.push(c.to_ascii_uppercase() as u8 ^ 0x40)
+                            }
+                            _ => return Err("sed: '\\c' needs an ASCII character".to_string()),
+                        },
+                        (None, other) => {
+                            text.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes())
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
+        flush(&mut text, &mut parts)?;
+        parts.push(part);
+    }
+    flush(&mut text, &mut parts)?;
+    Ok(parts)
+}
+
+/// Reads up to `max` digits. Like GNU sed, keeps the low byte of the value.
+fn take_number(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    radix: u32,
+    max: usize,
+) -> Option<u8> {
+    let mut value = None;
+    for _ in 0..max {
+        let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+            break;
+        };
+        chars.next();
+        value = Some(value.unwrap_or(0) * radix + digit);
+    }
+    value.map(|v| v as u8)
+}
+
+fn expand_sed_replacement(parts: &[ReplPart], bytes: &[u8], caps: &impl Captures, out: &mut Vec<u8>) {
+    let mut mode = CaseOp::End;
+    // `\u` and `\l` wait for the next character, past an empty group. As in
+    // GNU sed, a following `\U`, `\L` or `\E` cancels them.
+    let mut next = None;
+    for part in parts {
+        let text = match part {
+            ReplPart::Case(op @ (CaseOp::UpperNext | CaseOp::LowerNext)) => {
+                next = Some(*op);
+                continue;
+            }
+            ReplPart::Case(op) => {
+                mode = *op;
+                next = None;
+                continue;
+            }
+            ReplPart::Text(text) => text.as_bytes(),
+            ReplPart::Group(idx) => match caps.get(*idx) {
+                Some(m) => &bytes[m.start()..m.end()],
+                None => continue,
+            },
+        };
+        if mode == CaseOp::End && next.is_none() {
+            out.extend_from_slice(text);
+            continue;
+        }
+        for ch in String::from_utf8_lossy(text).chars() {
+            let ch = match next.take().unwrap_or(mode) {
+                CaseOp::Upper | CaseOp::UpperNext => single_char(ch.to_uppercase(), ch),
+                CaseOp::Lower | CaseOp::LowerNext => single_char(ch.to_lowercase(), ch),
+                CaseOp::End => ch,
+            };
+            out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
-    out
+}
+
+/// sed maps characters one to one, so `ß` stays as it is instead of becoming `SS`.
+fn single_char(mut mapped: impl ExactSizeIterator<Item = char>, original: char) -> char {
+    if mapped.len() == 1 {
+        mapped.next().unwrap_or(original)
+    } else {
+        original
+    }
 }
 
 fn apply_sed_sub(
     line: &str,
     matcher: &grep_regex::RegexMatcher,
     caps: &mut grep_regex::RegexCaptures,
-    repl: &str,
+    repl: &[ReplPart],
     global: bool,
     nth: Option<usize>,
 ) -> (String, bool) {
@@ -1273,7 +1459,7 @@ fn apply_sed_sub(
         if should_replace {
             matched = true;
             out.extend_from_slice(&bytes[last_end..full.start()]);
-            out.extend_from_slice(expand_sed_replacement(repl, bytes, c).as_bytes());
+            expand_sed_replacement(repl, bytes, c, &mut out);
             last_end = full.end();
             global
         } else {
@@ -1385,9 +1571,12 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     let mut rules = Vec::new();
-    let mut last_regex: Option<String> = None;
+    let mut regexes = SedRegexes {
+        extended,
+        ..Default::default()
+    };
     for sc in &scripts {
-        match parse_sed_script(sc, extended, &mut last_regex) {
+        match parse_sed_script(sc, &mut regexes) {
             Ok(mut r) => rules.append(&mut r),
             Err(e) => {
                 let _ = stderr.write_line(&e);
@@ -1396,6 +1585,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
     }
 
+    let keep_cr = regexes.names_cr;
     let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> String {
         let total = lines.len();
         let mut out = String::new();
@@ -1414,7 +1604,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
             // and carry each line's own ending through substitutions and deletes.
             let (eol, terminated) = match in_place_print_eol {
                 None => ("\n", true),
-                Some(_) if line.ends_with("\r\n") => ("\r\n", true),
+                Some(_) if !keep_cr && line.ends_with("\r\n") => ("\r\n", true),
                 Some(_) if line.ends_with('\n') => ("\n", true),
                 // Explicit p still prints a separator; default output does not.
                 Some(fallback) => (fallback, false),
@@ -1527,7 +1717,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         continue;
                     }
                     let raw = decoded.text;
-                    let print_eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+                    let print_eol = if !keep_cr && raw.contains("\r\n") { "\r\n" } else { "\n" };
                     let lines = raw.split_inclusive('\n').map(str::to_owned).collect();
                     let updated = apply_lines(lines, Some(print_eol));
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
@@ -1586,7 +1776,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
         return code;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sed", stderr) {
+    let lines = match read_text_lines(&files, cwd, ctx, stdin, "sed", stderr, keep_cr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -2119,5 +2309,126 @@ mod tests {
         assert_eq!(plain.exit_code, 0, "{}", plain.stderr);
         assert_eq!(plain.stdout, "first\ntext\nlast\n");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs sed on `input` and returns `(exit code, stdout, stderr)`.
+    fn sed(args: &[&str], input: &str) -> (i32, String, String) {
+        let ctx = super::ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = super::run_sed_sync(
+            &args,
+            &std::env::temp_dir(),
+            &ctx,
+            &mut input.as_bytes(),
+            &mut out,
+            &mut err,
+        );
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    // Every expectation below is the output of GNU sed 4.9.
+    #[test]
+    fn sed_basic_regex_treats_misplaced_anchors_and_operators_as_literals() {
+        for (script, input, expected) in [
+            ("s/$VERSION/1.2/", "ver=$VERSION\n", "ver=1.2\n"),
+            ("s/${PORT}/8080/", "port: ${PORT}\n", "port: 8080\n"),
+            ("s/a^b$c/X/", "a^b$c\n", "X\n"),
+            ("s/*a/X/", "*a\n", "X\n"),
+            ("s/^*a/X/", "^*a\n", "^*a\n"),
+            (r"s/\(a$\)b/Y/", "a$b\n", "a$b\n"),
+            ("s/[][]/X/g", "a[b]c\n", "aXbXc\n"),
+            (r"s/[\/]/X/", "a/b\n", "aXb\n"),
+            (r"s|a\|b|X|", "a|b ab\n", "X ab\n"),
+            (r"s/a\{2\}/X/", "a{2}aa\n", "a{2}X\n"),
+            (r"s/,/\n/;s/a.*/Z/", "a,b\n", "Z\n"),
+        ] {
+            assert_eq!(sed(&[script], input), (0, expected.into(), String::new()), "{script}");
+        }
+        for (script, input, expected) in [
+            ("s/[a&&b]/X/g", "a&&b\n", "XXXX\n"),
+            ("s/[[]/X/", "a[b\n", "aXb\n"),
+            ("s/[[:digit:]]+/<&>/g", "a1b22\n", "a<1>b<22>\n"),
+        ] {
+            assert_eq!(sed(&["-E", script], input).1, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn sed_replacement_escapes_match_gnu_sed() {
+        for (script, input, expected) in [
+            (r"s/foo/\U&/", "foo bar\n", "FOO bar\n"),
+            (r"s/\w\+/\u&/g", "foo bar\n", "Foo Bar\n"),
+            (r"s/foo/\Uab\Ecd&/", "foo\n", "ABcdfoo\n"),
+            (r"s/\(x*\)\(foo\)/\u\1\2/", "foo\n", "Foo\n"),
+            (r"s/.*/\L\u&/", "FOO\n", "Foo\n"),
+            (r"s/.*/\U&/", "straße\n", "STRAßE\n"),
+            (r"s/,/\r\n/", "a,b\n", "a\r\nb\n"),
+            (r"s/ /\x41/", "a b\n", "aAb\n"),
+            (r"s/a/\x26\d065\o102/", "a\n", "&AB\n"),
+            (r"s/a/\xe4\xbd\xa0/", "a\n", "你\n"),
+            (r"s/a/\-\.\q\\\&/", "a\n", "-.q\\&\n"),
+        ] {
+            assert_eq!(sed(&[script], input), (0, expected.into(), String::new()), "{script}");
+        }
+        // These used to drop text or write mojibake with exit code 0.
+        for script in [r"s/a/\1/", r"s/\(a\)/\2/", r"s/a/\xe4/", r"s/a/\c/"] {
+            let (code, out, err) = sed(&[script], "a\n");
+            assert_eq!((code, out.as_str()), (2, ""), "{script}");
+            assert!(err.starts_with("sed: "), "{script}: {err}");
+        }
+    }
+
+    #[test]
+    fn sed_line_zero_and_reversed_ranges_match_gnu_sed() {
+        for (args, expected) in [
+            (&["0,/a/d"][..], "b\na\nd\n"),
+            (&["1,/a/d"], "d\n"),
+            (&["-n", "3,2p"], "a\n"),
+        ] {
+            assert_eq!(sed(args, "a\nb\na\nd\n").1, expected, "{args:?}");
+        }
+        for script in ["0p", "0,2p"] {
+            assert_eq!(sed(&[script], "a\n").0, 2, "{script}");
+        }
+    }
+
+    #[test]
+    fn sed_regex_that_names_cr_sees_crlf_endings() {
+        let dir = std::env::temp_dir().join(format!("fastsh_sed_cr_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("crlf.txt");
+        let ctx = super::ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        for (script, input, expected) in [
+            (r"s/\r$//", "a\r\nb\r\n", "a\nb\n"),
+            (r"s/$/\r/", "a\nb\n", "a\r\nb\r\n"),
+            (r"s/\r//", "a\r\nb", "a\nb"),
+            // An escaped backslash before `r` does not name CR.
+            (r"s/\\repo.*/Z/", "a\\repo x\r\n", "aZ\r\n"),
+        ] {
+            fs::write(&file, input).unwrap();
+            let code = super::run_sed_sync(
+                &["-i".into(), script.into(), "crlf.txt".into()],
+                &dir,
+                &ctx,
+                &mut std::io::empty(),
+                &mut std::io::sink(),
+                &mut std::io::sink(),
+            );
+            assert_eq!(code, 0, "{script}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected, "{script}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sed(&["-n", r"/\r/p"], "a\r\nb\n").1, "a\r\n");
     }
 }
