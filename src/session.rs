@@ -308,8 +308,14 @@ impl SessionOutputState {
         if self.buf.is_empty() {
             return String::new();
         }
-        let len = self.buf.len();
-        let bytes: Vec<u8> = self.buf.drain(..).collect();
+        // A character whose last bytes are still to come waits for the next read.
+        let open_tail = if self.exited || self.killed() {
+            0
+        } else {
+            crate::encoding::open_utf8_tail(self.buf.make_contiguous())
+        };
+        let len = self.buf.len() - open_tail;
+        let bytes: Vec<u8> = self.buf.drain(..len).collect();
         self.base_offset = self.base_offset.saturating_add(len as u64);
         let pref = crate::encoding::fallback_preference_from_env_map(None);
         crate::encoding::decode_vec_smart(bytes, pref, true).text
@@ -2613,6 +2619,17 @@ mod tests {
         st.push_bytes_with_cap(&han[..2], 64);
         st.push_bytes_with_cap(&han[2..], 64);
         assert_eq!(st.drain_string(), "漢");
+
+        // A read between the two halves leaves the unfinished character for the next one.
+        let text = "正在构建项目".as_bytes();
+        st.push_bytes_with_cap(&text[..14], 64);
+        assert_eq!(st.drain_string(), "正在构建");
+        st.push_bytes_with_cap(&text[14..], 64);
+        assert_eq!(st.drain_string(), "项目");
+        st.push_bytes_with_cap(&text[..14], 64);
+        st.exited = true;
+        assert_eq!(st.drain_string(), "正在构建\u{FFFD}");
+        assert!(st.buf.is_empty());
     }
 
     #[test]
