@@ -3858,6 +3858,34 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    // As POSIX says, an action is also a test: one that fails keeps the later ones from the file.
+    #[tokio::test]
+    async fn find_takes_all_actions_in_order() {
+        let dir = std::env::temp_dir().join(format!("fastsh_find_actions_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "x\n").unwrap();
+        fs::write(dir.join("b.txt"), "y\n").unwrap();
+        for (command, expected) in [
+            ("find . -name '*.txt' -exec echo 1 {} \\; -exec echo 2 {} \\;", "1 ./a.txt\n2 ./a.txt\n1 ./b.txt\n2 ./b.txt\n"),
+            ("find . -name '*.txt' -exec grep -q x {} \\; -exec echo 2 {} \\;", "2 ./a.txt\n"),
+            ("find . -name '*.txt' -exec echo 1 {} + -exec echo 2 {} \\; -exec echo 3 {} +",
+                "2 ./a.txt\n2 ./b.txt\n1 ./a.txt ./b.txt\n3 ./a.txt ./b.txt\n"),
+            ("find . -name '*.txt' -exec grep -q y {} \\; -print", "./b.txt\n"),
+            ("find . -name '*.txt' -print", "./a.txt\n./b.txt\n"),
+        ] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.as_str(), out.stderr.as_str()), (0, expected, ""), "{command}");
+        }
+        // Not in this order: a file would be left out of the first action without a word.
+        for command in ["find . -exec echo {} \\; -name a.txt", "find . ! -exec grep -q x {} \\; -print"] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.as_str()), (2, ""), "{command}");
+            assert!(out.stderr.contains("find: unsupported "), "{command}: {}", out.stderr);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn find_preserves_depth_zero_duplicate_roots_and_case_filters() {
         let base = std::env::temp_dir().join(format!("fastsh_find_roots_{}", std::process::id()));

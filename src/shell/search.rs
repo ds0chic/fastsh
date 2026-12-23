@@ -1451,6 +1451,8 @@ enum MatchOutput {
     Lines,
     Spans,
     NonEmptySpans,
+    /// `grep -ov`: a line that does not match has no matching part.
+    Nothing,
 }
 
 impl MatchOutput {
@@ -1602,16 +1604,25 @@ impl Sink for SearchSink<'_> {
         if self.quiet || self.files_with_matches {
             return Ok(false);
         }
-        if self.count_only {
+        if self.count_only || self.match_output == MatchOutput::Nothing {
             return Ok(true);
         }
         let line_bytes = self.printed(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.match_output != MatchOutput::Lines && !self.invert_match {
-            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it.
+            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it;
+            // an empty match behind the CR is no reason to stop looking.
+            let has_text = |matcher: &grep_regex::RegexMatcher| {
+                let mut found = false;
+                let _ = matcher.find_iter(line_bytes, |m| {
+                    found = !m.is_empty();
+                    !found
+                });
+                found
+            };
             let (matcher, line_bytes) = self
                 .cr_matcher
-                .filter(|matcher| line_bytes.ends_with(b"\r") && matcher.is_match(line_bytes).unwrap_or(false))
+                .filter(|matcher| line_bytes.ends_with(b"\r") && has_text(matcher))
                 .map_or_else(|| (self.matcher, trim_crlf_bytes(line_bytes)), |matcher| (matcher, line_bytes));
             let prefix_name = self.prefix_name;
             let heading = self.heading;
@@ -2347,7 +2358,10 @@ pub(super) fn run_search_sync(
     let recursive = parsed.has("recursive");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
-    let match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
+    let mut match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
+    if !is_rg && invert_match && match_output != MatchOutput::Lines {
+        match_output = MatchOutput::Nothing;
+    }
     let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
     let text_mode = binary_mode == Some("text");
     let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
@@ -2548,6 +2562,8 @@ pub(super) fn run_search_sync(
 
     // Piped stdin search when no path arguments are given and stdin is connected
     if use_stdin {
+        let show_prefix = force_heading == Some(true);
+        let name = if is_rg { "<stdin>" } else { "(standard input)" };
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
@@ -2579,7 +2595,7 @@ pub(super) fn run_search_sync(
                 matcher: &matcher,
                 cr_matcher: cr_matcher.as_ref(),
                 keep_cr: !is_rg,
-                prefix_name: None,
+                prefix_name: show_prefix.then_some(name),
                 heading: false,
                 header_written: false,
                 max_columns,
@@ -2638,7 +2654,7 @@ pub(super) fn run_search_sync(
                 out = "(standard input)\n".to_string();
             }
         } else if count_only {
-            out = format!("{match_count}\n");
+            out = format_count_line(name, match_count, show_prefix);
         } else if !text_mode && match_count > 0 {
             if let Some(off) = binary_offset {
                 out = format!("binary file matches (found \"\\0\" byte around offset {off})\n");
@@ -3481,13 +3497,32 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
         i += 1;
     }
+    // The built-in tests every entry before it acts on it.
+    let (mut acted, mut negated) = (false, false);
     while i < args.len() {
         match args[i].as_str() {
-            "!" | "-not" | "-print" | "-a" | "-and" => i += 1,
-            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" => {
+            "!" | "-not" => {
+                negated = !negated;
+                i += 1;
+            }
+            "-a" | "-and" => i += 1,
+            "-maxdepth" | "-mindepth" => i += 2,
+            test @ ("-type" | "-name" | "-iname" | "-path") => {
+                if acted {
+                    return Some(format!("find: unsupported test '{test}' after an action"));
+                }
+                negated = false;
                 i += 2;
             }
+            action @ ("-print" | "-exec") if negated => {
+                return Some(format!("find: unsupported negated action '{action}'"));
+            }
+            "-print" => {
+                acted = true;
+                i += 1;
+            }
             "-exec" => {
+                acted = true;
                 i += 1;
                 while i < args.len() && args[i] != ";" && args[i] != "+" {
                     i += 1;
@@ -3509,12 +3544,25 @@ fn find_path_pattern(text: &str) -> Result<glob::Pattern, String> {
     glob::Pattern::new(&pattern).map_err(|e| e.to_string())
 }
 
+/// What `find` does with an entry that passed the tests. An action that fails for an
+/// entry keeps the later ones from it.
+enum FindAction {
+    Print,
+    /// `-exec prog args ;`
+    Exec(String, Vec<String>),
+    /// `-exec prog args +`
+    ExecBatch(String, Vec<String>),
+}
+
 pub(super) fn run_find_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    if let Some(reason) = check_find_unsupported_expr(args) {
+        return Err(reason.trim_start_matches("find: ").to_string());
+    }
     let stats = &ctx.stats;
     let mut i = args.iter().position(|a| a.starts_with('-') || a == "!").unwrap_or(args.len());
     let start_points = &args[..i];
@@ -3525,7 +3573,7 @@ pub(super) fn run_find_sync(
     let mut type_filter: Option<(bool, char)> = None;
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
-    let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
+    let mut actions = Vec::new();
 
     let mut next_negated = false;
     while i < args.len() {
@@ -3606,14 +3654,18 @@ pub(super) fn run_find_sync(
                     return Err("-exec missing command".to_string());
                 }
                 let prog = cmd_parts.remove(0);
-                exec_cmd = Some((prog, cmd_parts, batch_plus));
-                next_negated = false;
+                actions.push(if batch_plus {
+                    FindAction::ExecBatch(prog, cmd_parts)
+                } else {
+                    FindAction::Exec(prog, cmd_parts)
+                });
                 i += 1;
             }
-            "-print" | "-a" | "-and" => {
-                next_negated = false;
+            "-print" => {
+                actions.push(FindAction::Print);
                 i += 1;
             }
+            "-a" | "-and" => i += 1,
             other => return Err(format!("unsupported expression '{other}'")),
         }
     }
@@ -3701,14 +3753,47 @@ pub(super) fn run_find_sync(
     let mut list = out_paths.into_inner();
     list.sort();
 
-    if let Some((prog, tpl, batch_plus)) = exec_cmd {
-        if list.is_empty() {
-            return Ok((walk_code, Vec::new(), walk_err.into_bytes()));
-        }
+    if !matches!(actions.as_slice(), [] | [FindAction::Print]) {
         let mut overall_code = walk_code;
         let mut all_out = Vec::new();
         let mut all_err = walk_err.into_bytes();
-        if batch_plus {
+        let mut run = |prog: &str, args: &[String], all_out: &mut Vec<u8>| {
+            let (code, o, e, used_ext) = dispatch_subcommand(prog, args, cwd, env, ctx, None);
+            if used_ext {
+                stats.used_external.store(true, Ordering::Relaxed);
+            }
+            all_out.extend_from_slice(&o);
+            all_err.extend_from_slice(&e);
+            code
+        };
+        let mut batches = vec![Vec::new(); actions.len()];
+        'entries: for item in &list {
+            for (n, action) in actions.iter().enumerate() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, all_out, all_err));
+                }
+                match action {
+                    FindAction::Print => {
+                        all_out.extend_from_slice(item.as_bytes());
+                        all_out.push(b'\n');
+                    }
+                    FindAction::Exec(prog, tpl) => {
+                        let full_args: Vec<String> = tpl.iter().map(|t| t.replace("{}", item)).collect();
+                        let code = run(prog, &full_args, &mut all_out);
+                        if code != 0 {
+                            // Followed by another action, it is a test.
+                            if n + 1 == actions.len() {
+                                overall_code = code;
+                            }
+                            continue 'entries;
+                        }
+                    }
+                    FindAction::ExecBatch(..) => batches[n].push(item.clone()),
+                }
+            }
+        }
+        for (action, list) in actions.iter().zip(&batches) {
+            let FindAction::ExecBatch(prog, tpl) = action else { continue };
             const FIND_BATCH_CMD_BUDGET: usize = 16_384;
             let tpl_fixed_bytes: usize = tpl
                 .iter()
@@ -3738,7 +3823,7 @@ pub(super) fn run_find_sync(
 
                 let mut full_args = Vec::with_capacity(tpl.len() + chunk.len());
                 if has_placeholder {
-                    for t in &tpl {
+                    for t in tpl {
                         if t == "{}" {
                             full_args.extend(chunk.iter().cloned());
                         } else {
@@ -3749,33 +3834,10 @@ pub(super) fn run_find_sync(
                     full_args.extend(tpl.iter().cloned());
                     full_args.extend(chunk.iter().cloned());
                 }
-                let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
-                if used_ext {
-                    stats.used_external.store(true, Ordering::Relaxed);
-                }
+                let code = run(prog, &full_args, &mut all_out);
                 if code != 0 {
                     overall_code = code;
                 }
-                all_out.extend_from_slice(&o);
-                all_err.extend_from_slice(&e);
-            }
-        } else {
-            for item in list.iter() {
-                if stats.abort_flag.load(Ordering::Relaxed) {
-                    return Ok((124, all_out, all_err));
-                }
-                let full_args: Vec<String> = tpl.iter().map(|t| t.replace("{}", item)).collect();
-                let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
-                if used_ext {
-                    stats.used_external.store(true, Ordering::Relaxed);
-                }
-                if code != 0 {
-                    overall_code = code;
-                }
-                all_out.extend_from_slice(&o);
-                all_err.extend_from_slice(&e);
             }
         }
         return Ok((overall_code, all_out, all_err));

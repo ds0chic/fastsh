@@ -2206,6 +2206,7 @@ mod tests {
             (run("rg -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
             (run("cat Cargo.toml | grep -F no-such-text"), false, 0, " · exit 1]"),
             (run("diff Cargo.toml README.md"), false, 0, " · exit 1]"),
+            (run("cd . && rg -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
             (run("test -f no-such-file"), false, 0, " · exit 1]"),
             (run("[ -f no-such-file ]"), false, 0, " · exit 1]"),
             (run("grep fastsh no-such-file"), true, 1, " · exit 2]"),

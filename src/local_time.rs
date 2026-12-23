@@ -118,6 +118,15 @@ fn system_offset(secs: i64) -> Option<Offset> {
 
 #[cfg(windows)]
 fn system_offset(secs: i64) -> Option<Offset> {
+    windows_offset(None, secs)
+}
+
+/// In the current zone unless `zone` is another one.
+#[cfg(windows)]
+fn windows_offset(
+    zone: Option<&windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>,
+    secs: i64,
+) -> Option<Offset> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{
         FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
@@ -127,11 +136,11 @@ fn system_offset(secs: i64) -> Option<Offset> {
     let ticks = u64::try_from(secs.checked_add(UNIX_EPOCH)?.checked_mul(TICKS)?).ok()?;
     let mut time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = unsafe { std::mem::zeroed() };
-    // SAFETY: all pointers are valid. No zone means the current one, with its rules for
+    // SAFETY: all pointers are valid, or null for the current zone. Its rules are those for
     // the year of `utc`.
     let converted = unsafe {
         FileTimeToSystemTime(&time, &mut utc) != 0
-            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(zone.map_or(std::ptr::null(), |z| z), &utc, &mut local) != 0
             && SystemTimeToFileTime(&local, &mut time) != 0
     };
     if !converted {
@@ -445,11 +454,13 @@ impl LocalTime {
             let unsupported = || field[..field.len() - rest.len()].to_string();
             let width = match width {
                 "" => None,
+                // GNU reads this zero as one more flag.
+                width if width.starts_with('0') => return Err(unsupported()),
                 width => Some(width.parse::<usize>().ok().filter(|w| *w <= 100).ok_or_else(unsupported)?),
             };
 
             let value = match letter {
-                '%' => Text("%".into()),
+                '%' if field.starts_with("%%") => Text("%".into()),
                 'n' => Text("\n".into()),
                 't' => Text("\t".into()),
                 'Y' => Number(self.year, 4, '0'),
@@ -600,7 +611,7 @@ mod tests {
         let time = zone("UTC").unwrap().at(0);
         for (format, part) in [
             ("%F %Q", "%Q"), ("%é", "%é"), ("%-", "%-"), ("%5", "%5"), ("%Ey", "%E"), ("%:Y", "%:"), ("%12N", "%12N"),
-            ("%-F", "%-F"), ("%999999999999999999999Y", "%999999999999999999999Y"),
+            ("%-F", "%-F"), ("%_0H", "%_0H"), ("%00V", "%00V"), ("%-0M", "%-0M"), ("%^%", "%^%"), ("%5%", "%5%"), ("%999999999999999999999Y", "%999999999999999999999Y"),
         ] {
             assert_eq!(time.format(format, 0), Err(part.into()), "{format}");
         }
@@ -612,6 +623,33 @@ mod tests {
         for secs in [0, 1_767_225_600, 1_782_864_000] {
             let offset = system_offset(secs).unwrap();
             assert!(offset.secs % 900 == 0 && offset.secs.abs() <= 14 * 3600, "{offset:?}");
+        }
+    }
+
+    // The zone of the machine that runs the tests is often UTC, which proves little.
+    #[cfg(windows)]
+    #[test]
+    fn windows_offsets_follow_summer_time() {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION;
+        let sunday = |month, nth| SYSTEMTIME {
+            wYear: 0, wMonth: month, wDayOfWeek: 0, wDay: nth, wHour: 2, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        let mut eastern: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        (eastern.Bias, eastern.DaylightBias) = (300, -60);
+        (eastern.DaylightDate, eastern.StandardDate) = (sunday(3, 2), sunday(11, 1));
+        for (slot, unit) in eastern.TimeZoneKeyName.iter_mut().zip("Eastern Standard Time".encode_utf16()) {
+            *slot = unit;
+        }
+        for (secs, hours, name) in [
+            (1_767_225_600, -5, "UTC-05:00"), // 2026-01-01
+            (1_772_928_000, -5, "UTC-05:00"), // 2026-03-08, seven hours before the change
+            (1_772_971_200, -4, "UTC-04:00"), // twelve hours later
+            (1_782_864_000, -4, "UTC-04:00"), // 2026-07-01
+            (1_796_083_200, -5, "UTC-05:00"), // 2026-12-01
+        ] {
+            let expected = Offset { secs: hours * 3600, name: name.into() };
+            assert_eq!(windows_offset(Some(&eastern), secs), Some(expected), "{secs}");
         }
     }
 }

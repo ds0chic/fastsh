@@ -27,6 +27,7 @@ INVALID = "invalid"
 # Reasons that several cases share
 CRLF = "CRLF is read as a line end and printed as LF, `sed -i` keeps it in the file"
 GREP_CRLF = "`$` also matches before the CR of a CRLF"
+CHARACTERS = "GNU finds empty matches between the bytes of a character and prints it in pieces"
 FINAL_NEWLINE = "the last line always ends with a newline, `sed -i` keeps the file as it was"
 BACKREFERENCE = Unsupported("backreferences in a regex")
 OPEN_INTERVAL = Unsupported("interval without a lower bound")
@@ -113,6 +114,8 @@ SED = [
     ("sed s/x/y/i", "aXb\n"),
     ("sed 's/^b/X/M'", "a\nb\n", Unsupported("flag M")),
     ("sed 's/x*/-/g'", "abc\n"),
+    ("sed 's/x*/-/g'", "éa中\n", Differs("-é-a-中-\n", CHARACTERS)),
+    ("sed 's/x*/-/2'", "éa\n", Differs("é-a\n", CHARACTERS)),
     ("sed 's/a*/x/2'", "baaac\n"),
     ("sed 's/a*/x/g'", "baaac\n"),
     ("sed 's/b*$/X/g'", "abb\n"),
@@ -444,6 +447,8 @@ AWK = [
     ("""awk 'BEGIN{n=split("a1b22c",a,/[0-9]+/); print n a[1] a[2] a[3]}'""", ""),
     ("""awk '{n=split($0,a,","); print n, (a[1]==10), a[2]}'""", "10.0,x\n"),
     ("""awk '{print gsub(/x*/,"-"); print}'""", "aaa\n"),
+    ("""awk '{print gsub(/x*/,"-"); print}'""", "éa中\n", Differs("4\n-é-a-中-\n", CHARACTERS)),
+    ("""awk '{gsub(/ */,"")}1'""", "你 好  x\n"),
     ("""awk '{print gsub(/a*/,"-"); print}'""", "baac\n"),
     ("""awk '{print gsub(/$/,"!") gsub(/^/,">"); print}'""", "ab\n"),
     (r"""awk '{gsub(/l+/,"[&]"); print; gsub(/o/,"\\&"); print}'""", "hello\n"),
@@ -522,7 +527,9 @@ GREP = [
     ("grep -o 'b*'", "abbcb\n"),
     ("grep -on b", "abcb\nb\n"),
     ("grep -oi A", "aAb\n"),
-    ("grep -ov b", "abc\nd\n", Differs("d\n", "BUG: -o with -v prints lines, GNU prints nothing")),
+    ("grep -ov b", "abc\nd\n"),
+    ("grep -onv b", "abc\nd\n"),
+    ("grep -ovc b", "abc\nd\n"),
     ("grep -oE '[0-9]+'", "a1b22c\n333\n"),
     ("grep -b b", "a\nb\nab\n", Unsupported("option -b")),
     ("grep -m1 a", "a1\nb\na2\n"),
@@ -535,6 +542,10 @@ GREP = [
     ("grep -q z", "a\n"),
     ("grep -h a", "a\n"),
     ("grep -H a data.txt", "a\n"),
+    ("grep -H a < data.txt", "a\n"),
+    ("grep -Hn -A1 a < data.txt", "a\nb\n"),
+    ("grep -Hco a < data.txt", "a\nb\na\n"),
+    ("cat data.txt | grep -Ho a", "aba\n"),
     ("grep -Hn a data.txt", "a\n"),
     ("grep -Hc a data.txt", "a\n"),
     ("grep a data.txt data.txt", "a\n", Differs("data.txt:a\n", FILE_ORDER)),
@@ -689,5 +700,8 @@ GREP = [
     ("grep -ow a", "b a\r\n"),
     ("grep 'a$'", "a\r\n", Differs("a\r\n", GREP_CRLF)),
     ("grep -o 'a$'", "a\r\n", Differs("a\n", GREP_CRLF)),
+    ("grep -o '[0-9.]*$'", "foo.txt\r\nver=1.2\r\n", Differs("1.2\n", GREP_CRLF)),
+    (r"grep -o '[0-9.]\+$'", "foo.txt\r\nver=1.2\r\n", Differs("1.2\n", GREP_CRLF)),
+    ("grep -o '[0-9.]*'", "ver=1.2\r\n"),
     ("grep -c '^$'", "\r\n\n", Differs("2\n", GREP_CRLF)),
 ]

@@ -4783,7 +4783,8 @@ impl AwkVm {
                     let (Some(prefix), Some(matched)) =
                         (orig.get(last..m.start()), orig.get(m.start()..m.end()))
                     else {
-                        return false;
+                        // An empty match between the bytes of a character.
+                        return true;
                     };
                     res.push_str(prefix);
                     res.push_str(&expand_awk_sub_repl(&repl, matched));

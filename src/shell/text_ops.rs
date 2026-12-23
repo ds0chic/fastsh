@@ -257,13 +257,18 @@ fn find_field_bounds(line: &str, field_sep: Option<char>, target_1based: usize) 
 }
 
 fn sort_key_span(line: &str, spec: SortKeySpec, field_sep: Option<char>) -> (usize, usize) {
-    let find_field_bounds = |line: &str, field_sep, col| {
-        let (mut start, end) = find_field_bounds(line, field_sep, col)?;
-        if spec.version && field_sep.is_none() {
-            // As in GNU, the blanks before a field belong to it.
-            start = line[..start].trim_end_matches([' ', '\t']).len();
+    let find_field_bounds = |line: &str, field_sep: Option<char>, col: usize| {
+        if !spec.version || field_sep.is_some() {
+            return find_field_bounds(line, field_sep, col);
         }
-        Some((start, end))
+        // As in GNU, the blanks before a field belong to it, and may be all it has.
+        let blank = [' ', '\t'];
+        let (mut start, mut rest) = (0, line);
+        for _ in 0..col {
+            start = line.len() - rest.len();
+            rest = rest.trim_start_matches(blank).trim_start_matches(|c| !blank.contains(&c));
+        }
+        (start < line.len()).then_some((start, line.len() - rest.len()))
     };
     let (mut start, mut end) = match spec.start_col {
         None => (0, line.len()),
@@ -1609,6 +1614,10 @@ fn apply_sed_sub(
         if full.start() < last_end || full.end() > bytes.len() {
             return false;
         }
+        // The engine also finds empty matches between the bytes of a character.
+        if !line.is_char_boundary(full.start()) {
+            return true;
+        }
         occurrence += 1;
         let should_replace = match nth {
             Some(n) if global => occurrence >= n,
@@ -2568,6 +2577,8 @@ mod tests {
             (&["-k2V"], "a 1.10\nb 1.9\nc  2\n", "b 1.9\na 1.10\nc  2\n"),
             (&["-k2,2Vr", "-k1,1"], "b 1.9\na 1.9\nc 1.10\n", "c 1.10\na 1.9\nb 1.9\n"),
             (&["-t:", "-k2V"], "a:x10\nb:x9\n", "b:x9\na:x10\n"),
+            (&["-u", "-k2r,3V"], "9. \n B:1.9:q\n", "9. \n B:1.9:q\n"),
+            (&["-k2V"], "a\nb \nc  1\n \n", " \na\nb \nc  1\n"),
             (&["-V"], "v99999999999999999999999\nv100000000000000000000000\n",
              "v99999999999999999999999\nv100000000000000000000000\n"),
         ] {
