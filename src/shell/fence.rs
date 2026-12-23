@@ -348,7 +348,8 @@ pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
 
 /// Rejects NTFS Alternate Data Streams (`:` in normal components) and Windows
 /// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
-/// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) on file-creation / write paths.
+/// `LPT1`..`LPT9`, `COM¹`..`COM³`, `LPT¹`..`LPT³`, `CONIN$`, `CONOUT$`) on
+/// file-creation / write paths.
 pub(crate) fn validate_safe_write_path_components(path: &Path, allow_nul: bool) -> io::Result<()> {
     if !cfg!(windows) { return Ok(()); }
     for comp in path.components() {
@@ -408,6 +409,13 @@ fn is_windows_reserved_device_name(stem: &str, allow_nul: bool) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            // Windows takes these superscript digits as 1 to 3.
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -677,5 +685,22 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
         p
     } else {
         cwd.join(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superscript_ports_are_windows_devices() {
+        for name in ["COM1", "com\u{b9}", "COM\u{b2}", "Com\u{b3}", "LPT\u{b9}", "lpt\u{b2}", "LPT\u{b3}"] {
+            assert!(is_windows_reserved_device_name(name, false), "{name}");
+            let path = Path::new("dir").join(format!("{name}.txt"));
+            assert_eq!(validate_safe_write_path_components(&path, false).is_err(), cfg!(windows), "{name}");
+        }
+        for name in ["COM\u{2074}", "LPT", "COM\u{b9}\u{b9}"] {
+            assert!(!is_windows_reserved_device_name(name, false), "{name}");
+        }
     }
 }
