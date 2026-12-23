@@ -1451,6 +1451,8 @@ enum MatchOutput {
     Lines,
     Spans,
     NonEmptySpans,
+    /// `grep -ov`: a line that does not match has no matching part.
+    Nothing,
 }
 
 impl MatchOutput {
@@ -1602,16 +1604,25 @@ impl Sink for SearchSink<'_> {
         if self.quiet || self.files_with_matches {
             return Ok(false);
         }
-        if self.count_only {
+        if self.count_only || self.match_output == MatchOutput::Nothing {
             return Ok(true);
         }
         let line_bytes = self.printed(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.match_output != MatchOutput::Lines && !self.invert_match {
-            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it.
+            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it;
+            // an empty match behind the CR is no reason to stop looking.
+            let has_text = |matcher: &grep_regex::RegexMatcher| {
+                let mut found = false;
+                let _ = matcher.find_iter(line_bytes, |m| {
+                    found = !m.is_empty();
+                    !found
+                });
+                found
+            };
             let (matcher, line_bytes) = self
                 .cr_matcher
-                .filter(|matcher| line_bytes.ends_with(b"\r") && matcher.is_match(line_bytes).unwrap_or(false))
+                .filter(|matcher| line_bytes.ends_with(b"\r") && has_text(matcher))
                 .map_or_else(|| (self.matcher, trim_crlf_bytes(line_bytes)), |matcher| (matcher, line_bytes));
             let prefix_name = self.prefix_name;
             let heading = self.heading;
@@ -2347,7 +2358,10 @@ pub(super) fn run_search_sync(
     let recursive = parsed.has("recursive");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
-    let match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
+    let mut match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
+    if !is_rg && invert_match && match_output != MatchOutput::Lines {
+        match_output = MatchOutput::Nothing;
+    }
     let binary_mode = parsed.last_of(&["text", "ignore_binary"]);
     let text_mode = binary_mode == Some("text");
     let ignore_binary = !is_rg && binary_mode == Some("ignore_binary");
@@ -2548,6 +2562,8 @@ pub(super) fn run_search_sync(
 
     // Piped stdin search when no path arguments are given and stdin is connected
     if use_stdin {
+        let show_prefix = force_heading == Some(true);
+        let name = if is_rg { "<stdin>" } else { "(standard input)" };
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
@@ -2579,7 +2595,7 @@ pub(super) fn run_search_sync(
                 matcher: &matcher,
                 cr_matcher: cr_matcher.as_ref(),
                 keep_cr: !is_rg,
-                prefix_name: None,
+                prefix_name: show_prefix.then_some(name),
                 heading: false,
                 header_written: false,
                 max_columns,
@@ -2638,7 +2654,7 @@ pub(super) fn run_search_sync(
                 out = "(standard input)\n".to_string();
             }
         } else if count_only {
-            out = format!("{match_count}\n");
+            out = format_count_line(name, match_count, show_prefix);
         } else if !text_mode && match_count > 0 {
             if let Some(off) = binary_offset {
                 out = format!("binary file matches (found \"\\0\" byte around offset {off})\n");
