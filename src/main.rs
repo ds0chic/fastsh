@@ -933,6 +933,25 @@ fn main() -> anyhow::Result<()> {
     res
 }
 
+/// Moves the protocol to descriptors that only the server knows. Whatever still
+/// opens `/dev/stdin` or `/dev/stdout`, through a link for example, then finds an
+/// empty input and the log instead of eating requests or forging answers.
+#[cfg(unix)]
+fn private_stdio() -> std::io::Result<(tokio::fs::File, tokio::fs::File)> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let output = std::io::stdout().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    let log = std::io::stderr();
+    for (from, to) in [(null.as_raw_fd(), 0), (log.as_raw_fd(), 1)] {
+        if unsafe { libc::dup2(from, to) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let file = |fd| tokio::fs::File::from_std(std::fs::File::from(fd));
+    Ok((file(input), file(output)))
+}
+
 fn env_flag_truthy(name: &str) -> bool {
     std::env::var(name)
         .ok()
@@ -1236,7 +1255,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let resolved_root = resolve_cli_root(root)?;
             let mcp = FastshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
-            let service = mcp.serve(rmcp::transport::stdio()).await?;
+            #[cfg(unix)]
+            let transport = private_stdio()?;
+            #[cfg(windows)]
+            let transport = rmcp::transport::stdio();
+            let service = mcp.serve(transport).await?;
             let wait_res = service.waiting().await;
             let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
             wait_res?;
