@@ -976,17 +976,17 @@ pub(crate) fn decode_vec_smart(
     pref: FallbackPreference,
     allow_os_codepage: bool,
 ) -> DecodedText {
-    decode_vec_smart_preserving_binary(bytes, pref, allow_os_codepage, false).0
+    decode_vec_smart_keeping_raw(bytes, pref, allow_os_codepage, false).0
 }
 
-/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload is
-/// binary (invalid UTF-8 containing NUL bytes, not UTF-16 text), also returns the
-/// untouched raw bytes so non-TTY CLI stdout can pass binary streams through intact.
-pub(crate) fn decode_vec_smart_preserving_binary(
+/// Like `decode_vec_smart`. With `keep_raw` it also returns the untouched bytes if
+/// decoding replaced any with `U+FFFD`, for a redirected CLI stdout to pass on.
+/// Those replacements do not count as loss.
+pub(crate) fn decode_vec_smart_keeping_raw(
     bytes: Vec<u8>,
     pref: FallbackPreference,
     allow_os_codepage: bool,
-    preserve_binary: bool,
+    keep_raw: bool,
 ) -> (DecodedText, Option<Vec<u8>>) {
     if bytes.is_empty() {
         return (
@@ -998,6 +998,14 @@ pub(crate) fn decode_vec_smart_preserving_binary(
             None,
         );
     }
+    let decode = |raw: Vec<u8>| {
+        let mut dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
+        let kept = (keep_raw && dec.text.contains(char::REPLACEMENT_CHARACTER)).then_some(raw);
+        if kept.is_some() {
+            dec.invalid_sequences = 0;
+        }
+        (dec, kept)
+    };
     let explicit_utf16 =
         matches!(pref, FallbackPreference::Explicit(enc) if is_utf16_encoding(enc));
     if !explicit_utf16 {
@@ -1012,17 +1020,10 @@ pub(crate) fn decode_vec_smart_preserving_binary(
                     None,
                 );
             }
-            Err(err) => {
-                let raw = err.into_bytes();
-                let dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
-                let kept = (preserve_binary && dec.is_binary).then_some(raw);
-                return (dec, kept);
-            }
+            Err(err) => return decode(err.into_bytes()),
         }
     }
-    let dec = decode_bytes_smart(&bytes, pref, allow_os_codepage);
-    let kept = (preserve_binary && dec.is_binary).then_some(bytes);
-    (dec, kept)
+    decode(bytes)
 }
 
 /// Appends a single actionable stderr diagnostic when invalid non-UTF-8 text bytes were

@@ -1044,19 +1044,20 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
+            let mut stdout = std::io::stdout();
+            let stdout_is_tty = stdout.is_terminal();
             let mut out = shell::run_cli(
                 &cmd,
                 effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
                 if stdin { Some(true) } else if no_stdin { Some(false) } else { None },
+                !stdout_is_tty,
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
-            let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
-            let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
                 suppress_footer,
@@ -1930,6 +1931,20 @@ mod tests {
         assert_eq!(out_u16.exit_code, 0);
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "Hi\n");
+
+        // Text in no known encoding must survive too, with or without NUL bytes, and
+        // a warning about replaced bytes would be false.
+        for bytes in [&b"\xff\xfe\x80abc\n"[..], b"caf\xe9 \x81\xff\n", b"\xe5\xa5\xbd \x80\xff\n"] {
+            std::fs::write(base.join("odd.txt"), bytes).unwrap();
+            for cmd in ["cat odd.txt", "cat odd.txt; true"] {
+                let out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None).await.unwrap();
+                assert_eq!(out.raw_stdout_bytes.as_deref(), Some(bytes), "{cmd}");
+                assert_eq!(out.stderr, "", "{cmd}");
+                let out = shell::run_command(cmd, Some(&cwd), None).await.unwrap();
+                assert!(out.raw_stdout_bytes.is_none() && out.stdout.contains('\u{fffd}'), "{cmd}");
+                assert!(out.stderr.contains("replaced"), "{cmd}");
+            }
+        }
 
         // 5. MCP path (`run_command`, ephemeral=false) does NOT populate raw_stdout_bytes
         let out_mcp = shell::run_command("cat bin.dat", Some(&cwd), None)

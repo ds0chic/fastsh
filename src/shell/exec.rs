@@ -5012,7 +5012,7 @@ pub async fn run_cli_command_with_root(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
 ) -> anyhow::Result<RunOutput> {
-    run_cli(cmd, cwd, timeout_ms, root, Some(false)).await
+    run_cli(cmd, cwd, timeout_ms, root, Some(false), true).await
 }
 
 pub async fn run_cli(
@@ -5021,6 +5021,7 @@ pub async fn run_cli(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
     stdin: Option<bool>,
+    keep_raw_stdout: bool,
 ) -> anyhow::Result<RunOutput> {
     run_command_with_root_env_and_files_cancel_opts(
         cmd,
@@ -5031,6 +5032,7 @@ pub async fn run_cli(
         Vec::new(),
         None,
         true,
+        keep_raw_stdout,
         if stdin == Some(false) {
             None
         } else {
@@ -5558,6 +5560,7 @@ struct DirectRun<'a> {
     root: Option<&'a Path>,
     allowed_read_files: &'a Arc<Vec<PathBuf>>,
     ephemeral: bool,
+    keep_raw_stdout: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&'a CancelHandle>,
@@ -5611,6 +5614,7 @@ impl DirectRun<'_> {
             used_builtin: AtomicBool::new(builtin.is_some()),
             used_external: AtomicBool::new(builtin.is_none()),
             ephemeral: self.ephemeral,
+            keep_raw_stdout: self.keep_raw_stdout,
             ..Default::default()
         });
         if let Some(out) = self.early_output(&stats) {
@@ -5715,6 +5719,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         allowed_read_files,
         cancel,
         false,
+        false,
         None,
     )
     .await
@@ -5730,6 +5735,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
+    keep_raw_stdout: bool,
     cli_stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
@@ -5773,6 +5779,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned.as_deref(),
         allowed_read_files: &allowed_read_files,
         ephemeral: ephemeral_direct,
+        keep_raw_stdout,
         start,
         timeout_ms,
         cancel: cancel.as_ref(),
@@ -6067,11 +6074,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         stderr: stderr_capture_result.truncated,
     });
     let final_pref = ctx_for_decode.fallback_preference();
-    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_keeping_raw(
         stdout_capture_result.bytes,
         final_pref,
         true,
-        ephemeral_direct,
+        keep_raw_stdout,
     );
     let dec_err = crate::encoding::decode_vec_smart(stderr_capture_result.bytes, final_pref, true);
     ctx_for_decode.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
@@ -6181,11 +6188,11 @@ fn decode_captured(
     err_bytes: Vec<u8>,
 ) -> (i32, String, String) {
     let pref = ctx.fallback_preference();
-    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_keeping_raw(
         out_bytes,
         pref,
         true,
-        ctx.stats.ephemeral,
+        ctx.stats.keep_raw_stdout,
     );
     ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
     let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
@@ -6411,6 +6418,7 @@ mod tests {
             root: None,
             allowed_read_files: &allowed,
             ephemeral: false,
+            keep_raw_stdout: false,
             start: Instant::now() - Duration::from_millis(10),
             timeout_ms: Some(1),
             cancel: None,

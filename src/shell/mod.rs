@@ -129,6 +129,7 @@ pub struct ExecStats {
     pub(crate) endless_producers: AtomicUsize,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
+    pub(crate) keep_raw_stdout: bool,
     pub(crate) meta: parking_lot::Mutex<ExecMeta>,
     pub(crate) lossy_replacements: AtomicUsize,
     pub web_raw_bytes: AtomicUsize,
