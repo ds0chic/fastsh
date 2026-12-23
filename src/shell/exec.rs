@@ -48,12 +48,14 @@ use super::fence::{
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
-    run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand, GuardedCdCommand,
-    GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand, HeadCommand,
-    LsCommand, PipeReadAdapter, TailCommand, WcCommand,
+    run_mv_sync, run_rm_sync, run_wc_sync, search_reads_stdin, stdin_is_connected, CatCommand,
+    GuardedCdCommand, GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand,
+    HeadCommand, LsCommand, PipeReadAdapter, TailCommand, WcCommand, IDLE_STDIN_NOTE,
 };
 #[cfg(unix)]
-use super::fs_ops::reader_gone;
+use super::fs_ops::{is_stream, reader_gone};
+#[cfg(windows)]
+use super::fs_ops::peek_pipe;
 use super::heredoc::{here_word, lift_heredocs, HerePart};
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
@@ -384,21 +386,24 @@ fn d_search(
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
-    let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
+    let offered = stdin.clone();
+    let idle = std::cell::Cell::new(false);
     let mut stdin = stdin.map(|st| LimitedInput::new(PipeReadAdapter(st)));
-    match run_search_sync(
+    let (code, out, mut err) = run_search_sync(
         is_rg,
         args,
         cwd,
-        has_stdin,
+        &|| search_reads_stdin(offered.as_ref(), is_rg, &idle),
         stdin.as_mut().map(|s| s as &mut dyn std::io::Read),
         None,
         Some(env),
         ctx,
-    ) {
-        Ok((code, o, e)) => (code, o, e),
-        Err((code, e)) => (code, String::new(), format!("{e}\n")),
+    )
+    .unwrap_or_else(|(code, e)| (code, String::new(), format!("{e}\n")));
+    if idle.get() {
+        err.insert_str(0, IDLE_STDIN_NOTE);
     }
+    (code, out, err)
 }
 
 fn d_fd(
@@ -5112,82 +5117,44 @@ pub async fn run_cli(
     .await
 }
 
+/// The standard input of `fastsh run`. A pipe or socket is always passed on: only the
+/// command knows whether it reads, and input may come late. Without `force` it stays a
+/// `StdFile`, which tells `search_reads_stdin` that it may be an idle one.
 #[cfg(unix)]
 fn cli_input(force: bool) -> Option<ShellPipeReader> {
-    use std::os::{
-        fd::{AsFd, AsRawFd},
-        unix::fs::FileTypeExt,
-    };
+    use std::os::fd::{AsFd, OwnedFd};
     let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().ok()?);
-    let kind = file.metadata().ok()?.file_type();
-    if kind.is_file() {
+    if file.metadata().ok()?.is_file() || (!force && is_stream(&file)) {
         return Some(ShellPipeReader::from_std(file));
     }
-    let mut fd = libc::pollfd {
-        fd: file.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // Do not wait forever on an idle stdin pipe inherited from an agent harness.
-    if !force
-        && (!(kind.is_fifo() || kind.is_socket()) || unsafe { libc::poll(&mut fd, 1, 5) } <= 0)
-    {
-        return None;
-    }
-    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(
-        std::os::fd::OwnedFd::from(file),
-    )))
+    force.then(|| ShellPipeReader::from_raw(OwnedFd::from(file).into()))
 }
 
 #[cfg(windows)]
 fn cli_input(force: bool) -> Option<ShellPipeReader> {
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_BROKEN_PIPE},
+        Foundation::{ERROR_BROKEN_PIPE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN},
-        System::Pipes::PeekNamedPipe,
     };
     let stdin = std::io::stdin();
     let raw = stdin.as_raw_handle();
-    if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return None;
     }
     // The standard input object keeps the borrowed OS handle alive until duplication.
     let owned = unsafe { BorrowedHandle::borrow_raw(raw) }
         .try_clone_to_owned()
         .ok()?;
-    let handle = owned.as_raw_handle();
-    match unsafe { GetFileType(handle) } {
-        FILE_TYPE_DISK => return Some(ShellPipeReader::from_std(File::from(owned))),
-        FILE_TYPE_UNKNOWN => return None,
-        FILE_TYPE_PIPE if !force => {
-            let ready = || unsafe {
-                let mut available = 0;
-                let ok = PeekNamedPipe(
-                    handle,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut available,
-                    std::ptr::null_mut(),
-                );
-                if ok != 0 {
-                    available != 0
-                } else {
-                    GetLastError() == ERROR_BROKEN_PIPE
-                }
-            };
-            if !ready() {
-                std::thread::sleep(Duration::from_millis(5));
-                if !ready() {
-                    return None;
-                }
-            }
-        }
-        _ if !force => return None,
-        _ => {}
+    match unsafe { GetFileType(owned.as_raw_handle()) } {
+        FILE_TYPE_DISK => Some(ShellPipeReader::from_std(File::from(owned))),
+        FILE_TYPE_UNKNOWN => None,
+        // Sockets have this type, too, but cannot be read as a file.
+        FILE_TYPE_PIPE if !force => matches!(peek_pipe(owned.as_raw_handle()), Ok(_) | Err(ERROR_BROKEN_PIPE))
+            .then(|| ShellPipeReader::from_std(File::from(owned))),
+        _ if !force => None,
+        _ => Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned))),
     }
-    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned)))
 }
 
 /// Runs a single command string with optional `--root` fence and cooperative cancellation.

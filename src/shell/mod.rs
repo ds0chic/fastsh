@@ -37,6 +37,7 @@ pub(crate) use fs_ops::{
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
+pub(crate) use heredoc::without_here_texts;
 pub(crate) use text_ops::{ere_to_rust, regex_names_cr, RegexClassState};
 
 /// Line-writing helper for generic `std::io::Write` sinks used by the
@@ -223,9 +224,16 @@ mod tests {
         assert_eq!(preprocess_command(input), if cfg!(windows) { windows } else { macos });
     }
 
+    /// On Unix no path is rewritten, and only escapes outside quotes become quotes.
     #[track_caller]
     fn assert_path_preprocessing(input: &str, windows: &str) {
-        assert_preprocessing(input, windows, input);
+        let output = preprocess_command(input);
+        if cfg!(windows) {
+            assert_eq!(output, windows);
+        } else {
+            let text = |s: &str| s.replace(['\\', '\'', '"'], "");
+            assert_eq!(text(&output), text(input));
+        }
     }
 
     fn write_external_fixture(bin: &Path, name: &str, body: &str) {
@@ -2985,11 +2993,60 @@ mod tests {
             (r#"printf '%s' "x`printf '%s' "a\(b"`y""#, r"xa\(by"),
             (r#"printf '%s' "a\`b""#, "a`b"),
             (r#"echo 'drop(x)' | rg "drop\(""#, "drop(x)\n"),
+            // These hold on Windows, too, where `\` can be a path separator.
+            (r"printf '[%s]' \* \?x \[a] --include=\*.rs \*x\*\y x/\*", "[*][?x][[a]][--include=*.rs][*x*y][x/*]"),
+            (r"printf '%s ' \{\} \!x \#y", "{} !x #y "),
+            (r"printf '%s' a\\$(echo hi)", r"a\hi"),
+            (r"x=1; printf '%s' a\\$x\\`echo 2`\\'3'", if cfg!(windows) { r"a\1\2\\3" } else { r"a\1\2\3" }),
         ] {
             let out = run_command(cmd, None, None).await.unwrap();
             assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
             assert_eq!(out.stdout, expected, "{cmd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unquoted_backslash_quotes_any_character_as_in_bash() {
+        let dir = std::env::temp_dir().join(format!("fastsh_escapes_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.h", "b.h", "q*.h"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, expected) in [
+            (r"find . -name \*.h | sort", "./a.h\n./b.h\n./q*.h\n"),
+            (r"find . -name 'q\*.h' -o -name '\a.?' | sort", "./a.h\n./q*.h\n"),
+            (r"ls *\**", "q*.h\n"),
+            (r"printf '[%s]' \*.h a\\b \a\é \{a,b} {c\,d,e} \#x \\*.h", r"[*.h][a\b][aé][{a,b}][c,d][e][#x][\*.h]"),
+            (r"\echo x\=1 \-n; X\=2 || echo no", "x=1 -n\nno\n"),
+            (r#"X=\*; echo "$X" >\*o; cat \*o; rm \*o"#, "*\n"),
+            (r"echo `echo \\*.h` `echo '\\'n`", "a.h b.h q*.h \\n\n"),
+            (r#"echo "`echo \"\*\" \\*`" '\*' "\*""#, "\\* * \\* \\*\n"),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.stdout, expected, "{cmd}: {}", out.stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lines_that_end_in_a_backslash_are_joined_before_redirects_are_read() {
+        let dir = std::env::temp_dir().join(format!("fastsh_joined_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), "in\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "cat <a \\\n>b \\\n2>&1\necho next; cat b",
+            "cat <a \\\r\n >b \\\r\n 2>&1 \\\r\n\r\necho next; cat b",
+            "cat <a \\\n>b\necho next; cat b",
+            "cat <a >\\\nb 2>\\\n&1 \\\n&& echo next; cat b",
+            "`echo cat` <a \\\n>b 2>&1\necho `echo \\\nnext`; cat b",
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!((out.exit_code, &*out.stdout), (0, "next\nin\n"), "{cmd}: {}", out.stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3019,7 +3076,7 @@ mod tests {
             r#"ls ""'\'"server\share"'\'"""#,
         );
         assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo ""'\'"""#);
-        assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
+        assert_preprocessing(r"cat \\?\C:\foo", r"cat \\?\C:\foo", r"cat '\'?'C':'f'oo");
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_path_preprocessing(
             "sed -ne /a/p /f/data.txt",
@@ -4946,7 +5003,7 @@ mod tests {
                 crate::builtins_text::run_awk_sync(&args, &cwd, &env, &ctx, input, &mut *out, &mut *err)
             }
             name => match search::run_search_sync(
-                name == "rg", &args, &cwd, true, Some(input), Some(&mut *out), Some(&env), &ctx,
+                name == "rg", &args, &cwd, &|| true, Some(input), Some(&mut *out), Some(&env), &ctx,
             ) {
                 Ok((code, rest, _)) => {
                     let _ = out.write_all(rest.as_bytes());

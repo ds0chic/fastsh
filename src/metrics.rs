@@ -1973,7 +1973,8 @@ fn is_known_op_verb(verb: &str) -> bool {
 /// a shell short-circuit may skip some of them.
 fn command_ops(cmd: &str) -> Vec<String> {
     let mut ops = Vec::new();
-    for head in crate::command_analysis::stages(cmd).filter_map(crate::command_analysis::head) {
+    let cmd = crate::shell::without_here_texts(cmd);
+    for head in crate::command_analysis::stages(&cmd).filter_map(crate::command_analysis::head) {
         let verb = if is_known_op_verb(&head.verb) { head.verb } else { "cmd".into() };
         if !ops.contains(&verb) {
             ops.push(verb);
@@ -3954,11 +3955,11 @@ mod tests {
 
     #[test]
     fn metrics_scrubs_unknown_verbs_urls_heredocs_and_userprofile_pii() {
-        // Unknown binary, URL, heredoc body secrets, and $VAR all map to `"cmd"` (never leak)
+        // Unknown binary, URL and $VAR map to `"cmd"`, a heredoc body to nothing (never leak)
         let ops = extract_primary_ops(
             "cat <<'EOF'\nghp_SuperSecretToken12345\nhttps://user:pass@secret.example/cargo?tok=xyz\nEOF",
         );
-        assert_eq!(ops, vec!["cat", "cmd"]);
+        assert_eq!(ops, vec!["cat"]);
 
         let custom_ops = extract_primary_ops(
             "C:\\tools\\internal-secret-tool.exe --flag | https://api.secret.local/v1/rg | $SECRET_CMD",

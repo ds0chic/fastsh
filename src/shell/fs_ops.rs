@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -5,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
     EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
@@ -209,11 +210,78 @@ impl<'a, R: Read + ?Sized> TextBlocks<'a, R> {
 pub(crate) fn stdin_is_connected(stdin: &ShellPipeReader) -> bool {
     match stdin {
         ShellPipeReader::OsPipe(_) => true,
-        ShellPipeReader::StdFile(file) => file
-            .metadata()
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false),
+        ShellPipeReader::StdFile(file) => {
+            is_stream(file) || file.metadata().is_ok_and(|m| m.file_type().is_file())
+        }
     }
+}
+
+/// A pipe or socket. As a `StdFile` it is what `fastsh run` was started with, and
+/// nobody has promised input on it: some hosts leave an idle pipe attached.
+#[cfg(unix)]
+pub(super) fn is_stream(file: &File) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    file.metadata().is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket())
+}
+
+#[cfg(windows)]
+pub(super) fn is_stream(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_PIPE }
+}
+
+/// Waits up to `limit` for input or its end.
+#[cfg(unix)]
+fn input_arrives(file: &File, limit: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        let ready = unsafe { libc::poll(&mut fd, 1, limit.as_millis() as libc::c_int) };
+        if ready >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return ready != 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn input_arrives(file: &File, limit: Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let start = std::time::Instant::now();
+    loop {
+        if peek_pipe(file.as_raw_handle()) != Ok(0) {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The number of bytes that wait in a pipe, or the error code.
+#[cfg(windows)]
+pub(super) fn peek_pipe(handle: std::os::windows::io::RawHandle) -> Result<u32, u32> {
+    use windows_sys::Win32::{Foundation::GetLastError, System::Pipes::PeekNamedPipe};
+    use std::ptr::null_mut;
+    let mut available = 0;
+    let ok = unsafe { PeekNamedPipe(handle, null_mut(), 0, null_mut(), &mut available, null_mut()) };
+    if ok != 0 { Ok(available) } else { Err(unsafe { GetLastError() }) }
+}
+
+pub(super) const IDLE_STDIN_NOTE: &str =
+    "rg: no input came from stdin, so this searched the current directory; use --stdin to wait for input, --no-stdin to ignore it\n";
+
+/// Whether a search without a path reads standard input. Like every other command,
+/// `grep` waits for it as long as in any shell. `rg` has another choice, the current
+/// directory. It takes that one if half a second passes without input, because it would
+/// hang where a host leaves an idle pipe attached. Then `idle` is set, and the caller
+/// has to print `IDLE_STDIN_NOTE`.
+pub(super) fn search_reads_stdin(stdin: Option<&ShellPipeReader>, is_rg: bool, idle: &Cell<bool>) -> bool {
+    if let (true, Some(ShellPipeReader::StdFile(file))) = (is_rg, stdin) {
+        idle.set(is_stream(file) && !input_arrives(file, Duration::from_millis(500)));
+    }
+    !idle.get() && stdin.is_some_and(stdin_is_connected)
 }
 
 pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {

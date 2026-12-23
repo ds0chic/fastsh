@@ -60,7 +60,8 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
-        /// Forward stdin even when an attached pipe has no data yet.
+        /// Forward stdin whatever it is. Without this, a terminal is not forwarded, and `rg`
+        /// without a path searches the directory if no input comes in half a second.
         #[arg(long, conflicts_with = "no_stdin")]
         stdin: bool,
         /// Do not forward stdin.

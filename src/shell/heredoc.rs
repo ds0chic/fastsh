@@ -149,15 +149,51 @@ pub(super) fn read_here_body(
     ))
 }
 
-/// Moves every heredoc and here-string of `cmd` into `table`.
+/// The length of the joined line end `\<newline>` that `bytes` starts with, or 0.
+fn joined_line(bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"\\\n") {
+        2
+    } else if bytes.starts_with(b"\\\r\n") {
+        3
+    } else {
+        0
+    }
+}
+
+fn has_joined_line(src: &str) -> bool {
+    memchr::memchr_iter(b'\\', src.as_bytes()).any(|i| joined_line(&src.as_bytes()[i..]) != 0)
+}
+
+/// Whether a backtick body must become `$(...)` here. Its escapes come off once
+/// before it is read as shell; the parser does that for `` \` `` alone. On Windows
+/// they stay, as `\\` can start a UNC path there.
+fn rewrites_backtick_body(raw: &str) -> bool {
+    raw.contains("<<")
+        || raw.contains(HERE_MARKER)
+        || has_joined_line(raw)
+        || (cfg!(unix) && raw.contains('\\'))
+}
+
+/// Moves every heredoc and here-string of `cmd` into `table`. Also joins lines
+/// that end in `\`, so that every later pass sees one line.
 pub(super) fn lift_heredocs<'a>(cmd: &'a str, table: &RewriteTable) -> Result<Cow<'a, str>, String> {
-    if !cmd.contains("<<") && !cmd.contains(HERE_MARKER) {
+    if !cmd.contains("<<")
+        && !cmd.contains(HERE_MARKER)
+        && !has_joined_line(cmd)
+        && !(cfg!(unix) && cmd.contains('`') && cmd.contains('\\'))
+    {
         return Ok(Cow::Borrowed(cmd));
     }
     let mut out = String::with_capacity(cmd.len() + 32);
     lift_list(cmd, 0, false, 0, table, &mut out)?;
     check_lifted(&out, 0)?;
     Ok(Cow::Owned(out))
+}
+
+/// `cmd` without its here texts, to look at but not to run. A command that would not
+/// parse comes back as it is.
+pub(crate) fn without_here_texts(cmd: &str) -> Cow<'_, str> {
+    lift_heredocs(cmd, &RewriteTable::default()).unwrap_or(Cow::Borrowed(cmd))
 }
 
 fn check_depth(depth: usize) -> Result<(), String> {
@@ -197,10 +233,9 @@ fn lift_list(
             b'\'' => i = copy(src, i, mr_skip_sq(src, i), out),
             b'"' => i = lift_double_quoted(src, i, depth, table, out)?,
             b'$' | b'`' => i = lift_expansion(src, i, false, depth, table, out)?.0,
-            // Joined lines. The multi-redirect pass would trim the newline alone.
-            b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
+            b'\\' if joined_line(&bytes[i..]) != 0 => {
                 word_start = word;
-                i += 2;
+                i += joined_line(&bytes[i..]);
             }
             b'\\' if i + 1 < bytes.len() => i = copy(src, i, i + 1 + mr_next_len(src, i + 1), out),
             b'#' if word.is_none() => {
@@ -310,7 +345,7 @@ fn lift_expansion(
             return Ok((copy(src, start, src.len(), out), false));
         };
         let raw = &src[start + 1..close];
-        if raw.contains("<<") || raw.contains(HERE_MARKER) {
+        if rewrites_backtick_body(raw) {
             // The text could not be put back between backticks as it is.
             out.push_str("$( ");
             lift_list(&unescape_backtick_body(raw, in_dq), 0, false, depth + 1, table, out)?;

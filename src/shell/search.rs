@@ -37,7 +37,7 @@ use crate::workspace_cache::{
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, is_null_device, is_stdin, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
-    arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, filter_io,
+    arg_strings, format_path_display, search_reads_stdin, DisplayPrefix, filter_io, IDLE_STDIN_NOTE,
 };
 use super::text_ops::{bracket_to_rust, ere_to_rust};
 use super::ExecStats;
@@ -346,9 +346,9 @@ fn name_pattern(text: &str) -> Result<glob::Pattern, String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         match (c, chars.as_str().chars().next()) {
-            // Our shell leaves the backslash in `--include=\*.c`, bash does not. Names with
-            // these characters are rare, so this does not mean one of them.
-            ('\\', Some('*' | '?')) => {}
+            // On Windows our shell keeps the backslash in `--include=lib\*.c`, as it could
+            // be a path. No name there holds these characters, so they are wildcards.
+            ('\\', Some('*' | '?')) if cfg!(windows) => {}
             ('\\', Some(next)) => {
                 parts.push(Expanded(std::mem::take(&mut plain).into()));
                 parts.push(Quoted(next.to_string().into()));
@@ -1403,21 +1403,26 @@ impl ShellCommand for SearchCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let has_stdin = stdin_is_connected(&context.stdin);
+            let offered = context.stdin.clone();
             let (mut stdin, mut stdout) = filter_io(context.stdin, context.stdout, &ctx);
             let mut stderr = context.stderr;
 
             let code = tokio::task::spawn_blocking(move || {
-                match run_search_sync(
+                let idle = Cell::new(false);
+                let result = run_search_sync(
                     is_rg,
                     &args,
                     &cwd,
-                    has_stdin,
+                    &|| search_reads_stdin(Some(&offered), is_rg, &idle),
                     Some(&mut stdin),
                     Some(&mut stdout),
                     Some(&env),
                     &ctx,
-                ) {
+                );
+                if idle.get() {
+                    let _ = stderr.write_all(IDLE_STDIN_NOTE.as_bytes());
+                }
+                match result {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
@@ -2308,7 +2313,7 @@ pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
-    has_stdin: bool,
+    reads_stdin: &dyn Fn() -> bool,
     stdin: Option<&mut dyn Read>,
     stdout: Option<&mut dyn Write>,
     env: Option<&HashMap<OsString, OsString>>,
@@ -2339,6 +2344,7 @@ pub(super) fn run_search_sync(
     let count_only = parsed.has("count");
     let per_pattern_counts = parsed.has("counts");
     let files_mode = parsed.has("files");
+    let recursive = parsed.has("recursive");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
     let match_output = MatchOutput::from_flags(parsed.has("only_matching"), basic_regexp);
@@ -2418,7 +2424,9 @@ pub(super) fn run_search_sync(
     if names_stdin && !path_args.iter().all(|p| is_stdin(p)) {
         return Err((2, format!("{cmd_name}: cannot search stdin and files in one command")));
     }
-    let use_stdin = names_stdin || (!files_mode && path_args.is_empty() && has_stdin);
+    // As in GNU, `grep -r` without a file searches the current directory in any case.
+    let grep_cwd = !is_rg && path_args.is_empty() && recursive;
+    let use_stdin = names_stdin || (!files_mode && path_args.is_empty() && !grep_cwd && reads_stdin());
     let path_error_code = if is_rg { 2 } else { 1 };
     let roots: Vec<PathBuf> = if use_stdin {
         Vec::new()
@@ -2639,7 +2647,7 @@ pub(super) fn run_search_sync(
         return Ok((if match_count > 0 { 0 } else { 1 }, out, String::new()));
     }
 
-    if !is_rg && path_args.is_empty() {
+    if !is_rg && path_args.is_empty() && !grep_cwd {
         return Err((2, "grep: no input paths or stdin provided".to_string()));
     }
 
@@ -3492,8 +3500,11 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     None
 }
 
-/// `[^a]` negates here, too, as in a shell glob.
-fn find_pattern(text: &str) -> Result<glob::Pattern, String> {
+/// The pattern of `find -path`. On Windows `\` separates path components in it.
+fn find_path_pattern(text: &str) -> Result<glob::Pattern, String> {
+    if cfg!(unix) {
+        return name_pattern(text);
+    }
     let pattern = super::exec::glob_pattern(&[super::exec::EvalTextPart::Expanded(text.into())])?;
     glob::Pattern::new(&pattern).map_err(|e| e.to_string())
 }
@@ -3550,7 +3561,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-name requires a pattern")?;
                 let pat =
-                    find_pattern(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
+                    name_pattern(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
                 name_filters.push((next_negated, false, pat));
                 next_negated = false;
                 i += 1;
@@ -3558,7 +3569,7 @@ pub(super) fn run_find_sync(
             "-iname" => {
                 i += 1;
                 let v = args.get(i).ok_or("-iname requires a pattern")?;
-                let pat = find_pattern(&v.to_ascii_lowercase())
+                let pat = name_pattern(&v.to_ascii_lowercase())
                     .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
                 name_filters.push((next_negated, true, pat));
                 next_negated = false;
@@ -3568,7 +3579,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-path requires a pattern")?;
                 let pat =
-                    find_pattern(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
+                    find_path_pattern(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 path_filters.push((next_negated, pat));
                 next_negated = false;
                 i += 1;
@@ -3985,7 +3996,7 @@ mod flat_listing_tests {
         let cwd = std::env::current_dir().unwrap();
         let fd = run_fd_sync(&[], &cwd, &ctx).unwrap();
         assert_eq!(fd, (124, String::new(), String::new()));
-        let rg = run_search_sync(true, &["--files".into()], &cwd, false, None, None, None, &ctx).unwrap();
+        let rg = run_search_sync(true, &["--files".into()], &cwd, &|| false, None, None, None, &ctx).unwrap();
         assert_eq!(rg, (124, String::new(), String::new()));
     }
 }
@@ -4021,7 +4032,7 @@ mod mixed_encoding_tests {
         let env = HashMap::from([("FASTSH_FALLBACK_ENCODING".into(), fallback.into())]);
         let (has_stdin, is_rg) = (input.is_some(), argv[0] == "rg");
         let (_, rest, err) =
-            run_search_sync(is_rg, &args, cwd, has_stdin, input, Some(&mut *out), Some(&env), &ctx).unwrap();
+            run_search_sync(is_rg, &args, cwd, &|| has_stdin, input, Some(&mut *out), Some(&env), &ctx).unwrap();
         assert_eq!(err, "", "{argv:?}");
         out.write_all(rest.as_bytes()).unwrap();
     }
