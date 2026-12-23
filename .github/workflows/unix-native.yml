@@ -83,3 +83,40 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends gawk
           python3 -u scripts/verify-gnu.py verify/fastsh
+
+  # Used for the release only when no Apple Silicon runner was free for the job above. Never executed.
+  macos-arm64-cross:
+    name: fastsh-macos-arm64-cross
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup target add aarch64-apple-darwin --toolchain 1.100.1
+      - name: Clippy, tests included
+        run: cargo clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+      - name: Build release
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package
+        run: python3 scripts/package-unix.py aarch64-apple-darwin
+      - name: Check archive, CPU type and signature
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          mkdir verify
+          tar -xzf dist/fastsh-macos-arm64.tar.gz -C verify
+          test "$(lipo -archs verify/fastsh)" = arm64
+          codesign --verify --strict --verbose verify/fastsh
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastsh-macos-arm64-cross
+          if-no-files-found: error
+          path: |
+            dist/fastsh-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt
+            dist/BUILD.json
