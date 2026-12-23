@@ -674,6 +674,30 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
     i
 }
 
+/// Whether an unquoted `\` in front of `rest` only quotes the next character, which
+/// `deno_task_shell` does not know for these characters. `word` is what the word
+/// holds before the `\`. On Unix this is bash's rule. On Windows `\` also separates
+/// path components, so it stays except where no path can be meant:
+/// - before `*`, `?`, `[`, `{`, `!` or `#` when no file name precedes it: at the start
+///   of a word or option value, or after `/`. So `\*.rs`, `--include=\*.rs` and `\{\}`
+///   are escapes, while `src\*.rs` is a glob in `src`.
+/// - in the rest of a word that began with such an escape (`\*foo\*`)
+/// - in `\\` before an expansion or a double quote (`dir\\$name`)
+fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
+    // The parser takes these escapes itself, or `preprocess_command` rewrites them.
+    if rest.starts_with(['$', '`', '"', '\'', '~', '(', ')', ';', '&', '|', '<', '>', ' ', '\t', '\r', '\n']) {
+        return false;
+    }
+    if !windows {
+        return true;
+    }
+    const SPECIAL: [char; 6] = ['*', '?', '[', '{', '!', '#'];
+    let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
+    value.strip_prefix('\\').is_some_and(|text| text.starts_with(SPECIAL))
+        || (rest.starts_with(SPECIAL) && (value.is_empty() || value.ends_with('/')))
+        || rest.strip_prefix('\\').is_some_and(|text| text.starts_with(['$', '`', '"']))
+}
+
 /// Cheap trigger scan for [`preprocess_command`]: its rewrites only fire on
 /// backslash escapes, `/dev/null`, a quoted leading `~`, a colon-slash prefix,
 /// or an MSYS `/<letter>/...` path, so commands without those are already
@@ -1015,7 +1039,12 @@ pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
         // Escaped character outside quotes (`\;`, `\"`, `\'`, `\\`, `\ `, etc.)
         if b == b'\\' && i + 1 < bytes.len() {
             let next_ch = cmd[i + 1..].chars().next().unwrap();
-            if next_ch == '\'' {
+            let word = &cmd[word_start.unwrap_or(i)..i];
+            if drops_backslash(word, &cmd[i + 1..], cfg!(windows)) {
+                out.push('\'');
+                out.push(next_ch);
+                out.push('\'');
+            } else if next_ch == '\'' {
                 // `deno_task_shell` 0.33 only handles `\'` inside double quotes, rejecting POSIX
                 // unquoted `\'` (e.g. `'a'\''b'`). Rewriting unquoted `\'` to `"'"` produces the
                 // exact literal apostrophe byte without expansion, globbing, or word splitting.
@@ -5006,6 +5035,24 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_path_keeps_its_unquoted_backslashes_before_globs() {
+        // Each text is split where the `\` in question stands.
+        for (word, rest) in [
+            ("", "*.rs"), ("", "?"), ("", "[ab]"), ("--include=", "*.rs"), ("dir=x/", "*"), ("./", "*.rs"),
+            ("", "!target"), ("", "#x"), ("", r"{\}"), (r"\{", "}"),
+            (r"\*foo", "*"), (r"\*", ".rs"), (r"--glob=\*", ".rs"), ("dir", r"\$name"), ("dir", r"\`pwd`"), ("dir", r#"\"a b""#),
+        ] {
+            assert!(drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
+        }
+        for (word, rest) in [
+            ("src", "*.rs"), (r"src\sub", "*.rs"), ("*", "*.rs"), ("src", "[id]"), ("--include=src", "*.rs"), ("C:", "*"),
+            ("..", "*"), (r#""$dir""#, "*.rs"), ("src", "main.rs"), ("src", "{a,b}.rs"), ("", "Users"), ("", r"\server\share"), ("a", r"\b"),
+        ] {
+            assert!(!drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
+        }
+    }
 
     /// The rewriting itself only happens on Windows.
     #[test]

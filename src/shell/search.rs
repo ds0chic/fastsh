@@ -346,9 +346,9 @@ fn name_pattern(text: &str) -> Result<glob::Pattern, String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         match (c, chars.as_str().chars().next()) {
-            // Our shell leaves the backslash in `--include=\*.c`, bash does not. Names with
-            // these characters are rare, so this does not mean one of them.
-            ('\\', Some('*' | '?')) => {}
+            // On Windows our shell keeps the backslash in `--include=lib\*.c`, as it could
+            // be a path. No name there holds these characters, so they are wildcards.
+            ('\\', Some('*' | '?')) if cfg!(windows) => {}
             ('\\', Some(next)) => {
                 parts.push(Expanded(std::mem::take(&mut plain).into()));
                 parts.push(Quoted(next.to_string().into()));
@@ -3500,8 +3500,11 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     None
 }
 
-/// `[^a]` negates here, too, as in a shell glob.
-fn find_pattern(text: &str) -> Result<glob::Pattern, String> {
+/// The pattern of `find -path`. On Windows `\` separates path components in it.
+fn find_path_pattern(text: &str) -> Result<glob::Pattern, String> {
+    if cfg!(unix) {
+        return name_pattern(text);
+    }
     let pattern = super::exec::glob_pattern(&[super::exec::EvalTextPart::Expanded(text.into())])?;
     glob::Pattern::new(&pattern).map_err(|e| e.to_string())
 }
@@ -3558,7 +3561,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-name requires a pattern")?;
                 let pat =
-                    find_pattern(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
+                    name_pattern(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
                 name_filters.push((next_negated, false, pat));
                 next_negated = false;
                 i += 1;
@@ -3566,7 +3569,7 @@ pub(super) fn run_find_sync(
             "-iname" => {
                 i += 1;
                 let v = args.get(i).ok_or("-iname requires a pattern")?;
-                let pat = find_pattern(&v.to_ascii_lowercase())
+                let pat = name_pattern(&v.to_ascii_lowercase())
                     .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
                 name_filters.push((next_negated, true, pat));
                 next_negated = false;
@@ -3576,7 +3579,7 @@ pub(super) fn run_find_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-path requires a pattern")?;
                 let pat =
-                    find_pattern(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
+                    find_path_pattern(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 path_filters.push((next_negated, pat));
                 next_negated = false;
                 i += 1;
