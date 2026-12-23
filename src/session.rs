@@ -23,6 +23,9 @@ const SESSION_CANCELLED: &str = "session request cancelled";
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
+/// Overlap for `wait_for` patterns that can match a line break: a match is found when it starts
+/// at most this many bytes before the newest output.
+const REGEX_SCAN_MULTILINE_OVERLAP_BYTES: usize = 16 * 1024;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -235,19 +238,29 @@ impl SessionOutputState {
 
     /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
     /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
+    /// `multiline` keeps at least `REGEX_SCAN_MULTILINE_OVERLAP_BYTES`, line breaks included.
+    /// Nothing before `floor_offset` is returned.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(
+        &self,
+        cursor: u64,
+        floor_offset: u64,
+        multiline: bool,
+    ) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
         let floor = floor_offset.max(self.base_offset);
+        // A multi-line match may start before any line break in its overlap, so only the extra
+        // bytes in front of that overlap may be given up to reach a line start.
+        let kept = if multiline { REGEX_SCAN_MULTILINE_OVERLAP_BYTES } else { 0 };
         let raw_from = cursor
-            .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
+            .saturating_sub((kept + REGEX_SCAN_OVERLAP_BYTES) as u64)
             .max(floor);
+        let align_end = cursor.saturating_sub(kept as u64).max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
-        let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
-            .min(self.buf.len() as u64) as usize;
+        let align_idx = ((align_end - self.base_offset) as usize).min(self.buf.len());
 
         // Skip up to 3 leading UTF-8 continuation bytes so we start on a char boundary.
         let mut skipped = 0usize;
@@ -260,10 +273,10 @@ impl SessionOutputState {
             }
         }
 
-        // Align to a newline inside [start_idx .. cursor_idx] so multi-line `^` anchors stay exact
+        // Align to a newline inside [start_idx .. align_idx] so multi-line `^` anchors stay exact
         // and no ANSI CSI sequence is split across the window start.
         if start_idx > 0 && self.buf[start_idx - 1] != b'\n' {
-            if let Some(rel_nl) = (start_idx..cursor_idx).position(|idx| self.buf[idx] == b'\n') {
+            if let Some(rel_nl) = (start_idx..align_idx).position(|idx| self.buf[idx] == b'\n') {
                 start_idx += rel_nl + 1;
             }
         }
@@ -1113,24 +1126,35 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
 }
 
 fn build_regex_matcher(wait_for: &str) -> Result<RegexMatcher, String> {
-    let primary = RegexMatcherBuilder::new()
+    RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
+        // `crlf` also sets a line terminator, which keeps every match inside one line. Clear it
+        // afterwards: `^`, `$` and `.` still know CRLF, and patterns may cross line breaks.
+        .line_terminator(None)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
-        .build(wait_for);
-    match primary {
-        Ok(m) => Ok(m),
-        Err(e) if wait_for.contains("\\r") || wait_for.contains('\r') => RegexMatcherBuilder::new()
-            .multi_line(true)
-            .crlf(false)
-            .line_terminator(None)
-            .size_limit(2 * 1024 * 1024)
-            .dfa_size_limit(2 * 1024 * 1024)
-            .build(wait_for)
-            .map_err(|_| format!("invalid wait_for regex '{wait_for}': {e}")),
-        Err(e) => Err(format!("invalid wait_for regex '{wait_for}': {e}")),
+        .build(wait_for)
+        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))
+}
+
+/// Whether a match may contain a line break. True as well for plain `^` and `$`, which only
+/// costs them the wider scan window.
+fn can_match_line_break(matcher: &RegexMatcher) -> bool {
+    matcher
+        .non_matching_bytes()
+        .is_none_or(|bytes| !bytes.contains(b'\n'))
+}
+
+/// Searches `text`, which follows `prev_byte` in the session output.
+fn window_matches(matcher: &RegexMatcher, text: &str, prev_byte: u8) -> bool {
+    if prev_byte == b'\n' {
+        return matcher.is_match(text.as_bytes()).unwrap_or(false);
     }
+    let mut guarded = Vec::with_capacity(text.len() + 1);
+    guarded.push(prev_byte);
+    guarded.extend_from_slice(text.as_bytes());
+    matcher.find_at(&guarded, 1).ok().flatten().is_some()
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -1365,6 +1389,7 @@ fn wait_for_session_condition_until(
                 .max(guard.base_offset);
             let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
+            let multiline = can_match_line_break(matcher);
             loop {
                 if guard.killed() || is_cancelled(cancel) || !observed_in_time(Instant::now(), deadline) {
                     matched = false;
@@ -1373,23 +1398,16 @@ fn wait_for_session_condition_until(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor, floor_offset);
+                        guard.snapshot_window_from(scan_cursor, floor_offset, multiline);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
                         let cleaned = output::strip_ansi(&snap);
-                        let is_hit = if prev_byte == b'\n' {
-                            matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
-                        } else {
-                            let mut guarded = Vec::with_capacity(cleaned.len() + 1);
-                            guarded.push(prev_byte);
-                            guarded.extend_from_slice(cleaned.as_bytes());
-                            matcher
-                                .find_at(&guarded, 1)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        };
+                        // A `\n` in the pattern also stands for the CRLF of Windows programs.
+                        let is_hit = window_matches(matcher, &cleaned, prev_byte)
+                            || (multiline
+                                && cleaned.contains("\r\n")
+                                && window_matches(matcher, &cleaned.replace("\r\n", "\n"), prev_byte));
                         if is_hit {
                             guard = lock_unpoisoned(lock);
                             matched = observed_in_time(Instant::now(), deadline);
@@ -2661,7 +2679,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0, false);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -2671,7 +2689,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0, false);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 
@@ -2844,5 +2862,92 @@ mod tests {
             }
             WaitForSpec::Port(_) => panic!("expected regex"),
         }
+    }
+
+    /// Runs `wait_for` while `chunks` arrive one after another, behind already read `consumed`.
+    fn wait_over_chunks(pattern: &str, consumed: &str, chunks: &[&str]) -> (bool, String) {
+        let shared = SharedOutput::default();
+        {
+            let mut state = lock_unpoisoned(&shared.0);
+            state.push_bytes(consumed.as_bytes());
+            state.drain_string();
+        }
+        let spec = parse_wait_for(pattern).unwrap_or_else(|e| panic!("{e}"));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for chunk in chunks {
+                    lock_unpoisoned(&shared.0).push_bytes(chunk.as_bytes());
+                    shared.1.notify_all();
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let mut state = lock_unpoisoned(&shared.0);
+                (state.exited, state.stdout_eof, state.stderr_eof) = (true, true, true);
+                shared.1.notify_all();
+            });
+            let (text, _, _, matched) =
+                wait_for_session_condition(&shared, &spec, 10_000, None, None).unwrap();
+            (matched, text)
+        })
+    }
+
+    #[test]
+    fn wait_for_matches_across_line_breaks() {
+        for eol in ["\n", "\r\n"] {
+            let whole = format!("start{eol}foo{eol}bar{eol}");
+            let head = format!("start{eol}foo");
+            let tail = format!("{eol}bar{eol}");
+            let split_eol = [format!("start{eol}foo{}", &eol[..eol.len() - 1]), format!("\nbar{eol}")];
+            for pattern in [
+                r"foo\nbar", "foo\nbar", r"foo\s+bar", r"foo\sbar", r"(?s)foo.*bar",
+                r"foo\r?\nbar", r"foo\r?\nbar$", r"^foo$\s+^bar$", r"foo[^x]+bar",
+            ] {
+                for chunks in [
+                    vec![whole.as_str()],
+                    vec![&head, &tail],
+                    vec![&split_eol[0], &split_eol[1]],
+                ] {
+                    let (matched, text) = wait_over_chunks(pattern, "", &chunks);
+                    assert!(matched, "{pattern:?} on {chunks:?} gave {text:?}");
+                }
+            }
+            for pattern in [r"foo.*bar", r"foo bar", r"foo\n\nbar", r"^oo\s+bar"] {
+                assert!(!wait_over_chunks(pattern, "", &[&head, &tail]).0, "{pattern:?} {eol:?}");
+            }
+        }
+        // A multi-line match may cover many lines, or follow one very long line.
+        let filler = "a line of output\n".repeat(900);
+        assert!(wait_over_chunks(r"(?s)BEGIN.*END", "", &["BEGIN\n", &filler, "END\n"]).0);
+        let long = format!("{}foo", "x".repeat(40_000));
+        assert!(wait_over_chunks(r"foo\s+bar", "", &[&long, "\n", "bar\n"]).0);
+        // Output that an earlier read returned is not searched again.
+        assert!(!wait_over_chunks(r"foo\s+bar", "foo\n", &["bar\n", "baz\n"]).0);
+        assert!(wait_over_chunks(r"foo\s+bar", "foo\n", &["bar\nfoo", "\nbar\n"]).0);
+    }
+
+    #[test]
+    fn multi_line_wait_for_scans_a_bounded_window() {
+        assert!(!can_match_line_break(&build_regex_matcher(r"READY.*[0-9]+").unwrap()));
+        assert!(can_match_line_break(&build_regex_matcher(r"foo\s+bar").unwrap()));
+        let limit = REGEX_SCAN_MULTILINE_OVERLAP_BYTES + REGEX_SCAN_OVERLAP_BYTES;
+        for line in ["0123456789abcde\n".to_string(), "漢".repeat(300)] {
+            let mut state = SessionOutputState::default();
+            let mut cursor = 0;
+            for _ in 0..4096 {
+                state.push_bytes(line.as_bytes());
+                let (window, _, end, _) = state.snapshot_window_from(cursor, 0, true);
+                assert!(window.len() <= limit + line.len(), "{}", window.len());
+                assert!(window.len() as u64 >= end.min(REGEX_SCAN_MULTILINE_OVERLAP_BYTES as u64));
+                cursor = end;
+            }
+        }
+        // Text before the floor (the write cursor) stays out, also in the middle of a line.
+        let mut state = SessionOutputState::default();
+        state.push_bytes(b"foo\nprompt> ");
+        let floor = state.end_offset();
+        state.push_bytes(b"one\n");
+        let cursor = state.end_offset();
+        state.push_bytes(b"two\n");
+        let (window, prev, _, _) = state.snapshot_window_from(cursor, floor, true);
+        assert_eq!((window.as_str(), prev), ("one\ntwo\n", b' '));
     }
 }
