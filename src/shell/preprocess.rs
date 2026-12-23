@@ -697,7 +697,8 @@ pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     const SPECIAL: [char; 6] = ['*', '?', '[', '{', '!', '#'];
     let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
     value.strip_prefix('\\').is_some_and(|text| text.starts_with(SPECIAL))
-        || value.match_indices("/\\").any(|(at, sep)| value[at + sep.len()..].starts_with(SPECIAL))
+        || (rest.starts_with(SPECIAL) || rest.starts_with([']', '}']))
+            && value.match_indices("/\\").any(|(at, sep)| value[at + sep.len()..].starts_with(SPECIAL))
         || (rest.starts_with(SPECIAL) && (value.is_empty() || value.ends_with('/')))
         || rest.strip_prefix('\\').is_some_and(|text| text.starts_with(['$', '`', '"']))
 }
@@ -1929,7 +1930,8 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
             // A `!` in front belongs to the whole pipeline.
             let mut wrapped = body[open..].trim_end().to_string();
             for r in redirs.iter().rev() {
-                wrapped = format!("({wrapped}) {}", r.canonical);
+                // The blank keeps `((` out: text in `${x:-$(...)}` comes through here twice.
+                wrapped = format!("( {wrapped}) {}", r.canonical);
             }
             let mut out = String::with_capacity(seg.len() + 32);
             out.push_str(lead_ws);
@@ -5226,7 +5228,7 @@ mod tests {
         for (word, rest) in [
             ("src", "*.rs"), (r"src\sub", "*.rs"), ("*", "*.rs"), ("src", "[id]"), ("--include=src", "*.rs"), ("C:", "*"),
             ("..", "*"), (r#""$dir""#, "*.rs"), ("src", "main.rs"), ("src", "{a,b}.rs"), ("", "Users"), ("", r"\server\share"), ("a", r"\b"),
-            (r"src\[id", "]"), (r"a/src\*", ".rs"),
+            (r"src\[id", "]"), (r"a/src\*", ".rs"), (r"app/\[id\]", "page.tsx"),
         ] {
             assert!(!drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
         }
@@ -5273,6 +5275,8 @@ mod tests {
             ("! (echo a)>f | cat && echo then || echo else", "else\n", 0),
             ("! (false)>f | false; echo $?", "0\n", 0),
             ("! (echo a) >f 2>&1 | cat; echo $?; cat f", "1\na\n", 0),
+            ("echo ${U:-$( (echo a) >f 2>&1 && echo yes)}", "yes\n", 0),
+            ("x=${U:-$( (echo a)>f; cat f)}; echo $x", "a\n", 0),
             (">f ! echo x 2>e; echo $?", "127\n", 0),
             ("(echo a >f b; echo c); cat f", "c\na b\n", 0),
             ("(echo a | cat >f -) && cat f", "a\n", 0),
