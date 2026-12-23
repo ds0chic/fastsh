@@ -1925,12 +1925,14 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
             {
                 return Ok(seg.to_string());
             }
-            let mut wrapped = body.trim().to_string();
+            // A `!` in front belongs to the whole pipeline.
+            let mut wrapped = body[open..].trim_end().to_string();
             for r in redirs.iter().rev() {
                 wrapped = format!("({wrapped}) {}", r.canonical);
             }
             let mut out = String::with_capacity(seg.len() + 32);
             out.push_str(lead_ws);
+            out.push_str(body[..open].trim_start());
             out.push_str(&wrapped);
             out.push_str(trail_ws);
             Ok(out)
@@ -5256,6 +5258,9 @@ mod tests {
             ("printf '%s|' 2>&1 bc 'x y' \"$((1+1))\"", "bc|x y|2|", 0),
             ("V=1 >f echo $V x; cat f", "x\n", 0),
             ("! >f echo x; echo $?; cat f", "1\nx\n", 0),
+            ("! (echo a)>f | cat && echo then || echo else", "else\n", 0),
+            ("! (false)>f | false; echo $?", "0\n", 0),
+            ("! (echo a) >f 2>&1 | cat; echo $?; cat f", "1\na\n", 0),
             (">f ! echo x 2>e; echo $?", "127\n", 0),
             ("(echo a >f b; echo c); cat f", "c\na b\n", 0),
             ("(echo a | cat >f -) && cat f", "a\n", 0),
