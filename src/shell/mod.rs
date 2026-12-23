@@ -4946,7 +4946,7 @@ mod tests {
                 crate::builtins_text::run_awk_sync(&args, &cwd, &env, &ctx, input, &mut *out, &mut *err)
             }
             name => match search::run_search_sync(
-                name == "rg", &args, &cwd, true, Some(input), Some(&mut *out), Some(&env), &ctx,
+                name == "rg", &args, &cwd, &|| true, Some(input), Some(&mut *out), Some(&env), &ctx,
             ) {
                 Ok((code, rest, _)) => {
                     let _ = out.write_all(rest.as_bytes());

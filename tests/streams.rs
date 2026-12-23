@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -130,4 +131,49 @@ fn redirected_cli_output_keeps_bytes_that_are_not_text() {
 fn stdin_of_a_cli_command_is_that_of_its_pipe() {
     let out = cli(&["run", "-q", "--stdin", "echo inner | cat /dev/stdin; cat /dev/stdin"], b"outer\n");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "inner\nouter\n");
+}
+
+/// Runs `cmd` with an open pipe that gets `input` after `delay` milliseconds, or nothing.
+fn cli_on_open_pipe(cmd: &str, dir: &Path, delay: u64, input: Option<&[u8]>) -> (Option<i32>, String, String) {
+    let args = ["run", "-q", "--timeout-ms", "20000", cmd];
+    let mut child = fastsh(&args).current_dir(dir).spawn().unwrap();
+    let mut pipe = child.stdin.take();
+    if let Some(input) = input {
+        std::thread::sleep(Duration::from_millis(delay));
+        // Fails if the command did not wait for it.
+        let _ = pipe.take().unwrap().write_all(input);
+    }
+    let out = child.wait_with_output().unwrap();
+    drop(pipe);
+    let text = |bytes| String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn late_cli_input_is_read_and_an_idle_pipe_stops_no_command_that_does_not_read_it() {
+    let dir = std::env::temp_dir().join(format!("fastsh_cli_stdin_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "hit in f\n").unwrap();
+    for cmd in ["jq -c .", "cat", "rg hit", "grep hit", "env rg hit", "cat | head -1", "git hash-object --stdin"] {
+        let expected = if cmd.starts_with("git") { "e6516a45870d4f23e67f338c64ddb4f166fa7332\n" } else { "\"hit\"\n" };
+        let (code, out, err) = cli_on_open_pipe(cmd, &dir, 150, Some(b"\"hit\"\n"));
+        assert_eq!((code, &*out), (Some(0), expected), "{cmd}: {err}");
+    }
+    for (cmd, expected) in [
+        ("echo hi", "hi\n"),
+        ("cat f.txt; echo hi | cat", "hit in f\nhi\n"),
+        ("rg -N hit f.txt", "hit in f\n"),
+        ("rg --files", "f.txt\n"),
+        ("grep -r hit", "f.txt:hit in f\n"),
+        ("git hash-object f.txt", "71cf67fddfac90dec3632819395621c8d843cd42\n"),
+    ] {
+        let (code, out, err) = cli_on_open_pipe(cmd, &dir, 0, None);
+        assert_eq!((code, &*out, &*err), (Some(0), expected, ""), "{cmd}");
+    }
+    for cmd in ["rg -N hit", "env rg -N hit"] {
+        let (code, out, err) = cli_on_open_pipe(cmd, &dir, 0, None);
+        assert_eq!((code, &*out), (Some(0), "f.txt:hit in f\n"), "{cmd}");
+        assert!(err.contains("no input came from stdin"), "{cmd}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
