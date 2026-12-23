@@ -1,0 +1,353 @@
+name: Native fastsh v1.6.0 with shim bundles (build only)
+on:
+  push:
+    branches: [qa/fastsh-v1.6.0-shims-4ece353]
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_SHA: 4ece353de6b97877498799b69af3d427738699ea
+  SOURCE_TREE: c4ccff9d5af199e736cb4c8d47baac9726c31318
+  CLI_RUN: '51283888548'
+  CLI_BRANCH: release/fastsh-1.6.0
+  CLI_WORKFLOW_SHA: 4ece353de6b97877498799b69af3d427738699ea
+  # CLI_RUN got no Mac. Both macOS CLIs come from the pull request run instead. GitHub built its test merge commit,
+  # MAC_CLI_COMMIT, and select_cli.py checks that this commit has exactly SOURCE_TREE.
+  MAC_CLI_RUN: '51263753511'
+  MAC_CLI_BRANCH: feat/upstream-160-ideas
+  MAC_CLI_HEAD_SHA: f630b3a9ea1980b29ed7e8f6f9e288885a2ae7f5
+  MAC_CLI_COMMIT: 3959b0bc219b619dfd154ec1142fce3c03cf1f05
+  SHIM_TREE: 2a9b9f7816b18e24dccfef5f63411fcea5401006
+  FASTSH_NO_METRICS: '1'
+  PYTHONUTF8: '1'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  bundle:
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    name: Verified CLI and shim / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            native_os: Windows
+            arch: X64
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            ext: zip
+            artifact: fastsh-windows-amd64
+          - runner: windows-11-arm
+            native_os: Windows
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+            platform: windows-arm64
+            ext: zip
+            artifact: fastsh-windows-arm64
+          - runner: ubuntu-24.04
+            native_os: Linux
+            arch: X64
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            ext: tar.gz
+            artifact: fastsh-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            native_os: Linux
+            arch: ARM64
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+            ext: tar.gz
+            artifact: fastsh-linux-arm64
+    env:
+      NATIVE_TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      CLI_ARTIFACT: ${{ matrix.artifact }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: recipe
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Select the exact already-tested release CLI producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          py=python3; if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          "$py" recipe/.github/fastsh-with-shim/select_cli.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: ds0chic/fastsh
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CLI_RUN }}
+          artifact-ids: ${{ env.CLI_ARTIFACT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: cli-input
+      - name: Verify source, shim, recipe, host and compiler
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C source rev-parse HEAD:mcp-shim)" = "$SHIM_TREE"
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $SOURCE_SHA"
+          git -C recipe diff-tree --no-commit-id --name-status -r HEAD | tr -d '\r' > "$RUNNER_TEMP/recipe-paths.txt"
+          printf 'A\t%s\n' .github/fastsh-with-shim/README.md .github/fastsh-with-shim/assemble.py .github/fastsh-with-shim/check_macho.py .github/fastsh-with-shim/package.py .github/fastsh-with-shim/prepare_acceptance.py .github/fastsh-with-shim/producer-lock.json .github/fastsh-with-shim/select_cli.py .github/fastsh-with-shim/verify_cli.py .github/fastsh-with-shim/zig-requirements.txt .github/workflows/fastsh-with-shim-v160.yml | diff - "$RUNNER_TEMP/recipe-paths.txt"
+          test -z "$(git -C source status --porcelain)"
+          test "$RUNNER_OS:$RUNNER_ARCH" = "${{ matrix.native_os }}:${{ matrix.arch }}"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustc -vV | tr -d '\r' | grep -Fx "host: $NATIVE_TARGET"
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+      - name: Native locked shim format, tests, Clippy and release build
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path mcp-shim/Cargo.toml --check
+          cargo test --manifest-path mcp-shim/Cargo.toml --locked --all-targets --no-fail-fast
+          cargo clippy --manifest-path mcp-shim/Cargo.toml --locked --all-targets -- -D warnings
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --release --bins --examples
+          cargo build --manifest-path mcp-shim/Cargo.toml --locked --example engine_fixture
+          # The distinct debug CLI is only a native hot-switch test fixture; never package it.
+          cargo build --locked --bin fastsh
+      - name: Verify actual CLI, package with notices, run native extracted acceptance
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          py=python3; suffix=""; if [[ "$RUNNER_OS" == Windows ]]; then py=python; suffix=.exe; fi
+          "$py" recipe/.github/fastsh-with-shim/verify_cli.py
+          cd source
+          "$py" ../recipe/.github/fastsh-with-shim/package.py "$NATIVE_TARGET"
+          test "$(../package-check/fastsh-mcp-shim$suffix --version | tr -d '\r')" = "fastsh-mcp-shim 0.1.0"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            ldd "../package-check/fastsh-mcp-shim$suffix" | tee "$RUNNER_TEMP/shim-ldd"; ! grep -F 'not found' "$RUNNER_TEMP/shim-ldd"
+          fi
+          test "$(git rev-parse HEAD:mcp-shim/tests/acceptance.py)" = "97c2d945c9e40a2fbb19f8648c65c2e4088d2a96"
+          "$py" ../recipe/.github/fastsh-with-shim/prepare_acceptance.py mcp-shim/tests/acceptance.py "$RUNNER_TEMP/fastsh-v160-acceptance.py"
+          "$py" -u "$RUNNER_TEMP/fastsh-v160-acceptance.py" "../package-check/fastsh-mcp-shim$suffix" "mcp-shim/target/debug/examples/engine_fixture$suffix" "mcp-shim/target/release/examples/engine_fixture$suffix" "../package-check/engine/fastsh$suffix" "target/debug/fastsh$suffix" | tee "$RUNNER_TEMP/shim-acceptance.txt"
+          test "$(grep -c '^PASS ' "$RUNNER_TEMP/shim-acceptance.txt")" = 11
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            test "$(grep -Ec '^WIN32_CHILD_WORKING_SET pid=[1-9][0-9]* image=fastsh-mcp-shim\.exe bytes=[1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt")" = 3
+            grep -Eq '^SHIM_WARM_RSS_SNAPSHOT_BYTES [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
+            grep -Eq '^SHIM_RSS_SNAPSHOT_BYTES [1-9][0-9]* [1-9][0-9]*[[:space:]]*$' "$RUNNER_TEMP/shim-acceptance.txt"
+          fi
+          git diff --exit-code HEAD --
+      - name: Keep only verified release bundle and its checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v160-with-shim-${{ matrix.platform }}
+          path: |
+            package-out/fastsh-v1.6.0-with-shim-${{ matrix.platform }}.${{ matrix.ext }}
+            package-out/SHA256-${{ matrix.platform }}.txt
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  bundle-macos-arm64:
+    # GitHub has no Mac for this. Linux cross-compiles the shim with zig, without an Apple SDK, and packs it with the CLI
+    # that an Intel Mac cross-compiled. Nothing here runs an arm64 binary: there is no acceptance test and no --version
+    # check. BUILD.json says so.
+    if: github.repository == 'ds0chic/fastsh' && github.event.created
+    name: Shim cross-built on Linux, never executed / aarch64-apple-darwin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HOST_TARGET: x86_64-unknown-linux-gnu
+      NATIVE_TARGET: aarch64-apple-darwin
+      PLATFORM: macos-arm64
+      CLI_ARTIFACT: fastsh-macos-arm64-cross
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-unknown-linux-gnu
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      # Rust always asks for libiconv. The shim does not use it, so do not make the program depend on it.
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-dead_strip_dylibs
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: recipe
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Select the exact Apple Silicon CLI from the pull request run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 recipe/.github/fastsh-with-shim/select_cli.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: ds0chic/fastsh
+          github-token: ${{ github.token }}
+          run-id: ${{ env.MAC_CLI_RUN }}
+          artifact-ids: ${{ env.CLI_ARTIFACT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: cli-input
+      - name: Verify source, shim, recipe, host and compiler
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C source rev-parse HEAD:mcp-shim)" = "$SHIM_TREE"
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C recipe rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $SOURCE_SHA"
+          git -C recipe diff-tree --no-commit-id --name-status -r HEAD > "$RUNNER_TEMP/recipe-paths.txt"
+          printf 'A\t%s\n' .github/fastsh-with-shim/README.md .github/fastsh-with-shim/assemble.py .github/fastsh-with-shim/check_macho.py .github/fastsh-with-shim/package.py .github/fastsh-with-shim/prepare_acceptance.py .github/fastsh-with-shim/producer-lock.json .github/fastsh-with-shim/select_cli.py .github/fastsh-with-shim/verify_cli.py .github/fastsh-with-shim/zig-requirements.txt .github/workflows/fastsh-with-shim-v160.yml | diff - "$RUNNER_TEMP/recipe-paths.txt"
+          test -z "$(git -C source status --porcelain)"
+          test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup target add "$NATIVE_TARGET"
+          rustc -vV | grep -Fx "host: $HOST_TARGET"
+          rustc -V | grep -E '^rustc 1\.100\.1 '
+      - name: Verify the CLI and test the Mach-O checker on it
+        run: |
+          set -euo pipefail
+          python3 recipe/.github/fastsh-with-shim/verify_cli.py
+          python3 recipe/.github/fastsh-with-shim/check_macho.py verified-engine/fastsh
+          # One changed byte must fail, or the checker proves nothing.
+          python3 - "$RUNNER_TEMP/damaged" <<'PY'
+          import pathlib, sys
+          data = bytearray(pathlib.Path("verified-engine/fastsh").read_bytes())
+          data[len(data) // 2] ^= 1
+          pathlib.Path(sys.argv[1]).write_bytes(data)
+          PY
+          if python3 recipe/.github/fastsh-with-shim/check_macho.py "$RUNNER_TEMP/damaged" 2> "$RUNNER_TEMP/damaged.txt"; then exit 1; fi
+          grep -E '^ValueError: page [0-9]+ does not match its hash$' "$RUNNER_TEMP/damaged.txt"
+      - name: Install the pinned zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/python3" -m pip install --require-hashes --only-binary :all: --no-deps -r recipe/.github/fastsh-with-shim/zig-requirements.txt
+          cargo install --locked --version 0.25.1 --root "$RUNNER_TEMP/zigbuild" cargo-zigbuild
+          test "$("$RUNNER_TEMP/zig/bin/python3" -m ziglang version)" = 0.17.1
+          test "$("$RUNNER_TEMP/zigbuild/bin/cargo-zigbuild" --version)" = "cargo-zigbuild 0.25.1"
+          echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/zig/bin/python3" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - name: Shim format and tests on the Linux host, Clippy for both, arm64 macOS release build
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path mcp-shim/Cargo.toml --check
+          cargo test --manifest-path mcp-shim/Cargo.toml --locked --all-targets --no-fail-fast
+          cargo clippy --manifest-path mcp-shim/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path mcp-shim/Cargo.toml --locked --all-targets --target "$NATIVE_TARGET" -- -D warnings
+          # A warning about xcrun is expected: there is no Apple SDK here, and none is needed.
+          cargo zigbuild --manifest-path mcp-shim/Cargo.toml --locked --release --bins --target "$NATIVE_TARGET"
+      - name: Package with notices, check CPU type, minimum macOS, libraries, signature and checksums
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          (cd source && python3 ../recipe/.github/fastsh-with-shim/package.py "$NATIVE_TARGET" && git diff --exit-code HEAD --)
+          (cd package-out && sha256sum --strict -c SHA256-macos-arm64.txt)
+          mkdir extracted
+          tar -xzf package-out/fastsh-v1.6.0-with-shim-macos-arm64.tar.gz -C extracted
+          cmp extracted/fastsh-mcp-shim "source/mcp-shim/target/$NATIVE_TARGET/release/fastsh-mcp-shim"
+          cmp extracted/engine/fastsh verified-engine/fastsh
+          python3 - <<'PY' > "$RUNNER_TEMP/files.txt"
+          import json
+          for name, item in json.load(open("extracted/BUILD.json"))["files"].items():
+              print(item["sha256"], "", name)
+          PY
+          (cd extracted && sha256sum --strict -c "$RUNNER_TEMP/files.txt")
+          test "$(cd extracted && find . -type f ! -name BUILD.json | wc -l)" -eq "$(wc -l < "$RUNNER_TEMP/files.txt")"
+          test -x extracted/fastsh-mcp-shim
+          test -x extracted/engine/fastsh
+          python3 recipe/.github/fastsh-with-shim/check_macho.py extracted/fastsh-mcp-shim extracted/engine/fastsh
+      - name: Keep only the checked release bundle and its checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v160-with-shim-macos-arm64
+          path: |
+            package-out/fastsh-v1.6.0-with-shim-macos-arm64.tar.gz
+            package-out/SHA256-macos-arm64.txt
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  assemble:
+    # Collects the complete asset set. Publishing stays a separate, manual step.
+    name: v1.6.0 asset set (no publishing)
+    needs: [bundle, bundle-macos-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: recipe
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Select the exact six CLIs and the desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C recipe rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 recipe/.github/fastsh-with-shim/select_cli.py all
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: ds0chic/fastsh
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CLI_RUN }}
+          artifact-ids: ${{ env.RELEASE_ARTIFACT_IDS }}
+          digest-mismatch: error
+          path: cli/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: ds0chic/fastsh
+          github-token: ${{ github.token }}
+          run-id: ${{ env.MAC_CLI_RUN }}
+          artifact-ids: ${{ env.MAC_ARTIFACT_IDS }}
+          digest-mismatch: error
+          path: cli/mac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: v160-with-shim-*
+          merge-multiple: true
+          digest-mismatch: error
+          path: shim
+      - name: Verify every checksum and collect the 15 assets
+        run: |
+          set -euo pipefail
+          mkdir documents
+          cp source/LICENSE documents/
+          # The dependency set has not changed since this inventory (same Cargo.lock entries). Its hash is in the lock.
+          curl -fsSL --retry 5 --retry-all-errors -o documents/THIRD_PARTY_LICENSES.txt https://github.com/ds0chic/fastsh/releases/download/v1.5.8/THIRD_PARTY_LICENSES.txt
+          python3 recipe/.github/fastsh-with-shim/assemble.py cli shim documents assets
+          (cd assets && sha256sum --strict -c SHA256SUMS.txt)
+          tar -xzOf assets/fastsh-linux-x86_64.tar.gz fastsh > "$RUNNER_TEMP/fastsh"
+          chmod +x "$RUNNER_TEMP/fastsh"
+          test "$("$RUNNER_TEMP/fastsh" --version)" = "fastsh 1.6.0"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fastsh-v1.6.0-release-assets
+          path: assets/
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error

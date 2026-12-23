@@ -1,0 +1,123 @@
+{
+  "artifacts": {
+    "fastsh-desktop-windows-x86_64": {
+      "artifact": 17644286548,
+      "attempt": 1,
+      "bytes": 9847520,
+      "digest": "sha256:40c96fa76fe28ee9b530047255248f37a1b3b7825acbcff85dccb5d23c3ed4e2",
+      "job": 158424728377,
+      "producer": "release"
+    },
+    "fastsh-linux-arm64": {
+      "artifact": 17642835330,
+      "attempt": 1,
+      "bytes": 5788910,
+      "digest": "sha256:9704437e6e1892b550817252e0b8276321dd711f6c3d815917561d894538cab9",
+      "job": 158417948457,
+      "producer": "release"
+    },
+    "fastsh-linux-x86_64": {
+      "artifact": 17642158030,
+      "attempt": 1,
+      "bytes": 6118618,
+      "digest": "sha256:3cf49aae8279484ad154f3b90bdb9f023d1076f21b3b72b6dad0dc7041f09ba4",
+      "job": 158417948110,
+      "producer": "release"
+    },
+    "fastsh-macos-arm64-cross": {
+      "artifact": 17633783867,
+      "attempt": 1,
+      "bytes": 5639058,
+      "digest": "sha256:6041fb6ce33d40fa5067a290f040969ba43dedaea66bcc3cca4214958d4ade5c",
+      "job": 158351916668,
+      "producer": "mac"
+    },
+    "fastsh-macos-x86_64": {
+      "artifact": 17633549387,
+      "attempt": 1,
+      "bytes": 5962380,
+      "digest": "sha256:593fe149db6c3fe8392fa6dcdc5f8d6471cdd6dae7dc3a3f591760d2842951ef",
+      "job": 158351916667,
+      "producer": "mac"
+    },
+    "fastsh-windows-amd64": {
+      "artifact": 17642705584,
+      "attempt": 1,
+      "bytes": 7069238,
+      "digest": "sha256:6377e17d32460fa08fb98359408c00de7b0a38756a09bc4ff5b0e38b3fc3b3a9",
+      "job": 158417947406,
+      "producer": "release"
+    },
+    "fastsh-windows-arm64": {
+      "artifact": 17643206058,
+      "attempt": 1,
+      "bytes": 6671347,
+      "digest": "sha256:b4ce3533aee042c73bd9687814b0b8c1201c3d4e89036ca68b77fd80b02c700e",
+      "job": 158417947806,
+      "producer": "release"
+    }
+  },
+  "native_payloads": {
+    "fastsh-linux-arm64": {
+      "asset_sha256": "abf8117530f65b31c67876d2d391c8416e2298c773c91775ebe2ac6a7b6b1028",
+      "binary_sha256": "1f7a82df03bdf4a40221fd37759590bd289de53569d0d219cf688df56919328f",
+      "name": "fastsh-linux-arm64.tar.gz",
+      "target": "aarch64-unknown-linux-gnu"
+    },
+    "fastsh-linux-x86_64": {
+      "asset_sha256": "305ddfaa99231843060afde463c1a1ced3ee2b2c0845a1e86f2fb5b460f42cde",
+      "binary_sha256": "25d954ce0ed33b4fa934f1fe2da1810983d017a9b15b16dfccc42a2ff93aa7af",
+      "name": "fastsh-linux-x86_64.tar.gz",
+      "target": "x86_64-unknown-linux-gnu"
+    },
+    "fastsh-macos-arm64-cross": {
+      "asset_sha256": "da8835caf34364f8f54576d0ee067a6f9a0f8b12704092ef5e481dc582848257",
+      "binary_sha256": "20dd40760baeeeb767bb1e9a91bc7bbf9bb172a352a161e23224bb67875676a2",
+      "name": "fastsh-macos-arm64.tar.gz",
+      "target": "aarch64-apple-darwin"
+    },
+    "fastsh-macos-x86_64": {
+      "asset_sha256": "d9534ec437f115c9b1cb72a06fde8cafc718452907e3c47ca7d460b36773a635",
+      "binary_sha256": "41b70b26cf75e819e62cc35d8dae6b8531855ff63cd2275c7a1610bdb160fc2e",
+      "name": "fastsh-macos-x86_64.tar.gz",
+      "target": "x86_64-apple-darwin"
+    },
+    "fastsh-windows-amd64": {
+      "asset_sha256": "65311bd8b72f5de47a28ebd546b42449d8f3e411ce2ccd74a8bf91e1819dca44",
+      "binary_sha256": "65311bd8b72f5de47a28ebd546b42449d8f3e411ce2ccd74a8bf91e1819dca44",
+      "name": "fastsh-windows-x86_64.exe",
+      "target": "x86_64-pc-windows-msvc"
+    },
+    "fastsh-windows-arm64": {
+      "asset_sha256": "69d36ccb32390c9105fe044ec6eb61a266a87bdf525dfe8a70ae4b6763e4dca5",
+      "binary_sha256": "69d36ccb32390c9105fe044ec6eb61a266a87bdf525dfe8a70ae4b6763e4dca5",
+      "name": "fastsh-windows-arm64.exe",
+      "target": "aarch64-pc-windows-msvc"
+    }
+  },
+  "other_assets": {
+    "LICENSE": "8017a4154d76377dd73912803cfd561bbdeade7f6e9be1722c73adab6e1c186d",
+    "THIRD_PARTY_LICENSES.txt": "cd6cfcd3eabea0f72dbaf02a3ba040f17e054bd64f35f984e4e0cc6bbcf63055",
+    "fastsh-desktop-windows-x86_64.zip": "4faf92f06bd25db883055143b168abf76d8e5ac870ad6be6aa82c6b2843a76f7"
+  },
+  "producers": {
+    "mac": {
+      "branch": "feat/upstream-160-ideas",
+      "built_commit": "3959b0bc219b619dfd154ec1142fce3c03cf1f05",
+      "event": "pull_request",
+      "head_sha": "f630b3a9ea1980b29ed7e8f6f9e288885a2ae7f5",
+      "run": 51263753511,
+      "workflow": ".github/workflows/unix-native.yml"
+    },
+    "release": {
+      "branch": "release/fastsh-1.6.0",
+      "built_commit": "4ece353de6b97877498799b69af3d427738699ea",
+      "event": "workflow_dispatch",
+      "head_sha": "4ece353de6b97877498799b69af3d427738699ea",
+      "run": 51283888548,
+      "workflow": ".github/workflows/combined-v1.5.6.yml"
+    }
+  },
+  "source": "4ece353de6b97877498799b69af3d427738699ea",
+  "source_tree": "c4ccff9d5af199e736cb4c8d47baac9726c31318"
+}
