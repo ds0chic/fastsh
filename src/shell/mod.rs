@@ -2,6 +2,7 @@ mod batch;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;
+mod heredoc;
 mod preprocess;
 pub(crate) mod search;
 mod text_ops;
@@ -4265,25 +4266,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heredoc_diagnostics_distinguish_literal_text_and_supported_inputs() {
-        use super::preprocess::check_remaining_heredocs;
-        for cmd in [
-            "echo '<<END'",
-            "echo \"<<END\"",
-            "echo $((1 << 2))",
-            "cat <<< 'notes'",
-            "echo ok # <<END",
-            "cat <&0",
+    async fn heredoc_operators_in_literal_text_are_not_heredocs() {
+        for (cmd, want) in [
+            ("echo '<<END'", "<<END\n"),
+            ("echo \"<<END\"", "<<END\n"),
+            ("echo $((1 << 2))", "4\n"),
+            ("echo ok # <<END", "ok\n"),
         ] {
-            assert!(check_remaining_heredocs(cmd).is_ok(), "{cmd}");
-        }
-        for cmd in [
-            "cat <<END\nreport\nEND",
-            "cat <<'END'\nreport",
-            "cat <<END\n${report.title}\nEND",
-        ] {
-            let err = run_command(cmd, None, None).await.unwrap_err().to_string();
-            assert!(err.contains("unsupported heredoc"), "{cmd}: {err}");
+            assert_eq!(run_command(cmd, None, None).await.unwrap().stdout, want, "{cmd}");
         }
         let out = run_command(
             "echo $((1 << 2)); cat <<-'END'\n\tliteral <<DOC\n\tEND\ncat <<< 'ok'",
@@ -4293,42 +4283,8 @@ mod tests {
         assert_eq!(out.stdout, "4\nliteral <<DOC\nok\n");
     }
 
-    #[test]
-    fn here_string_lowering_rewrites_and_rejects() {
-        use super::preprocess::lower_here_strings;
-        assert_eq!(
-            lower_here_strings("cat <<< hello"),
-            "( printf '%s\\n' hello | cat )"
-        );
-        assert_eq!(
-            lower_here_strings("cat <<< 'literal $HOME'"),
-            "( printf '%s\\n' 'literal $HOME' | cat )"
-        );
-        assert_eq!(
-            lower_here_strings("cat <<< \"file-bytes\" > out.txt"),
-            "( printf '%s\\n' \"file-bytes\" | cat  > out.txt )"
-        );
-        assert_eq!(
-            lower_here_strings("cat > out.txt <<< \"file-bytes\""),
-            "( printf '%s\\n' \"file-bytes\" | cat > out.txt )"
-        );
-        // Everything unlowerable stays byte-identical for the parser to reject.
-        for cmd in [
-            "cat <<< a <<< b",
-            "echo a | cat <<< b",
-            "cat <<<",
-            "cd <<< /tmp",
-            "cat < in.txt <<< hi",
-            "cat <<< hi < in.txt",
-            "cat 2<<< hi",
-            "echo plain",
-        ] {
-            assert_eq!(lower_here_strings(cmd), cmd, "must stay unchanged: {cmd}");
-        }
-    }
-
     #[tokio::test]
-    async fn here_string_lowering_end_to_end() {
+    async fn here_strings_end_to_end() {
         let base = std::env::temp_dir().join(format!("fastsh_hs_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -4386,25 +4342,6 @@ mod tests {
             .unwrap();
         assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
         assert_eq!(r.stdout, "fallback\n");
-
-        // Unlowerable forms deterministically fail in the parser.
-        for cmd in [
-            "cat < in.txt <<< hi",
-            "cat <<< hi < in.txt",
-            "cat <<< a <<< b",
-            "echo a | cat <<< b",
-            "cat <<<",
-            "cd <<< /tmp",
-            "cat 2<<< bad_fd",
-        ] {
-            let err = run_command(cmd, Some(&cwd), None)
-                .await
-                .expect_err(&format!("{cmd} must fail to parse"));
-            assert!(
-                err.to_string().contains("Expected redirect path."),
-                "{cmd} error: {err}"
-            );
-        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -6365,7 +6302,7 @@ mod tests {
 
         let unquoted_hd_deep = format!("cat <<EOF\n{}echo hi{}\nEOF", "$( ".repeat(30), " )".repeat(30));
         assert!(
-            preprocess::validate_shell_complexity(&unquoted_hd_deep).is_err(),
+            run_command(&unquoted_hd_deep, None, None).await.is_err(),
             "deeply nested expansions inside unquoted heredoc must still be rejected"
         );
 
