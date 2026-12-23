@@ -391,6 +391,8 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if s.is_empty() { ".".to_string() } else { s }
 }
 
+/// The lines of all inputs, each with its ending. A last line without one gets the ending
+/// of the line before it.
 pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     files: &[String],
     cwd: &Path,
@@ -398,7 +400,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     stdin: &mut R,
     cmd_name: &str,
     stderr: &mut W,
-) -> Result<Vec<String>, i32> {
+) -> Result<Vec<(String, &'static str)>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -416,7 +418,14 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
         } else {
             read_text_file(&f, cwd, ctx, cmd_name, stderr)?
         };
-        lines.extend(text_lines(&text, false).map(str::to_string));
+        let mut usual = "\n";
+        lines.extend(text.split_inclusive('\n').map(|line| {
+            let (body, ending) = split_line_ending(line);
+            if !ending.is_empty() {
+                usual = ending;
+            }
+            (body.to_string(), usual)
+        }));
     }
     Ok(lines)
 }
@@ -451,6 +460,17 @@ pub(super) fn read_text_file<W: Write + ?Sized>(
             let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
             Err(2)
         }
+    }
+}
+
+/// Splits a line from its ending: CRLF, LF or nothing.
+pub(super) fn split_line_ending(line: &str) -> (&str, &'static str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
     }
 }
 

@@ -18,7 +18,8 @@ use super::fence::{
     ExecCtx, PathAccess,
 };
 use super::fs_ops::{
-    arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, filter_io, PipeReadAdapter, TextBlocks,
+    arg_strings, read_text_file, read_text_inputs, split_line_ending, text_lines, FileStamp, filter_io, PipeReadAdapter,
+    TextBlocks,
 };
 use super::search::basic_regex_to_rust;
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
@@ -133,6 +134,7 @@ struct SortKeyVal {
 
 struct SortItem {
     line: String,
+    ending: &'static str,
     keys: Vec<SortKeyVal>,
 }
 
@@ -424,7 +426,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
 
     let mut items: Vec<SortItem> = lines
         .into_iter()
-        .map(|line| {
+        .map(|(line, ending)| {
             let keys = key_specs
                 .iter()
                 .map(|&spec| {
@@ -440,7 +442,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     SortKeyVal { start, end, num }
                 })
                 .collect();
-            SortItem { line, keys }
+            SortItem { line, ending, keys }
         })
         .collect();
 
@@ -482,12 +484,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     if !items.is_empty() {
-        let mut out = items
-            .iter()
-            .map(|item| item.line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        out.push('\n');
+        let out: String = items.iter().flat_map(|item| [item.line.as_str(), item.ending]).collect();
         let _ = stdout.write_all(out.as_bytes());
     }
     0
@@ -681,21 +678,13 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
         } else {
             text
         };
-        Box::new(text.split_inclusive('\n').map(|line| {
-            if let Some(body) = line.strip_suffix("\r\n") {
-                (body, "\r\n")
-            } else if let Some(body) = line.strip_suffix('\n') {
-                (body, "\n")
-            } else {
-                (line, "")
-            }
-        }))
+        Box::new(text.split_inclusive('\n').map(split_line_ending))
     } else {
         normal = match read_text_inputs(input_files, cwd, ctx, stdin, "uniq", stderr) {
             Ok(lines) => lines,
             Err(code) => return code,
         };
-        Box::new(normal.iter().map(|line| (line.as_str(), "\n")))
+        Box::new(normal.iter().map(|(line, ending)| (line.as_str(), *ending)))
     };
     for (line, ending) in lines {
         if aborted() {
@@ -2451,8 +2440,11 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Runs sed on `input` and returns `(exit code, stdout, stderr)`.
-    fn sed(args: &[&str], input: &str) -> (i32, String, String) {
+    type Stdin = std::io::Cursor<Vec<u8>>;
+    type Tool = fn(&[String], &std::path::Path, &super::ExecCtx, &mut Stdin, &mut Vec<u8>, &mut Vec<u8>) -> i32;
+
+    /// Runs a built-in on `input` and returns `(exit code, stdout, stderr)`.
+    fn run(tool: Tool, args: &[&str], input: &str) -> (i32, String, String) {
         let ctx = super::ExecCtx {
             stats: Default::default(),
             root: None,
@@ -2461,15 +2453,27 @@ mod tests {
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = super::run_sed_sync(
-            &args,
-            &std::env::temp_dir(),
-            &ctx,
-            &mut input.as_bytes(),
-            &mut out,
-            &mut err,
-        );
+        let code = tool(&args, &std::env::temp_dir(), &ctx, &mut Stdin::new(input.into()), &mut out, &mut err);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn sed(args: &[&str], input: &str) -> (i32, String, String) {
+        run(super::run_sed_sync, args, input)
+    }
+
+    #[test]
+    fn sort_and_uniq_keep_line_endings_out_of_the_comparison() {
+        let (sort, uniq): (Tool, Tool) = (super::run_sort_sync, super::run_uniq_sync);
+        for (tool, args, input, expected) in [
+            (sort, &[][..], "z\r\ny\r\nx", "x\r\ny\r\nz\r\n"),
+            (sort, &[], "b\r\na\nc", "a\nb\r\nc\n"),
+            (sort, &["-u"], "a\r\nb\na\n", "a\r\nb\n"),
+            (sort, &["-n"], "10\r\n9\r\n", "9\r\n10\r\n"),
+            (uniq, &[], "a\r\na\r\nb\nb", "a\r\nb\n"),
+            (uniq, &["-c"], "a\r\na", "      2 a\r\n"),
+        ] {
+            assert_eq!(run(tool, args, input), (0, expected.into(), String::new()), "{args:?} {input:?}");
+        }
     }
 
     // Every expectation below is the output of GNU sed 4.9.
