@@ -31,7 +31,7 @@ use crate::encoding::{
     BlockDecoder, EncodingMode, FALLBACK_PROBE_BYTES,
 };
 use crate::workspace_cache::{
-    self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeLookup,
+    self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeGeneration, TreeLookup,
 };
 
 use super::exec::dispatch_subcommand;
@@ -66,12 +66,12 @@ impl WalkCacheState {
     }
 }
 
-// Keep the content generations from *before* the walk with the watcher
-// that owns this root. A tree epoch alone does not cover in-place writes.
+// Keep the generations from *before* the walk with the watcher that owns
+// this root. That of the tree does not cover in-place writes.
 struct WatchedWalk<'a> {
     root: &'a PathBuf,
     watcher: Arc<DirWatcher>,
-    tree_epoch: u64,
+    tree: TreeGeneration,
     content_epochs: (u64, u64),
     entries: Vec<CachedFileEntry>,
     bytes: Vec<CachedByteRecord>,
@@ -80,12 +80,12 @@ struct WatchedWalk<'a> {
 
 impl<'a> WatchedWalk<'a> {
     fn begin(cache: &workspace_cache::WorkspaceCache, root: &'a PathBuf) -> Option<Self> {
-        let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
+        let (watcher, tree) = cache.begin_watched_walk(root)?;
         Some(Self {
             root,
             content_epochs: watcher.snapshot_epochs(),
             watcher,
-            tree_epoch,
+            tree,
             entries: Vec::new(),
             bytes: Vec::new(),
             binaries: Vec::new(),
@@ -107,7 +107,7 @@ impl<'a> WatchedWalk<'a> {
             std::mem::take(&mut self.entries),
             skipped,
             applied_default_noise,
-            Some((self.watcher.clone(), self.tree_epoch)),
+            Some((self.watcher.clone(), self.tree.clone())),
         );
     }
 
@@ -762,7 +762,6 @@ impl WorkspaceWalk {
         }
 
         let permit = WalkPermit::acquire();
-        let apply_default_noise = cfg.apply_default_noise(cfg.roots);
         let walk_ticket = if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             WatchedWalk::begin(cache, &cfg.roots[0])
         } else {
@@ -819,6 +818,8 @@ impl WorkspaceWalk {
         } else {
             Vec::new()
         };
+        // It depends on ignore files, which the tickets watch.
+        let apply_default_noise = cfg.apply_default_noise(cfg.roots);
         let record_tree_multi =
             !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
         // Cache the unfiltered tree when this walk owns the cold-cache build, including globbed walks.

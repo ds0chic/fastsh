@@ -163,6 +163,8 @@ pub struct WorkspaceCache {
 
 // No directory-watch ticket or singleflight leader can be issued on this backend.
 pub enum DirWatcher {}
+#[derive(Clone)]
+pub struct TreeGeneration;
 pub enum TreeBuildGuard {}
 
 impl DirWatcher {
@@ -237,7 +239,7 @@ impl WorkspaceCache {
         });
     }
 
-    pub fn begin_watched_walk(&self, _: &Path) -> Option<(Arc<DirWatcher>, u64)> {
+    pub fn begin_watched_walk(&self, _: &Path) -> Option<(Arc<DirWatcher>, TreeGeneration)> {
         None
     }
     pub fn get_tree(
@@ -269,7 +271,7 @@ impl WorkspaceCache {
         _: Vec<CachedFileEntry>,
         _: usize,
         _: bool,
-        _: Option<(Arc<DirWatcher>, u64)>,
+        _: Option<(Arc<DirWatcher>, TreeGeneration)>,
     ) {
     }
     pub fn put_file_bytes_batch(&self, _: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>) {}
