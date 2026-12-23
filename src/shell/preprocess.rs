@@ -4811,7 +4811,7 @@ fn parts_contain_expansion(parts: &[WordPart]) -> bool {
 
 fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
     parts.iter().any(|p| match p {
-        WordPart::Command(sub) => list_needs_bash_rewrite(sub) || list_has_lowercase_shell_var(sub),
+        WordPart::Command(sub) => list_needs_bash_rewrite(sub, false) || list_has_lowercase_shell_var(sub),
         WordPart::Quoted(inner) => parts_have_nested_bash_rewrite(inner),
         WordPart::Brace(words) => words
             .iter()
@@ -4835,7 +4835,7 @@ fn word_needs_bash_eval(w: &parser::Word) -> bool {
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
         WordPart::Command(sub) => {
             is_param_subst_list(sub).is_some()
-                || list_needs_bash_rewrite(sub)
+                || list_needs_bash_rewrite(sub, false)
                 || list_has_lowercase_shell_var(sub)
         }
         WordPart::Brace(words) => words.iter().any(word_needs_bash_eval),
@@ -4871,30 +4871,40 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
     false
 }
 
-fn list_needs_bash_rewrite(list: &SequentialList) -> bool {
-    list.items.iter().any(|item| seq_needs_bash_rewrite(&item.sequence))
+/// Whether `rewrite_words_list` changes a command substitution. If not, deno runs it
+/// as it is on Windows. `piped` is the same as there.
+fn list_needs_bash_rewrite(list: &SequentialList, piped: bool) -> bool {
+    list.items.iter().any(|item| seq_needs_bash_rewrite(&item.sequence, piped))
 }
 
-fn seq_needs_bash_rewrite(seq: &Sequence) -> bool {
+fn seq_needs_bash_rewrite(seq: &Sequence, piped: bool) -> bool {
     match seq {
         Sequence::ShellVar(ev) => word_needs_assign_eval(&ev.value),
-        Sequence::Pipeline(p) => pipeline_needs_bash_rewrite(&p.inner),
+        // See `contain_pipeline`.
+        Sequence::Pipeline(Pipeline { inner: PipelineInner::PipeSequence(_), .. }) if piped => true,
+        Sequence::Pipeline(p) => pipeline_needs_bash_rewrite(&p.inner, piped),
         Sequence::BooleanList(b) => {
-            seq_needs_bash_rewrite(&b.current) || seq_needs_bash_rewrite(&b.next)
+            seq_needs_bash_rewrite(&b.current, piped) || seq_needs_bash_rewrite(&b.next, piped)
         }
     }
 }
 
-fn pipeline_needs_bash_rewrite(inner: &PipelineInner) -> bool {
+fn pipeline_needs_bash_rewrite(inner: &PipelineInner, piped: bool) -> bool {
     match inner {
-        PipelineInner::Command(c) => cmd_needs_bash_rewrite(c),
+        PipelineInner::Command(c) => cmd_needs_bash_rewrite(c, piped),
         PipelineInner::PipeSequence(ps) => {
-            cmd_needs_bash_rewrite(&ps.current) || pipeline_needs_bash_rewrite(&ps.next)
+            cmd_needs_bash_rewrite(&ps.current, true) || pipeline_needs_bash_rewrite(&ps.next, piped)
         }
     }
 }
 
-fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
+/// Redirects do not see the variables in front of their command.
+fn redirects_after_variables(simple: &parser::SimpleCommand) -> bool {
+    !simple.env_vars.is_empty()
+        && simple.args.first().and_then(literal_word_text).as_deref() == Some(MULTI_REDIR_INTERNAL)
+}
+
+fn cmd_needs_bash_rewrite(cmd: &parser::Command, piped: bool) -> bool {
     if cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval) {
         return true;
     }
@@ -4902,8 +4912,9 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
         CommandInner::Simple(s) => {
             s.args.iter().any(word_needs_bash_eval)
                 || s.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
+                || redirects_after_variables(s)
         }
-        CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub),
+        CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub, piped || cmd.redirect.is_some()),
     }
 }
 
@@ -5030,10 +5041,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
                 .any(|w| word_needs_own_expansion(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs
-                // Redirects do not see the variables in front of their command.
-                || (!simple.env_vars.is_empty()
-                    && simple.args.first().and_then(literal_word_text).as_deref()
-                        == Some(MULTI_REDIR_INTERNAL));
+                || redirects_after_variables(simple);
             if cmd_needs {
                 let saved_redir = if redir_needs {
                     cmd.redirect.take()
@@ -5260,6 +5268,7 @@ mod tests {
             ("echo z >f; cat 0<f", "z\n", 0),
             ("printf '%s|' 2>&1 bc 'x y' \"$((1+1))\"", "bc|x y|2|", 0),
             ("V=1 >f echo $V x; cat f", "x\n", 0),
+            ("V=0; echo $(V=1 echo x >f$V 2>&1); ls", "\nf0\n", 0),
             ("! >f echo x; echo $?; cat f", "1\nx\n", 0),
             ("! (echo a)>f | cat && echo then || echo else", "else\n", 0),
             ("! (false)>f | false; echo $?", "0\n", 0),
@@ -5310,6 +5319,26 @@ mod tests {
             ("echo a # c\r\necho b", "a\nb\n", 0),
         ])
         .await;
+    }
+
+    /// What `rewrite_shell_words_into` leaves alone on Windows goes to deno unchanged.
+    #[test]
+    fn substitutions_that_deno_cannot_run_are_ours() {
+        for (cmd, ours) in [
+            ("$( (a | b) | c)", true),
+            ("$( (a | b) >&2)", true),
+            ("$( ( (x && a | b; c); d) | e)", true),
+            ("x{y,$( (a | b) | c)}", true),
+            ("$(V=1 a >f 2>&1)", true),
+            ("$( (a; b) | c | d)", false),
+        ] {
+            let lowered = lower_command(&format!("echo {cmd}"), &RewriteTable::default()).unwrap();
+            let list = parse_lowered(&lowered).unwrap();
+            let Sequence::Pipeline(Pipeline { inner: PipelineInner::Command(command), .. }) = &list.items[0].sequence else {
+                panic!("{cmd}");
+            };
+            assert_eq!(cmd_needs_bash_rewrite(command, false), ours, "{cmd}");
+        }
     }
 
     /// The parser would run a part of these as a command of its own.
