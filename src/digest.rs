@@ -3136,6 +3136,180 @@ fn smart_digest_with_policy_and_structure(
         }
         _ => DocProfile::analyze(text, kind_hint, true),
     };
+    // `fetch` refuses `--section` for anything else, whatever the text looks like.
+    let has_sections = kind_hint == Some("md");
+    // Fetched pages are documents: what they say about errors is not a result.
+    let local = !matches!(jump_hint, JumpHint::Web { .. }) && !has_sections;
+    let notes = local.then(|| OutputNotes::collect(&profile, text)).flatten();
+    let digest = |budget, notes| {
+        render_digest(
+            &profile, text, budget, has_sections, line_offset, jump_hint, log_policy, notes,
+        )
+    };
+    match &notes {
+        Some(notes) if budget_bytes >= 300 => {
+            let share = (budget_bytes / 4).max(200).min(budget_bytes / 2);
+            let mut out = digest(budget_bytes - notes.render("", line_offset, share).len(), None);
+            let left = budget_bytes.saturating_sub(out.len());
+            out.push_str(&notes.render(&out, line_offset, left.min(share)));
+            out
+        }
+        notes => digest(budget_bytes, notes.as_ref()),
+    }
+}
+
+/// Lines of command output that a digest by structure would drop without a word:
+/// failures and the closing summary.
+struct OutputNotes<'a> {
+    lines: Vec<&'a str>,
+    /// Lines that report a failure, with what belongs to them.
+    reports: Vec<DiagBlock>,
+    /// Lines with an error word that may be documentation or source code.
+    mentions: Vec<DiagBlock>,
+    last: Option<usize>,
+}
+
+impl<'a> OutputNotes<'a> {
+    fn collect(profile: &DocProfile<'_>, text: &'a str) -> Option<Self> {
+        let kind = profile.kind;
+        if matches!(kind, DocKind::BuildLog | DocKind::Flat) || profile.parsed_json.is_some() {
+            return None;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let (mut reports, mut mentions) = (Vec::new(), Vec::new());
+        for block in extract_diagnostic_blocks_with_signals(&lines, None).0 {
+            // Rows and records stand alone. Elsewhere a trace may follow.
+            let alone = matches!(kind, DocKind::Table | DocKind::Json);
+            let mut next = block.start_idx;
+            while next <= block.end_idx {
+                let end_idx = if alone { next } else { block.end_idx };
+                let one = DiagBlock { start_idx: next, end_idx };
+                match line_reports_error(&lines[next..=end_idx], kind) {
+                    Some(true) => reports.push(one),
+                    Some(false) => mentions.push(one),
+                    None => {}
+                }
+                next = end_idx + 1;
+            }
+        }
+        // The last JSON record is shown anyway, and the end of a hunk sums up nothing.
+        let last = lines
+            .iter()
+            .rposition(|l| l.bytes().filter(u8::is_ascii_alphanumeric).count() >= 4)
+            .filter(|&idx| match kind {
+                DocKind::Diff => false,
+                DocKind::Json => !lines[idx].trim_start().starts_with(['{', '[']),
+                _ => true,
+            });
+        let any = !reports.is_empty() || !mentions.is_empty() || last.is_some();
+        any.then_some(Self { lines, reports, mentions, last })
+    }
+
+    /// Leaves out what `digest` already has. Starts with a line break unless empty.
+    fn render(&self, digest: &str, line_offset: usize, max_bytes: usize) -> String {
+        const MAX_MENTIONS: usize = 5;
+        // Equal lines count one by one: showing the first says nothing about the rest.
+        let mut shown: HashMap<&str, usize> = HashMap::new();
+        for line in digest.lines() {
+            *shown.entry(line.trim()).or_default() += 1;
+        }
+        let last = self.last.filter(|&idx| !shown.contains_key(self.lines[idx].trim()));
+        let mut hidden = |blocks: &[DiagBlock]| -> Vec<DiagBlock> {
+            let mut is_shown = |line: &&str| match shown.get_mut(line.trim()) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            };
+            let mut is_hidden = |b: &&DiagBlock| {
+                !self.lines[b.start_idx..=b.end_idx].iter().all(&mut is_shown)
+            };
+            blocks.iter().filter(|b| is_hidden(b)).copied().collect()
+        };
+        let mut out = String::new();
+        let last = last.map(|idx| {
+            let line = truncate_diag_line_utf8(self.lines[idx], (max_bytes / 4).min(240));
+            format!("\n--- last line ---\nL{}: {line}", idx + 1 + line_offset)
+        });
+        let budget = max_bytes.saturating_sub(last.as_ref().map_or(0, String::len));
+        let (reports, mentions) = (hidden(&self.reports), hidden(&self.mentions));
+        let mention_note = if reports.is_empty() && mentions.len() <= MAX_MENTIONS {
+            String::new()
+        } else if let Some(first) = mentions.first() {
+            format!(
+                "\n[{} more line(s) not shown mention errors, the first at L{}]",
+                mentions.len(),
+                first.start_idx + 1 + line_offset
+            )
+        } else {
+            String::new()
+        };
+        let (blocks, label) = if !reports.is_empty() {
+            (reports, "error")
+        } else if mention_note.is_empty() {
+            (mentions, "possible error")
+        } else {
+            (Vec::new(), "")
+        };
+        if !blocks.is_empty() {
+            let head = format!("\n--- {} {label} line(s) not shown above ---\n", blocks.len());
+            let (body, ..) = format_diagnostic_blocks_budgeted(
+                &blocks,
+                &self.lines,
+                line_offset,
+                budget.saturating_sub(head.len() + mention_note.len()),
+                label,
+            );
+            out = head + body.trim_end();
+        }
+        out.push_str(&mention_note);
+        out.push_str(last.as_deref().unwrap_or(""));
+        if out.len() > max_bytes {
+            out = output::fit_utf8_fence_safe(&out, max_bytes, output::CutMode::Head);
+        }
+        out
+    }
+}
+
+/// `Some(true)` for a failure, `Some(false)` for a line that only mentions one.
+fn line_reports_error(block: &[&str], kind: DocKind) -> Option<bool> {
+    const FAILED: [&str; 7] = ["error", "err", "fatal", "fail", "failed", "failure", "panic"];
+    let is_failed = |word: &str| FAILED.iter().any(|f| word.trim().eq_ignore_ascii_case(f));
+    let line = block[0];
+    if kind == DocKind::Json {
+        if let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line.trim()) {
+            let failed = record.iter().any(|(key, value)| match value {
+                Value::String(s) => is_failed(s) || (is_failed(key) && !s.is_empty()),
+                Value::Object(o) => is_failed(key) && !o.is_empty(),
+                Value::Bool(b) => is_failed(key) && *b,
+                _ => false,
+            });
+            let mentioned = || record.values().filter_map(Value::as_str).any(|s| output::is_hard_error_line(s.trim()));
+            return if failed { Some(true) } else { mentioned().then_some(false) };
+        }
+    }
+    if kind == DocKind::Table && line.split([',', '|', '\t']).any(|cell| is_failed(cell.trim().trim_matches('"'))) {
+        return Some(true);
+    }
+    // The text of a hunk is source code, and a file name may hold any word.
+    if kind == DocKind::Diff && (line.starts_with(['+', '-', ' ', '@']) || line.starts_with("diff ")) {
+        return None;
+    }
+    Some(block.iter().any(|l| output::is_hard_error_line(l.trim()) && output::is_error_report(l.trim())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_digest(
+    profile: &DocProfile<'_>,
+    text: &str,
+    budget_bytes: usize,
+    has_sections: bool,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+    notes: Option<&OutputNotes<'_>>,
+) -> String {
     let kind = profile.kind;
     let chunks = &profile.chunks;
     let total_lines = profile.total_lines.max(1);
@@ -3159,8 +3333,6 @@ fn smart_digest_with_policy_and_structure(
     let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
     let (sample_range, sample_sec) =
         pick_jump_target(chunks, approx_lead_end, total_lines, line_offset);
-    // `fetch` refuses `--section` for anything else, whatever the text looks like.
-    let has_sections = kind_hint == Some("md");
     let sample_sec = sample_sec.filter(|_| has_sections);
     let jump = format_jump_line(
         jump_hint,
@@ -3172,9 +3344,13 @@ fn smart_digest_with_policy_and_structure(
 
     // Zoom 3: ultra-tight micro-budget (< 300 B)
     if budget_bytes < 300 {
-        if !matches!(jump_hint, JumpHint::Web { .. }) && matches!(kind, DocKind::BuildLog | DocKind::Flat) {
-            let mut err_cnt = 0usize;
-            let mut first_err: Option<(usize, &str)> = None;
+        let mut err_cnt = 0usize;
+        let mut first_err: Option<(usize, &str)> = None;
+        if let Some(notes) = notes {
+            err_cnt = notes.reports.len();
+            first_err = notes.reports.first()
+                .map(|b| (b.start_idx + 1 + line_offset, notes.lines[b.start_idx].trim()));
+        } else if !matches!(jump_hint, JumpHint::Web { .. }) && matches!(kind, DocKind::BuildLog | DocKind::Flat) {
             for (idx, seg) in profile.segments.iter().enumerate() {
                 let sig = profile.line_signals.get(idx).copied().unwrap_or(SIG_UNCOMPUTED);
                 let is_err = if sig == SIG_UNCOMPUTED {
@@ -3189,17 +3365,17 @@ fn smart_digest_with_policy_and_structure(
                     }
                 }
             }
-            if let Some((err_line_no, err_tr)) = first_err {
-                let prefix = format!("[{total_lines} lines · {}B · {err_cnt} err] L{err_line_no}: ", text.len());
-                let avail_err = budget_bytes.saturating_sub(prefix.len() + jump.len() + 2);
-                let err_snip = truncate_diag_line_utf8(err_tr, avail_err.max(16));
-                let card = if jump.is_empty() {
-                    format!("{prefix}{err_snip}")
-                } else {
-                    format!("{prefix}{err_snip}\n{jump}")
-                };
-                return truncate_utf8_fence_safe(&card, budget_bytes);
-            }
+        }
+        if let Some((err_line_no, err_tr)) = first_err {
+            let prefix = format!("[{total_lines} lines · {}B · {err_cnt} err] L{err_line_no}: ", text.len());
+            let avail_err = budget_bytes.saturating_sub(prefix.len() + jump.len() + 2);
+            let err_snip = truncate_diag_line_utf8(err_tr, avail_err.max(16));
+            let card = if jump.is_empty() {
+                format!("{prefix}{err_snip}")
+            } else {
+                format!("{prefix}{err_snip}\n{jump}")
+            };
+            return truncate_utf8_fence_safe(&card, budget_bytes);
         }
         let card = if jump.is_empty() {
             format!("[{total_lines} lines · {}B] {title}", text.len())
@@ -3219,7 +3395,7 @@ fn smart_digest_with_policy_and_structure(
                 || (kind == DocKind::Flat && profile.has_any_error()))
         {
             return digest_build_log_with_profile(
-                &profile,
+                profile,
                 text,
                 budget_bytes,
                 line_offset,
@@ -3271,7 +3447,7 @@ fn smart_digest_with_policy_and_structure(
         ),
         DocKind::Table => digest_table(text, budget_bytes, line_offset, jump_hint),
         DocKind::BuildLog => digest_build_log_with_profile(
-            &profile,
+            profile,
             text,
             budget_bytes,
             line_offset,
@@ -3324,7 +3500,7 @@ fn smart_digest_with_policy_and_structure(
             out
         }
         DocKind::Flat => {
-            digest_flat_thread_with_profile(&profile, text, budget_bytes, line_offset, jump_hint)
+            digest_flat_thread_with_profile(profile, text, budget_bytes, line_offset, jump_hint)
         }
     };
 
@@ -4027,5 +4203,76 @@ mod tests {
             assert!(jump("md").contains("--section \"Two\""), "{}", jump("md"));
             assert!(!jump("text").contains("--section"), "{}", jump("text"));
         }
+    }
+
+    #[test]
+    fn structured_output_keeps_error_lines_and_the_summary() {
+        type Row = fn(usize, bool) -> String;
+        const ERROR: &str = "ERROR: disk quota exceeded, 3 rows were NOT written";
+        let spill = JumpHint::SpillFile { path: "/tmp/full.txt".into(), is_batch: false };
+        // Each builder gets the row numbers that fail.
+        let rows = |row: Row, errors: &[usize]| {
+            (0..900).map(|i| row(i, errors.contains(&i)) + "\n").collect::<String>() + "all done: 899 rows\n"
+        };
+        let markdown = |i, bad| {
+            let head = if i % 30 == 0 { format!("## Phase {i}\n") } else { String::new() };
+            head + &if bad { ERROR.to_string() } else { format!("batch {i} with 200 rows") }
+        };
+        let code = |i, bad| {
+            let head = if i < 3 { "type of record: A\n" } else { "" };
+            head.to_string() + &if bad { ERROR.to_string() } else { format!("batch {i} with 200 rows") }
+        };
+        let csv = |i, bad| format!("{i},2026-12-01,{},200", if bad { "failed" } else { "ok" });
+        let ndjson = |i, bad| format!("{{\"id\":{i},\"level\":\"{}\",\"error\":null}}", if bad { "error" } else { "info" });
+        let cases: [(DocKind, Row, &str); 4] = [
+            (DocKind::Markdown, markdown, ERROR),
+            (DocKind::Code, code, ERROR),
+            (DocKind::Table, csv, "700,2026-12-01,failed,200"),
+            (DocKind::Json, ndjson, "{\"id\":700,\"level\":\"error\",\"error\":null}"),
+        ];
+        for (kind, row, line) in cases {
+            let one = rows(row, &[700]);
+            assert_eq!(classify_doc(&one, None), kind);
+            let at = one.lines().position(|l| l == line).unwrap() + 1;
+            for budget in [250, 600, 1_300, 8_800] {
+                let out = smart_digest(&one, budget, None, 0, &spill);
+                assert!(out.len() <= budget, "{kind:?} {budget}: {}", out.len());
+                assert!(out.contains(&format!("L{at}: {line}")), "{kind:?} {budget}: {out}");
+                assert!(budget < 300 || out.contains("all done: 899 rows"), "{kind:?} {budget}: {out}");
+            }
+            // Too many to show: say how many, and where all of them are.
+            let many = rows(row, &(5..900).step_by(3).collect::<Vec<_>>());
+            let out = smart_digest(&many, 2_400, None, 0, &spill);
+            assert!(out.len() <= 2_400 && out.contains("/tmp/full.txt"), "{kind:?}: {out}");
+            assert!(out.contains(" error line(s) not shown above ---"), "{kind:?}: {out}");
+            assert!(out.contains(" error block(s) omitted]"), "{kind:?}: {out}");
+        }
+
+        // The digest shows equal lines only once.
+        let out = smart_digest(&rows(markdown, &[2, 700]), 2_400, None, 0, &spill);
+        assert!(out.contains("--- 1 error line(s) not shown above ---\nL725: ERROR"), "{out}");
+    }
+
+    #[test]
+    fn documents_that_mention_errors_are_not_flooded() {
+        let spill = JumpHint::SpillFile { path: "/tmp/full.txt".into(), is_batch: false };
+        let mut doc = String::new();
+        for i in 0..300 {
+            if i % 20 == 0 {
+                doc.push_str(&format!("## Part {i}\n"));
+            }
+            doc.push_str(&format!("Step {i} returns an error when the file is gone.\n"));
+        }
+        let out = smart_digest(&doc, 2_400, None, 0, &spill);
+        assert!(!out.contains("line(s) not shown above"), "{out}");
+        assert!(out.contains(" more line(s) not shown mention errors, the first at L"), "{out}");
+
+        // A page is read as a document, and a hunk is source code.
+        let page = smart_digest(&doc, 2_400, Some("md"), 0, &web_hint());
+        assert!(!page.contains("mention errors"), "{page}");
+        let mut diff = String::from("diff --git a/error.rs b/error.rs\n--- a/error.rs\n+++ b/error.rs\n@@ -1 +1,300 @@\n");
+        diff.push_str(&"+error: not a result\n".repeat(300));
+        let out = smart_digest(&diff, 2_400, None, 0, &spill);
+        assert!(!out.contains("not shown"), "{out}");
     }
 }
