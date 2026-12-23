@@ -891,7 +891,7 @@ struct SedRegexes {
 }
 
 /// Shared POSIX bracket-expression (`[...]`, `[]...]`, `[^]...]`, `[:...:]`, `[....]`, `[=..=]`)
-/// state machine used by `sed` address/substitution scanners, BRE->ERE conversion, and `awk` regex
+/// state machine used by `sed` address/substitution scanners and `awk` regex
 /// tokenization so delimiters like `/` inside `[...]` never terminate regex literals prematurely.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RegexClassState {
@@ -910,8 +910,8 @@ impl RegexClassState {
 
     /// Records a backslash escape, whose two characters bypass `step`. Without
     /// it, the `]` of `[\/]` would still count as a leading literal. Escapes keep
-    /// their meaning inside brackets here, so `[\d_]` matches digits; POSIX
-    /// would match a backslash and a `d`.
+    /// their meaning inside brackets here, except those of `backslash_is_member`, so
+    /// `[\d_]` matches digits; POSIX would match a backslash and a `d`.
     pub(crate) fn step_escape(&mut self) {
         self.at_start = false;
         self.after_caret = false;
@@ -983,31 +983,10 @@ fn parse_sed_regex_addr<'a>(
     let rest_after_slash = s
         .strip_prefix('/')
         .ok_or_else(|| "sed: expected '/' for regex address".to_string())?;
-    let mut pat = String::new();
-    let mut chars = rest_after_slash.char_indices().peekable();
-    let mut end_idx = None;
-    let mut class_state = RegexClassState::default();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '\\' {
-            if let Some((_, next_ch)) = chars.next() {
-                if next_ch != '/' || class_state.in_class() {
-                    pat.push('\\');
-                }
-                pat.push(next_ch);
-                class_state.step_escape();
-            }
-        } else if ch == '/' && !class_state.in_class() {
-            end_idx = Some(idx + 1);
-            break;
-        } else {
-            let next_ch = chars.peek().map(|&(_, c)| c);
-            class_state.step(ch, next_ch);
-            pat.push(ch);
-        }
-    }
-    let end = end_idx.ok_or("sed: unterminated regex address")?;
+    let (pat, rest) = parse_delimited_part(rest_after_slash, '/', true)
+        .map_err(|_| "sed: unterminated regex address")?;
     let matcher = regexes.build(&pat, false)?;
-    Ok((matcher, rest_after_slash[end..].trim_start()))
+    Ok((matcher, rest.trim_start()))
 }
 
 fn parse_sed_endpoint<'a>(
@@ -1075,19 +1054,21 @@ fn parse_delimited_part(
     let mut chars = s.char_indices().peekable();
     let mut class_state = RegexClassState::default();
     while let Some((idx, ch)) = chars.next() {
-        if ch == '\\' {
+        let in_class = track_classes && class_state.in_class();
+        if ch == '\\' && !(in_class && backslash_is_member(&s[idx + 1..])) {
             if let Some((_, next_ch)) = chars.next() {
-                if next_ch == delim && !(track_classes && class_state.in_class()) {
-                    out.push(delim);
-                } else {
+                if next_ch != delim {
                     out.push('\\');
-                    out.push(next_ch);
+                } else if in_class {
+                    // GNU sed keeps this backslash as a member: `[\/]` matches both.
+                    out.push_str(r"\\");
                 }
+                out.push(next_ch);
                 class_state.step_escape();
             } else {
                 out.push('\\');
             }
-        } else if ch == delim && !(track_classes && class_state.in_class()) {
+        } else if ch == delim && !in_class {
             return Ok((out, &s[idx + ch.len_utf8()..]));
         } else {
             if track_classes {
@@ -1100,39 +1081,132 @@ fn parse_delimited_part(
     Err(format!("sed: unterminated '{delim}' delimiter"))
 }
 
-/// Translates a POSIX extended regex (`sed -E`, `awk`) to Rust regex syntax.
+/// Whether the backslash before `rest`, in a `sed` or `grep` bracket expression, is a
+/// plain character. For POSIX it always is, so `[/\]` ends here; before other characters
+/// it is still read as an escape.
+fn backslash_is_member(rest: &str) -> bool {
+    rest.starts_with(']') || ["[:", "[.", "[="].iter().any(|open| rest.starts_with(open))
+}
+
+/// One member of a POSIX bracket expression.
+enum BracketMember<'a> {
+    Char(char),
+    /// The character after a backslash.
+    Escape(char),
+    /// `[:alpha:]`
+    Class(&'a str),
+    /// Something that no POSIX tool accepts, such as `[:foo:]`.
+    Invalid(&'a str),
+}
+
+impl<'a> BracketMember<'a> {
+    fn parse(pat: &'a str, awk: bool) -> Option<(Self, &'a str)> {
+        const CLASSES: [&str; 12] = [
+            "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit",
+        ];
+        let mut chars = pat.chars();
+        let first = chars.next()?;
+        let rest = chars.as_str();
+        if first == '\\' && (awk || !backslash_is_member(rest)) {
+            let escaped = chars.next()?;
+            return Some((Self::Escape(escaped), chars.as_str()));
+        }
+        let Some(marker) = rest.chars().next().filter(|c| first == '[' && matches!(c, ':' | '.' | '=')) else {
+            return Some((Self::Char(first), rest));
+        };
+        let Some(len) = rest[1..].find(&format!("{marker}]")) else {
+            return Some((Self::Invalid(pat), ""));
+        };
+        let name = &rest[1..1 + len];
+        let (member, rest) = pat.split_at(len + 4);
+        let mut chars = name.chars();
+        let member = match (marker, chars.next(), chars.next()) {
+            (':', ..) if CLASSES.contains(&name) => Self::Class(member),
+            ('.' | '=', Some(only), None) => Self::Char(only),
+            _ => Self::Invalid(member),
+        };
+        Some((member, rest))
+    }
+
+    fn push_to(&self, out: &mut String) {
+        match self {
+            Self::Char(c) => {
+                if matches!(c, '\\' | '[' | ']' | '^' | '-' | '&' | '~') {
+                    out.push('\\');
+                }
+                out.push(*c);
+            }
+            Self::Escape(c) => out.extend(['\\', *c]),
+            Self::Class(class) => out.push_str(class),
+            // No property has such a name, so the regex is rejected with this text.
+            Self::Invalid(text) => out.extend([r"\p{", text, "}"]),
+        }
+    }
+}
+
+/// Translates the bracket expression whose `[` comes just before `pat` to Rust regex
+/// syntax, and returns the pattern after it.
 ///
-/// Rust reads `[`, `&&` and `~~` inside a bracket expression as nested classes
-/// and set operations; POSIX has only literals there. With `literal_brace`, a
-/// `{` that does not open a valid interval is literal too, as in awk.
-pub(crate) fn ere_to_rust(pat: &str, literal_brace: bool) -> String {
-    let mut out = String::with_capacity(pat.len());
-    let mut chars = pat.chars();
-    let mut class_state = RegexClassState::default();
-    let mut has_atom = false;
-    while let Some(ch) = chars.next() {
-        let was_in_class = class_state.in_class();
-        if ch == '\\' {
-            out.push(ch);
-            out.extend(chars.next());
-            class_state.step_escape();
-            has_atom = true;
+/// Rust reads `[`, `&&`, `--` and `~~` in there as nested classes and set operations;
+/// POSIX has only literals and ranges, as in `[+--]`. An expression without an end stays
+/// one, which Rust rejects.
+pub(super) fn bracket_to_rust<'a>(pat: &'a str, awk: bool, out: &mut String) -> &'a str {
+    out.push('[');
+    let mut rest = pat;
+    if let Some(negated) = rest.strip_prefix('^') {
+        out.push('^');
+        rest = negated;
+    }
+    let mut first = true;
+    while first || !rest.starts_with(']') {
+        first = false;
+        let Some((member, after)) = BracketMember::parse(rest, awk) else {
+            return "";
+        };
+        member.push_to(out);
+        rest = after;
+        if matches!(member, BracketMember::Class(_)) || rest.starts_with("-]") {
             continue;
         }
-        let rest = chars.as_str();
-        let next = rest.chars().next();
-        let in_named_class = class_state.posix_inner.is_some();
-        class_state.step(ch, next);
-        if was_in_class {
-            if !in_named_class
-                && (matches!(ch, '&' | '~') || (ch == '[' && class_state.posix_inner.is_none()))
-            {
-                out.push('\\');
+        let end = rest.strip_prefix('-').and_then(|end| BracketMember::parse(end, awk));
+        if let Some((end, after)) = end {
+            out.push('-');
+            match end {
+                BracketMember::Class(class) => BracketMember::Invalid(class).push_to(out),
+                end => end.push_to(out),
             }
-        } else if literal_brace && ch == '{' && !(has_atom && opens_interval(rest)) {
-            out.push('\\');
+            rest = after;
         }
-        has_atom = !matches!(ch, '(' | '|' | '^') || class_state.in_class();
+    }
+    out.push(']');
+    &rest[1..]
+}
+
+/// Translates a POSIX extended regex (`sed -E`, `grep -E`, `awk`) to Rust regex syntax.
+///
+/// In `awk`, a backslash escapes any character in brackets, and a `{` that does not open
+/// a valid interval is literal.
+pub(crate) fn ere_to_rust(pat: &str, awk: bool) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    let mut has_atom = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                out.extend(chars.next());
+                has_atom = true;
+                continue;
+            }
+            '[' => {
+                chars = bracket_to_rust(chars.as_str(), awk, &mut out).chars();
+                has_atom = true;
+                continue;
+            }
+            '{' if awk && !(has_atom && opens_interval(chars.as_str())) => out.push('\\'),
+            _ => {}
+        }
+        has_atom = !matches!(ch, '(' | '|' | '^');
         out.push(ch);
     }
     out
@@ -2422,6 +2496,34 @@ mod tests {
             ("s/[[:digit:]]+/<&>/g", "a1b22\n", "a<1>b<22>\n"),
         ] {
             assert_eq!(sed(&["-E", script], input).1, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn sed_brackets_hold_plain_backslashes_and_no_set_operators() {
+        for (script, input, expected) in [
+            // The class used to swallow the next command.
+            (r"s/[\]/-/g;s/[d]/D/", "a\\d\n", "a-D\n"),
+            (r"s/[^/\]*$//;s/[C]/D/", "C:\\a/b\n", "D:\\a/\n"),
+            (r"/[\]/d;/[q]/d", "a\\b\nabc\nq\n", "abc\n"),
+            (r"s/[/\]/X/g", "a/b\\c\n", "aXbXc\n"),
+            (r"s/[\/]/X/g", "a/b\\c\n", "aXbXc\n"),
+            (r"s|[\|]|X|g", "a|b\\c\n", "aXbXc\n"),
+            (r"s/[\[\]]/X/", "[a\\]\n", "[aX\n"),
+            (r"s/[\[:digit:]]/X/g", "a\\1:\n", "aXX:\n"),
+            ("s/[&&~~]/X/g", "a&b~c\n", "aXbXc\n"),
+            ("s/[--/]/_/g", "2026-12/22.x\n", "2026_12_22_x\n"),
+            ("s/[[.-.][=a=]]/X/g", "a-b\n", "XXb\n"),
+        ] {
+            for args in [&[script][..], &["-E", script]] {
+                assert_eq!(sed(args, input), (0, expected.into(), String::new()), "{args:?}");
+            }
+        }
+        for script in ["s/[[:foo:]]/X/", "s/[a--b]/X/", "s/[+-[:digit:]]/X/", "s/[[.ab.]]/X/", "s/[[:]/X/"] {
+            for args in [&[script][..], &["-E", script]] {
+                let (code, out, err) = sed(args, "a\n");
+                assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+            }
         }
     }
 
