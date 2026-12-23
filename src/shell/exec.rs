@@ -43,8 +43,8 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
     check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached, ExecCtx,
-    PathAccess,
+    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached,
+    std_stream, stream_misuse_err, ExecCtx, PathAccess, StdStream,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -2855,22 +2855,29 @@ async fn apply_redirect_specs_async(
                     return Err("redirect path was empty".to_string());
                 }
                 match spec.op {
-                    MultiRedirOp::Input => {
-                        *run_stdin = open_input_redirect_async(
+                    MultiRedirOp::Input => match std_stream(&raw_path) {
+                        Some(StdStream::In) => {}
+                        Some(_) => return Err(stream_misuse_err(&raw_path)),
+                        None => *run_stdin = open_input_redirect_async(
                             eval_state.cwd().clone(),
                             raw_path,
                             ctx.root.clone(),
                         )
-                        .await?;
-                    }
+                        .await?,
+                    },
                     MultiRedirOp::Output { fd, append } => {
-                        let (pipe_w, path_opt) = open_output_redirect_async(
-                            eval_state.cwd().clone(),
-                            raw_path,
-                            append,
-                            ctx.root.clone(),
-                        )
-                        .await?;
+                        let (pipe_w, path_opt) = match std_stream(&raw_path) {
+                            Some(StdStream::Out) => (run_stdout.clone(), None),
+                            Some(StdStream::Err) => (run_stderr.clone(), None),
+                            Some(_) => return Err(stream_misuse_err(&raw_path)),
+                            None => open_output_redirect_async(
+                                eval_state.cwd().clone(),
+                                raw_path,
+                                append,
+                                ctx.root.clone(),
+                            )
+                            .await?,
+                        };
                         if let Some(entry) = path_opt {
                             redirect_guard.0.push(entry);
                         }
@@ -3891,12 +3898,12 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
         "-z" => Ok(arg.is_empty()),
         "-L" | "-h" => {
             // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Unlink)?;
             let meta = std::fs::symlink_metadata(&resolved).ok();
             Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
         }
         "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
                 "-e" => meta.is_some(),
@@ -5012,7 +5019,7 @@ pub async fn run_cli_command_with_root(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
 ) -> anyhow::Result<RunOutput> {
-    run_cli(cmd, cwd, timeout_ms, root, Some(false)).await
+    run_cli(cmd, cwd, timeout_ms, root, Some(false), true).await
 }
 
 pub async fn run_cli(
@@ -5021,6 +5028,7 @@ pub async fn run_cli(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
     stdin: Option<bool>,
+    keep_raw_stdout: bool,
 ) -> anyhow::Result<RunOutput> {
     run_command_with_root_env_and_files_cancel_opts(
         cmd,
@@ -5031,6 +5039,7 @@ pub async fn run_cli(
         Vec::new(),
         None,
         true,
+        keep_raw_stdout,
         if stdin == Some(false) {
             None
         } else {
@@ -5558,6 +5567,7 @@ struct DirectRun<'a> {
     root: Option<&'a Path>,
     allowed_read_files: &'a Arc<Vec<PathBuf>>,
     ephemeral: bool,
+    keep_raw_stdout: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&'a CancelHandle>,
@@ -5611,6 +5621,7 @@ impl DirectRun<'_> {
             used_builtin: AtomicBool::new(builtin.is_some()),
             used_external: AtomicBool::new(builtin.is_none()),
             ephemeral: self.ephemeral,
+            keep_raw_stdout: self.keep_raw_stdout,
             ..Default::default()
         });
         if let Some(out) = self.early_output(&stats) {
@@ -5622,6 +5633,7 @@ impl DirectRun<'_> {
             root: self.root.map(Path::to_path_buf),
             abort_event: None,
             allowed_read_files: Arc::clone(self.allowed_read_files),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
         // Decide fallback from arguments, never from arbitrary output after a
@@ -5715,6 +5727,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         allowed_read_files,
         cancel,
         false,
+        false,
         None,
     )
     .await
@@ -5730,6 +5743,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
+    keep_raw_stdout: bool,
     cli_stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
@@ -5773,6 +5787,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned.as_deref(),
         allowed_read_files: &allowed_read_files,
         ephemeral: ephemeral_direct,
+        keep_raw_stdout,
         start,
         timeout_ms,
         cancel: cancel.as_ref(),
@@ -5897,6 +5912,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned,
         abort_event,
         allowed_read_files,
+        wrappers: 0,
     };
     ctx.record_fallback_from_env(&env_vars);
     rewrite_table.walk_budget = Some((ctx.clone(), deadline));
@@ -6067,11 +6083,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         stderr: stderr_capture_result.truncated,
     });
     let final_pref = ctx_for_decode.fallback_preference();
-    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_keeping_raw(
         stdout_capture_result.bytes,
         final_pref,
         true,
-        ephemeral_direct,
+        keep_raw_stdout,
     );
     let dec_err = crate::encoding::decode_vec_smart(stderr_capture_result.bytes, final_pref, true);
     ctx_for_decode.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
@@ -6181,11 +6197,11 @@ fn decode_captured(
     err_bytes: Vec<u8>,
 ) -> (i32, String, String) {
     let pref = ctx.fallback_preference();
-    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_keeping_raw(
         out_bytes,
         pref,
         true,
-        ctx.stats.ephemeral,
+        ctx.stats.keep_raw_stdout,
     );
     ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
     let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
@@ -6250,6 +6266,8 @@ fn block_on_tokio_future<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+const MAX_NESTED_WRAPPERS: usize = 32;
+
 /// Shared subcommand dispatcher for `xargs`, `env`, and `find -exec` (direct zero-injection fast path).
 pub(crate) fn dispatch_subcommand(
     cmd_name: &str,
@@ -6259,6 +6277,14 @@ pub(crate) fn dispatch_subcommand(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>, bool) {
+    // Each wrapper runs its command on the stack of the wrapper before it.
+    if ctx.wrappers >= MAX_NESTED_WRAPPERS {
+        let msg = format!(
+            "{cmd_name}: not run: more than {MAX_NESTED_WRAPPERS} nested commands (env, time, xargs, find -exec)\n"
+        );
+        return (125, Vec::new(), msg.into_bytes(), false);
+    }
+    let ctx = &ExecCtx { wrappers: ctx.wrappers + 1, ..ctx.clone() };
     let lower = cmd_name.to_ascii_lowercase();
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
@@ -6348,6 +6374,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             };
             if cancelled {
                 ctx.request_abort(AbortReason::Cancelled);
@@ -6411,6 +6438,7 @@ mod tests {
             root: None,
             allowed_read_files: &allowed,
             ephemeral: false,
+            keep_raw_stdout: false,
             start: Instant::now() - Duration::from_millis(10),
             timeout_ms: Some(1),
             cancel: None,
@@ -6486,6 +6514,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cancel = CancelHandle::new();
         let kill = KillSignal::default();

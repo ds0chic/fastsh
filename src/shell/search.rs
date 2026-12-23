@@ -35,7 +35,7 @@ use crate::workspace_cache::{
 };
 
 use super::exec::dispatch_subcommand;
-use super::fence::{canonicalize_clean, is_null_device, path_starts_with_ci, ExecCtx, PathAccess};
+use super::fence::{canonicalize_clean, is_null_device, is_stdin, path_starts_with_ci, ExecCtx, PathAccess};
 use super::fs_ops::{
     arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, filter_io,
 };
@@ -2314,7 +2314,11 @@ pub(super) fn run_search_sync(
 
     // Null operands are explicit empty files, not an implicit stdin or cwd.
     // Resolve all other paths normally before entering the shared walk.
-    let use_stdin = !files_mode && path_args.is_empty() && has_stdin;
+    let names_stdin = !files_mode && path_args.iter().any(|p| is_stdin(p));
+    if names_stdin && !path_args.iter().all(|p| is_stdin(p)) {
+        return Err((2, format!("{cmd_name}: cannot search stdin and files in one command")));
+    }
+    let use_stdin = names_stdin || (!files_mode && path_args.is_empty() && has_stdin);
     let path_error_code = if is_rg { 2 } else { 1 };
     let roots: Vec<PathBuf> = if use_stdin {
         Vec::new()
@@ -3663,6 +3667,7 @@ mod walk_cache_tests {
             root: Some(root.clone()),
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let name = Path::new(OsStr::from_bytes(b"fastsh-fixture/walk-\xff"));
         let candidate = root.join(name);
@@ -3848,6 +3853,7 @@ mod flat_listing_tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let cwd = std::env::current_dir().unwrap();
@@ -3883,6 +3889,7 @@ mod mixed_encoding_tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = argv[1..].iter().map(|arg| arg.to_string()).collect();
         let env = HashMap::from([("FASTSH_FALLBACK_ENCODING".into(), fallback.into())]);

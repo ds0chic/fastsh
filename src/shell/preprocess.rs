@@ -12,7 +12,7 @@ use super::exec::{is_builtin_name, is_control_flow_builtin, sequential_list_has_
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
     is_null_device, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
-    resolve_arg_path, validate_safe_write_path_components, PathAccess,
+    resolve_arg_path, std_stream, validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 use super::search::{GREP_FLAGS, RG_FLAGS};
@@ -4809,7 +4809,7 @@ pub(super) struct AstWalkInfo {
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || is_null_device(&raw) {
+        if raw.is_empty() || is_null_device(&raw) || std_stream(&raw).is_some() {
             return;
         }
         let p = normalize_windows_path(&raw);
@@ -4906,7 +4906,7 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     }
-    if is_null_device(&raw) {
+    if is_null_device(&raw) || std_stream(&raw).is_some() {
         return Ok(());
     }
     let p = normalize_windows_path(&raw);
@@ -5326,7 +5326,7 @@ fn check_export_pwd_under_root(
 }
 
 fn multiredir_target_openable(raw: &str, is_input: bool, sim_cwd: Option<&Path>) -> bool {
-    if is_null_device(raw) {
+    if is_null_device(raw) || std_stream(raw).is_some() {
         return true;
     }
     let p = normalize_windows_path(raw);
@@ -5753,7 +5753,7 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
         if word_needs_bash_eval(w) || word_needs_assign_eval(w) {
             return true;
         }
-        if literal_word_text(w).is_some_and(|raw| is_null_device(&raw)) {
+        if literal_word_text(w).is_some_and(|raw| is_null_device(&raw) || std_stream(&raw).is_some()) {
             return true;
         }
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
@@ -5889,9 +5889,14 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
             let has_async = sequential_list_has_async(sub);
             rewrite_shell_words_into(sub, table, under_root);
             // Files that deno opens are checked against the root only before
-            // the whole command starts, and their globs ignore case.
+            // the whole command starts, and their globs ignore case. It also
+            // opens `/dev/stdout`, which a variable can name too, as a file.
             let redirect = cmd.redirect.take_if(|r| match &r.io_file {
-                IoFile::Word(w) => under_root || (cfg!(unix) && word_needs_own_expansion(w, false)),
+                IoFile::Word(w) => {
+                    under_root
+                        || literal_word_text(w).is_none_or(|raw| std_stream(&raw).is_some())
+                        || (cfg!(unix) && word_needs_own_expansion(w, false))
+                }
                 IoFile::Fd(_) => false,
             });
             if let Some(redirect) = redirect {

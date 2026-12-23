@@ -24,6 +24,7 @@ use crate::shell::{
     ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
+use crate::shell::fence::{is_stdin, std_stream, StdStream};
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
@@ -717,6 +718,17 @@ pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
+        match std_stream(&f) {
+            Some(StdStream::Out) => {
+                let _ = stdout.write_all(&data);
+                continue;
+            }
+            Some(StdStream::Err) => {
+                let _ = stderr.write_all(&data);
+                continue;
+            }
+            _ => {}
+        }
         if raw_implies_dir_target(&f) {
             let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
             code = 1;
@@ -1029,7 +1041,8 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
         let results = parking_lot::Mutex::new(Vec::<(usize, i32, Vec<u8>, Vec<u8>, bool)>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
+                let worker = std::thread::Builder::new().stack_size(crate::WORKER_THREAD_STACK_BYTES);
+                worker.spawn_scoped(s, || loop {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1048,7 +1061,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         { let mut bytes = trace_prefix.into_bytes(); bytes.extend_from_slice(&e); bytes }
                     };
                     results.lock().push((idx, code, o, combined_err, used_ext));
-                });
+                }).expect("failed to spawn xargs worker");
             }
         });
         let mut done = results.into_inner();
@@ -1380,7 +1393,7 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
             }
             continue;
         }
-        let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+        let full = match ctx.resolve_name(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -1767,7 +1780,7 @@ pub(crate) fn run_path_util_sync(
             };
             (0, format!("{d}\n"), String::new())
         }
-        PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
+        PathUtilKind::Realpath => match ctx.resolve_name(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
                 // Rooted reads already return the approved canonical path, including
                 // explicitly permitted batch artifacts. Don't resolve a different path.
@@ -6499,14 +6512,19 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if crate::shell::fence::is_null_device(&pf) {
                 continue;
             }
-            let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return 1;
+            let read = if is_stdin(&pf) {
+                let mut program = Vec::new();
+                crate::capture::read_piped_input(stdin, &mut program).map(|_| Arc::new(program))
+            } else {
+                match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
+                    Ok(full) => workspace_cache::global().read_file_verified(&full),
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
                 }
             };
-            let bytes = match workspace_cache::global().read_file_verified(&full) {
+            let bytes = match read {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
@@ -6589,7 +6607,7 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if vm.exit_code.is_some() || vm.aborted() {
                 break;
             }
-            let data_arc: Arc<Vec<u8>> = if f == "-" {
+            let data_arc: Arc<Vec<u8>> = if is_stdin(&f) {
                 piped = stdin_blocks.take();
                 Arc::new(Vec::new())
             } else if crate::shell::fence::is_null_device(&f) {
@@ -6752,6 +6770,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             }
         }
     }
@@ -6940,6 +6959,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
 
         // Fields/chars keep source CRLF as the record terminator. Bytes mode
@@ -7044,6 +7064,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7088,6 +7109,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7173,6 +7195,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let run = |prog: &str, file: &str| -> (i32, String) {
             let (in_r, in_w) = deno_task_shell::pipe();
@@ -7328,6 +7351,7 @@ mod tests {
             root: Some(root.clone()),
             abort_event: None,
             allowed_read_files: Arc::new(vec![artifact.clone()]),
+            wrappers: 0,
         };
         let resolve = |name: &str| run_path_util_sync(PathUtilKind::Realpath, &[name.into()], &root, &ctx);
         let (code, path, err) = resolve("../artifact.txt");
@@ -7345,6 +7369,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cwd = Path::new(".");
         for (input, expected) in [
@@ -7653,6 +7678,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let (tr_r, tr_w) = deno_task_shell::pipe();
         let (out_r, out_w) = deno_task_shell::pipe();
@@ -7778,6 +7804,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         aborted_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let (xin_r, mut xin_w) = deno_task_shell::pipe();
@@ -8152,6 +8179,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let env = HashMap::from([("GREETING".into(), "hi there".into())]);

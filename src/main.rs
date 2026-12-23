@@ -901,6 +901,9 @@ fn resolve_cli_effective_cwd_from(
     Some(clean.to_string_lossy().into_owned())
 }
 
+/// For every thread that runs built-ins. Nested commands and expressions share it.
+pub(crate) const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 && ui::launched_by_explorer_double_click() {
         if ui::spawn_detached_ui().is_ok() {
@@ -921,7 +924,6 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_THREAD_STACK_BYTES)
@@ -929,6 +931,25 @@ fn main() -> anyhow::Result<()> {
     let res = rt.block_on(async_main(cli));
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
     res
+}
+
+/// Moves the protocol to descriptors that only the server knows. Whatever still
+/// opens `/dev/stdin` or `/dev/stdout`, through a link for example, then finds an
+/// empty input and the log instead of eating requests or forging answers.
+#[cfg(unix)]
+fn private_stdio() -> std::io::Result<(tokio::fs::File, tokio::fs::File)> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let output = std::io::stdout().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    let log = std::io::stderr();
+    for (from, to) in [(null.as_raw_fd(), 0), (log.as_raw_fd(), 1)] {
+        if unsafe { libc::dup2(from, to) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let file = |fd| tokio::fs::File::from_std(std::fs::File::from(fd));
+    Ok((file(input), file(output)))
 }
 
 fn env_flag_truthy(name: &str) -> bool {
@@ -1044,19 +1065,20 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
+            let mut stdout = std::io::stdout();
+            let stdout_is_tty = stdout.is_terminal();
             let mut out = shell::run_cli(
                 &cmd,
                 effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
                 if stdin { Some(true) } else if no_stdin { Some(false) } else { None },
+                !stdout_is_tty,
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
-            let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
-            let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
                 suppress_footer,
@@ -1233,7 +1255,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let resolved_root = resolve_cli_root(root)?;
             let mcp = FastshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
-            let service = mcp.serve(rmcp::transport::stdio()).await?;
+            #[cfg(unix)]
+            let transport = private_stdio()?;
+            #[cfg(windows)]
+            let transport = rmcp::transport::stdio();
+            let service = mcp.serve(transport).await?;
             let wait_res = service.waiting().await;
             let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
             wait_res?;
@@ -1930,6 +1956,20 @@ mod tests {
         assert_eq!(out_u16.exit_code, 0);
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "Hi\n");
+
+        // Text in no known encoding must survive too, with or without NUL bytes, and
+        // a warning about replaced bytes would be false.
+        for bytes in [&b"\xff\xfe\x80abc\n"[..], b"caf\xe9 \x81\xff\n", b"\xe5\xa5\xbd \x80\xff\n"] {
+            std::fs::write(base.join("odd.txt"), bytes).unwrap();
+            for cmd in ["cat odd.txt", "cat odd.txt; true"] {
+                let out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None).await.unwrap();
+                assert_eq!(out.raw_stdout_bytes.as_deref(), Some(bytes), "{cmd}");
+                assert_eq!(out.stderr, "", "{cmd}");
+                let out = shell::run_command(cmd, Some(&cwd), None).await.unwrap();
+                assert!(out.raw_stdout_bytes.is_none() && out.stdout.contains('\u{fffd}'), "{cmd}");
+                assert!(out.stderr.contains("replaced"), "{cmd}");
+            }
+        }
 
         // 5. MCP path (`run_command`, ephemeral=false) does NOT populate raw_stdout_bytes
         let out_mcp = shell::run_command("cat bin.dat", Some(&cwd), None)
