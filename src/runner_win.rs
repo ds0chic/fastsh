@@ -742,11 +742,11 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
+    if git_msys::applies(program) {
+        return git_msys::build(program, args);
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    if git_msys::applies(program) {
-        return git_msys::build(&cmdline, args);
-    }
     let is_cmd = is_cmd_exe_program(program);
     let mut after_cmd_exec_flag = false;
     let mut i = 0usize;

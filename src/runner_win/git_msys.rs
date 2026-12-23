@@ -133,8 +133,9 @@ fn append(out: &mut Vec<u16>, arg: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn build(program_prefix: &str, args: &[OsString]) -> Result<Vec<u16>, String> {
-    let mut wide: Vec<_> = program_prefix.encode_utf16().collect();
+pub(super) fn build(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
+    // Always quoted: `'` is a quote to the runtime, also in `C:\Users\O'Brien\...\sed.exe`.
+    let mut wide: Vec<_> = format!("\"{}\"", program.display()).encode_utf16().collect();
     for arg in args {
         wide.push(b' ' as u16);
         append(&mut wide, arg)?;
@@ -166,7 +167,7 @@ mod tests {
             assert_eq!(append(&mut vec![], OsStr::new(&s)).is_ok(), ok);
         }
         assert!(append(&mut vec![], OsStr::new("a\0b")).is_err());
-        assert!(build("printf", &[OsString::from("x".repeat(32_768))]).is_err());
+        assert!(build(Path::new("printf"), &[OsString::from("x".repeat(32_768))]).is_err());
     }
 
     /// What the runtime makes of a command line: a model of `build_argv` and `globify` in
@@ -250,10 +251,14 @@ mod tests {
         pattern.into_iter().map(|(c, _)| c).collect()
     }
 
-    fn encoded(args: &[&str]) -> String {
+    fn encoded_for(program: &str, args: &[&str]) -> String {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let wide = build(r#""C:\Program Files\Git\usr\bin\tool.exe""#, &args).unwrap();
+        let wide = build(Path::new(program), &args).unwrap();
         String::from_utf16(wide.strip_suffix(&[0]).unwrap()).unwrap()
+    }
+
+    fn encoded(args: &[&str]) -> String {
+        encoded_for(r"C:\Program Files\Git\usr\bin\tool.exe", args)
     }
 
     #[test]
@@ -265,6 +270,10 @@ mod tests {
         ];
         let all = encoded(&special);
         assert_eq!(runtime_args(&all)[1..], special, "{all}");
+        for program in [r"C:\Users\O'Brien\Git\usr\bin\sed.exe", r"C:\Users\O' Brien\sed.exe", r"C:\Git\usr\bin\sed.exe"] {
+            let line = encoded_for(program, &["-e", "s/a/b c/"]);
+            assert_eq!(runtime_args(&line), [program, "-e", "s/a/b c/"], "{line}");
+        }
 
         let letters = ['a', ':', '\\', '"', '\'', ' ', '*', '(', '@', '~'];
         for n in 0..100_000usize {
