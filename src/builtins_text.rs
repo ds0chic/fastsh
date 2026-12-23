@@ -1029,7 +1029,8 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
         let results = parking_lot::Mutex::new(Vec::<(usize, i32, Vec<u8>, Vec<u8>, bool)>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
+                let worker = std::thread::Builder::new().stack_size(crate::WORKER_THREAD_STACK_BYTES);
+                worker.spawn_scoped(s, || loop {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1048,7 +1049,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         { let mut bytes = trace_prefix.into_bytes(); bytes.extend_from_slice(&e); bytes }
                     };
                     results.lock().push((idx, code, o, combined_err, used_ext));
-                });
+                }).expect("failed to spawn xargs worker");
             }
         });
         let mut done = results.into_inner();
@@ -6752,6 +6753,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             }
         }
     }
@@ -6940,6 +6942,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
 
         // Fields/chars keep source CRLF as the record terminator. Bytes mode
@@ -7044,6 +7047,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7088,6 +7092,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7173,6 +7178,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let run = |prog: &str, file: &str| -> (i32, String) {
             let (in_r, in_w) = deno_task_shell::pipe();
@@ -7328,6 +7334,7 @@ mod tests {
             root: Some(root.clone()),
             abort_event: None,
             allowed_read_files: Arc::new(vec![artifact.clone()]),
+            wrappers: 0,
         };
         let resolve = |name: &str| run_path_util_sync(PathUtilKind::Realpath, &[name.into()], &root, &ctx);
         let (code, path, err) = resolve("../artifact.txt");
@@ -7345,6 +7352,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cwd = Path::new(".");
         for (input, expected) in [
@@ -7653,6 +7661,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let (tr_r, tr_w) = deno_task_shell::pipe();
         let (out_r, out_w) = deno_task_shell::pipe();
@@ -7778,6 +7787,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         aborted_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let (xin_r, mut xin_w) = deno_task_shell::pipe();
@@ -8152,6 +8162,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let env = HashMap::from([("GREETING".into(), "hi there".into())]);

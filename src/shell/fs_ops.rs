@@ -3509,6 +3509,7 @@ mod transfer_tests {
             root: Some(base.to_owned()),
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         }
     }
 

@@ -470,6 +470,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nested_wrappers_stop_before_the_stack_ends() {
+        let dir = std::env::temp_dir().join(format!("fastsh_wrappers_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        // The stack that the program gives its workers.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(crate::WORKER_THREAD_STACK_BYTES)
+            .build()
+            .unwrap();
+        let run = |command: String| {
+            rt.block_on(run_command(&command, dir.to_str(), Some(60_000))).unwrap()
+        };
+        let out = run(format!("{}echo ok", "env ".repeat(32)));
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, "ok\n"));
+        // The workers of `xargs -P` count on and have room for a deep command, too.
+        let deep = format!("jq -cn '{}{}'", "[".repeat(60), "]".repeat(60));
+        let out = run(format!("printf 'a\\nb\\n' | xargs -P2 -I{{}} {}{deep}", "env ".repeat(31)));
+        assert_eq!((out.exit_code, out.stdout.lines().count()), (0, 2), "{}", out.stderr);
+        for command in [
+            format!("{}echo no", "env ".repeat(5000)),
+            format!("{}echo no", "time ".repeat(5000)),
+            format!("echo x | {}echo no", "xargs ".repeat(5000)),
+            format!("printf 'a\\nb\\n' | xargs -P2 -n1 {}echo no", "env ".repeat(5000)),
+            format!("find f.txt -exec {}echo no ';'", "env ".repeat(5000)),
+        ] {
+            let out = run(command.clone());
+            assert_eq!(out.exit_code, 125, "{}", &command[..40]);
+            assert_eq!(out.stdout, "", "{}", &command[..40]);
+            assert!(out.stderr.contains("more than 32 nested commands"), "{}", &command[..40]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_null_streams_never_consume_implicit_input() {
         let dir = std::env::temp_dir().join(format!("fastsh_empty_streams_{}", std::process::id()));
@@ -4765,6 +4800,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = argv[1..].iter().map(|a| a.to_string()).collect();
         let cwd = std::env::temp_dir();

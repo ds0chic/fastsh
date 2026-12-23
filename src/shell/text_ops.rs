@@ -2262,6 +2262,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         ctx.stats.abort_flag.store(true, std::sync::atomic::Ordering::Release);
         let code = super::run_sed_sync(
@@ -2384,6 +2385,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2474,6 +2476,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         for (script, input, expected) in [
             (r"s/\r$//", "a\r\nb\r\n", "a\nb\n"),

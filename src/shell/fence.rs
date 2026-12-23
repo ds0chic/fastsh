@@ -33,6 +33,8 @@ pub(crate) struct ExecCtx {
     pub root: Option<PathBuf>,
     pub abort_event: Option<Arc<OwnedHandle>>,
     pub allowed_read_files: Arc<Vec<PathBuf>>,
+    /// How many wrappers (`env`, `xargs`, `find -exec`, ...) run this command.
+    pub wrappers: usize,
 }
 
 impl ExecCtx {

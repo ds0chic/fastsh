@@ -4090,6 +4090,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let mut stdin = std::io::Cursor::new(Vec::new());
         let mut out: Vec<u8> = Vec::new();
@@ -4289,7 +4290,7 @@ mod tests {
         }
         let ctx = ExecCtx {
             stats: Arc::new(crate::shell::ExecStats::default()),
-            root: None, abort_event: None, allowed_read_files: Arc::new(Vec::new()),
+            root: None, abort_event: None, allowed_read_files: Arc::new(Vec::new()), wrappers: 0,
         };
         for argv in [
             &["--argjson", "x", "invalid", "reduce .[] as $x (0; .+$x)"][..],
@@ -4391,6 +4392,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let (c, out, err) = run_outline_sync(
             &["--max-lines".into(), "0".into(), "m.rs".into()],
@@ -4465,6 +4467,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let run = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|&s| s.to_owned()).collect();
@@ -4516,6 +4519,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -4557,6 +4561,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -4603,6 +4608,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let (c, out, err) = run_outline_sync(&["bom.rs".into()], &base, &ctx);
         assert_eq!(c, 0, "err: {err}");
@@ -4624,6 +4630,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         for (args, expected) in [
             (vec![".".into()], "{\n  \"x\": 1\n}\n\"界\"\n"),
@@ -5146,6 +5153,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let args = vec![
             "--dedent".into(),

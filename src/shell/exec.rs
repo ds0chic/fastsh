@@ -5626,6 +5626,7 @@ impl DirectRun<'_> {
             root: self.root.map(Path::to_path_buf),
             abort_event: None,
             allowed_read_files: Arc::clone(self.allowed_read_files),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
         // Decide fallback from arguments, never from arbitrary output after a
@@ -5904,6 +5905,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned,
         abort_event,
         allowed_read_files,
+        wrappers: 0,
     };
     ctx.record_fallback_from_env(&env_vars);
     rewrite_table.walk_budget = Some((ctx.clone(), deadline));
@@ -6257,6 +6259,8 @@ fn block_on_tokio_future<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+const MAX_NESTED_WRAPPERS: usize = 32;
+
 /// Shared subcommand dispatcher for `xargs`, `env`, and `find -exec` (direct zero-injection fast path).
 pub(crate) fn dispatch_subcommand(
     cmd_name: &str,
@@ -6266,6 +6270,14 @@ pub(crate) fn dispatch_subcommand(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>, bool) {
+    // Each wrapper runs its command on the stack of the wrapper before it.
+    if ctx.wrappers >= MAX_NESTED_WRAPPERS {
+        let msg = format!(
+            "{cmd_name}: not run: more than {MAX_NESTED_WRAPPERS} nested commands (env, time, xargs, find -exec)\n"
+        );
+        return (125, Vec::new(), msg.into_bytes(), false);
+    }
+    let ctx = &ExecCtx { wrappers: ctx.wrappers + 1, ..ctx.clone() };
     let lower = cmd_name.to_ascii_lowercase();
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
@@ -6355,6 +6367,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             };
             if cancelled {
                 ctx.request_abort(AbortReason::Cancelled);
@@ -6494,6 +6507,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cancel = CancelHandle::new();
         let kill = KillSignal::default();

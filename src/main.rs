@@ -901,6 +901,9 @@ fn resolve_cli_effective_cwd_from(
     Some(clean.to_string_lossy().into_owned())
 }
 
+/// For every thread that runs built-ins. Nested commands and expressions share it.
+pub(crate) const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 && ui::launched_by_explorer_double_click() {
         if ui::spawn_detached_ui().is_ok() {
@@ -921,7 +924,6 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_THREAD_STACK_BYTES)

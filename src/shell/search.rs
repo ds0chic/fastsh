@@ -3663,6 +3663,7 @@ mod walk_cache_tests {
             root: Some(root.clone()),
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let name = Path::new(OsStr::from_bytes(b"fastsh-fixture/walk-\xff"));
         let candidate = root.join(name);
@@ -3848,6 +3849,7 @@ mod flat_listing_tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let cwd = std::env::current_dir().unwrap();
@@ -3883,6 +3885,7 @@ mod mixed_encoding_tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = argv[1..].iter().map(|arg| arg.to_string()).collect();
         let env = HashMap::from([("FASTSH_FALLBACK_ENCODING".into(), fallback.into())]);
