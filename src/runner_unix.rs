@@ -18,6 +18,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
+
+// Portable parts of the Windows runner, for their tests.
+#[cfg(test)]
+#[path = "runner_win/bash_choice.rs"]
+mod bash_choice;
+
 const FLAG_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_LIMIT: Duration = Duration::from_millis(150);
 

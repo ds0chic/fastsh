@@ -1,14 +1,16 @@
-//! A fallback only for a completely missing bare bash, not an override for
-//! cwd/PATH, an existing WSL launcher, or an explicit executable path.
+//! A fallback only for a bare bash that cwd/PATH do not provide. Not an override for a WSL
+//! launcher that can start a distribution, which may be the shell the user wants, or for an
+//! explicit executable path. Without a distribution the launcher runs nothing: that is a miss.
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::null_mut;
 
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::Registry::{
-    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
 };
 
 fn registry_path(hive: HKEY, key: &str, name: &str, view: u32) -> Option<PathBuf> {
@@ -25,6 +27,32 @@ fn registry_path(hive: HKEY, key: &str, name: &str, view: u32) -> Option<PathBuf
     }
     let raw = buf.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
     (!raw.is_empty() && !raw.contains(&0)).then(|| PathBuf::from(OsString::from_wide(raw)))
+}
+
+/// Only a clear "no such value" counts. Any other answer leaves the launcher in charge.
+fn wsl_has_no_distribution() -> bool {
+    #[cfg(test)]
+    if let Some(installed) = WSL_INSTALLED.get() {
+        return !installed;
+    }
+    let key = super::to_wide_null(OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Lxss"));
+    let name = super::to_wide_null(OsStr::new("DefaultDistribution"));
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_ANY,
+            null_mut(), null_mut(), null_mut())
+    };
+    rc == ERROR_FILE_NOT_FOUND
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the registry in tests.
+    pub(super) static WSL_INSTALLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A `bash.exe` that cannot run anything on this machine.
+pub(super) fn unusable(path: &Path) -> bool {
+    super::bash_choice::is_wsl_launcher(path) && wsl_has_no_distribution()
 }
 
 fn local_file(path: &Path) -> bool {
