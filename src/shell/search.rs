@@ -1459,6 +1459,10 @@ impl MatchOutput {
 
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
+    /// Finds the spans of `grep -o` in a line that ends in CRLF, where GNU lets `.` match the CR.
+    cr_matcher: Option<&'a grep_regex::RegexMatcher>,
+    /// Lines keep the CR of their CRLF.
+    keep_cr: bool,
     prefix_name: Option<&'a str>,
     heading: bool,
     header_written: bool,
@@ -1563,6 +1567,17 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
+impl SearchSink<'_> {
+    /// A line as it is printed, without its line end.
+    fn printed<'b>(&self, line: &'b [u8]) -> &'b [u8] {
+        if self.keep_cr {
+            line.strip_suffix(b"\n").unwrap_or(line)
+        } else {
+            trim_crlf_bytes(line)
+        }
+    }
+}
+
 impl Sink for SearchSink<'_> {
     type Error = io::Error;
 
@@ -1584,10 +1599,14 @@ impl Sink for SearchSink<'_> {
         if self.count_only {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(mat.bytes());
+        let line_bytes = self.printed(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.match_output != MatchOutput::Lines && !self.invert_match {
-            let matcher = self.matcher;
+            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it.
+            let (matcher, line_bytes) = self
+                .cr_matcher
+                .filter(|matcher| line_bytes.ends_with(b"\r") && matcher.is_match(line_bytes).unwrap_or(false))
+                .map_or_else(|| (self.matcher, trim_crlf_bytes(line_bytes)), |matcher| (matcher, line_bytes));
             let prefix_name = self.prefix_name;
             let heading = self.heading;
             let mut header_written = self.header_written;
@@ -1652,7 +1671,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
+        let line_bytes = self.printed(ctx.bytes());
         let text = String::from_utf8_lossy(line_bytes);
         let text = limit_search_columns(&text, self.max_columns);
         let lnum = ctx.line_number().unwrap_or(0);
@@ -1904,6 +1923,8 @@ fn search_one_file(
     is_explicit: bool,
     watched: bool,
     matcher: &grep_regex::RegexMatcher,
+    cr_matcher: Option<&grep_regex::RegexMatcher>,
+    keep_cr: bool,
     active_searcher: &mut grep_searcher::Searcher,
     utf16_searcher: Option<&mut grep_searcher::Searcher>,
     invert_match: bool,
@@ -1926,6 +1947,8 @@ fn search_one_file(
     let prefix_opt = if show_prefix { Some(display) } else { None };
     let mut sink = SearchSink {
         matcher,
+        cr_matcher,
+        keep_cr,
         prefix_name: prefix_opt,
         heading,
         header_written: false,
@@ -2527,9 +2550,16 @@ pub(super) fn run_search_sync(
     if word_regexp {
         builder.word(true);
     }
-    let matcher = builder
-        .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+    let build = |builder: &RegexMatcherBuilder| {
+        builder
+            .build_many(matcher_patterns)
+            .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))
+    };
+    let matcher = build(&builder)?;
+    let has_spans = match_output != MatchOutput::Lines && !invert_match;
+    let cr_matcher = (!is_rg && has_spans)
+        .then(|| build(builder.crlf(false)))
+        .transpose()?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -2568,6 +2598,8 @@ pub(super) fn run_search_sync(
         let mut sink = PipedSink {
             lines: SearchSink {
                 matcher: &matcher,
+                cr_matcher: cr_matcher.as_ref(),
+                keep_cr: !is_rg,
                 prefix_name: None,
                 heading: false,
                 header_written: false,
@@ -2748,6 +2780,8 @@ pub(super) fn run_search_sync(
                     && (cfg!(windows)
                         || (!is_explicit && explicit_grep_enc.is_none() && fallback_enc.is_none())),
                 &matcher,
+                cr_matcher.as_ref(),
+                !is_rg,
                 active_searcher,
                 ws.utf16_searcher.as_mut(),
                 invert_match,

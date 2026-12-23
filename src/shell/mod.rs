@@ -1657,6 +1657,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_keeps_the_line_ends_of_the_file() {
+        let base = std::env::temp_dir().join(format!("fastsh_grep_crlf_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("in.txt"), "one a\r\n\r\ntwo\nthree a\r\n").unwrap();
+        let cwd = base.to_string_lossy();
+        for (args, expected) in [
+            ("-v two", "one a\r\n\r\nthree a\r\n"),
+            ("a", "one a\r\nthree a\r\n"),
+            ("-n -A1 -B1 two", "2-\r\n3:two\n4-three a\r\n"),
+            ("-o 'e.*'", "e a\r\nee a\r\n"),
+            ("-o a", "a\na\n"),
+            // Unlike GNU, `$` matches before the CR.
+            ("-o 'a$'", "a\na\n"),
+        ] {
+            for cmd in [format!("grep {args} in.txt > out.txt"), format!("cat in.txt | grep {args} > out.txt")] {
+                let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+                assert_eq!(fs::read_to_string(base.join("out.txt")).unwrap(), expected, "{cmd}");
+            }
+        }
+        // For reading, not for rewriting files.
+        let out = run_command("rg -N a in.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(out.stdout, "one a\nthree a\n");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
     async fn search_line_anchors_match_every_line_lf_and_crlf() {
         let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

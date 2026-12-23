@@ -26,6 +26,7 @@ INVALID = "invalid"
 
 # Reasons that several cases share
 CRLF = "CRLF is read as a line end and printed as LF, `sed -i` keeps it in the file"
+GREP_CRLF = "`$` also matches before the CR of a CRLF"
 FINAL_NEWLINE = "the last line always ends with a newline, `sed -i` keeps the file as it was"
 BACKREFERENCE = Unsupported("backreferences in a regex")
 OPEN_INTERVAL = Unsupported("interval without a lower bound")
@@ -650,9 +651,14 @@ GREP = [
     ("grep -E '(?:a)'", "a\n(?:a)\n", Differs("a\n(?:a)\n", PERL)),
     ("grep -P 'a(?=b)'", "ab\nac\n", Unsupported("option -P")),
     # Line ends
-    ("grep a", "a\r\nb\r\n", Differs("a\n", CRLF)),
-    ("grep 'a$'", "a\r\n", Differs("a\n", CRLF)),
-    ("grep -o 'a.*'", "ab\r\n", Differs("ab\n", CRLF)),
-    ("grep -c '^$'", "\r\n\n", Differs("2\n", CRLF)),
-    ("grep -v a", "a\r\nb\r\n", Differs("b\n", CRLF)),
+    ("grep a", "a\r\nb\r\n"),
+    ("grep -v a", "a\r\nb\r\n\r\nc\nd\r\r\n"),
+    ("grep -n -B1 -A1 b", "a\r\nb\r\n\r\nd\r\n"),
+    ("grep -o 'a.*'", "ab\r\nab\n"),
+    ("grep -o 'a.*$'", "ab\r\n"),
+    ("grep -on '[a-z ]*'", "ab c\r\n"),
+    ("grep -ow a", "b a\r\n"),
+    ("grep 'a$'", "a\r\n", Differs("a\r\n", GREP_CRLF)),
+    ("grep -o 'a$'", "a\r\n", Differs("a\n", GREP_CRLF)),
+    ("grep -c '^$'", "\r\n\n", Differs("2\n", GREP_CRLF)),
 ]
