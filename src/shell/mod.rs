@@ -6006,8 +6006,8 @@ mod tests {
         let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
         let ok_sub = format!(
             "{}echo nested_ok{}",
-            "(".repeat(MAX_SHELL_NEST_DEPTH),
-            ")".repeat(MAX_SHELL_NEST_DEPTH)
+            "( ".repeat(MAX_SHELL_NEST_DEPTH),
+            " )".repeat(MAX_SHELL_NEST_DEPTH)
         );
         let dir = std::env::temp_dir().join(format!("fastsh_tight_stack_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

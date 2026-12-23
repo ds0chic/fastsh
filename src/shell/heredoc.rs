@@ -570,7 +570,7 @@ fn unsupported_parameter<T>(name: &str) -> Result<T, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::shell::{
         run_batch, run_command, run_command_with_root,
@@ -814,7 +814,7 @@ mod tests {
         Some((String::from_utf8(out.stdout).unwrap(), out.status.code().unwrap()))
     }
 
-    async fn check_table(name: &str, table: &[(&str, &str, i32)]) {
+    pub(in crate::shell) async fn check_table(name: &str, table: &[(&str, &str, i32)]) {
         let base = TempDir::new(name);
         for (i, &(cmd, stdout, code)) in table.iter().enumerate() {
             let cwd = base.sub(&format!("{i}"));

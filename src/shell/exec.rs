@@ -62,8 +62,7 @@ use super::preprocess::{
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
     is_valid_var_assign_prefix, literal_simple_command, literal_word_text, param_glob_strip,
     parse_param_spec,
-    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
-    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
+    lower_command, parse_lowered, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
     FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
     ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
@@ -1903,14 +1902,9 @@ fn eval_param_sub_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command(&snippet);
-        let p_mr = preprocess_multiple_redirects(&p1, table)?;
-        let p2 = preprocess_param_expansions(&p_mr)?;
-        let p3 = preprocess_arithmetic(&p2)?;
-        let dummy = format!("__w \"{p3}\"");
+        let dummy = format!("__w \"{}\"", lower_command(&snippet, table)?);
         validate_shell_complexity(&dummy)?;
-        let mut parsed =
-            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+        let mut parsed = parse_lowered(&dummy)?;
         uppercase_var_names(&mut parsed);
         // Run the same checks on nested parameter snippets as on the outer
         // command. Windows also checks output paths outside a restricted
@@ -5049,7 +5043,7 @@ impl ExternalWinCommand {
 // Command Execution & Dispatch
 // ============================================================================
 
-fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+pub(super) fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
@@ -5834,15 +5828,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let mut rewrite_table = RewriteTable::default();
     let lifted_cmd = lift_heredocs(cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(&lifted_cmd);
-    let multi_cmd =
-        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let param_cmd =
-        preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
-    let arith_cmd =
-        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    let lowered_cmd = lower_command(&lifted_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
+    let mut list = parse_lowered(&lowered_cmd).map_err(anyhow::Error::msg)?;
 
     let mut ast_info = AstWalkInfo {
         has_dynamic_command: rewrite_table.here_runs_commands(),
