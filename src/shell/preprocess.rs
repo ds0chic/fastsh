@@ -4720,6 +4720,15 @@ fn pipeline_has_lowercase_shell_var(inner: &PipelineInner) -> bool {
     }
 }
 
+/// Where a `RewriteEntry::Subshell` writes. See `contain_pipeline`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubshellOutput {
+    Own,
+    /// Hands its output over to the `Contained` part inside.
+    Container,
+    Contained,
+}
+
 #[derive(Clone)]
 pub(super) enum RewriteEntry {
     SetVar(parser::EnvVar),
@@ -4729,8 +4738,9 @@ pub(super) enum RewriteEntry {
     },
     Subshell {
         list: SequentialList,
-        redirect: parser::Redirect,
+        redirect: Option<parser::Redirect>,
         has_async: bool,
+        output: SubshellOutput,
     },
     MultiRedir(Vec<MultiRedirSpec>),
     Here(Vec<HerePart>),
@@ -4963,12 +4973,18 @@ pub(super) fn rewrite_shell_words_into(
     table: &RewriteTable,
     under_root: bool,
 ) {
+    rewrite_words_list(list, table, under_root, false);
+}
+
+/// `piped`: the output goes to another command, which may stop reading, or to a
+/// file, which may be on a full disk.
+fn rewrite_words_list(list: &mut SequentialList, table: &RewriteTable, under_root: bool, piped: bool) {
     for item in &mut list.items {
-        rewrite_words_sequence(&mut item.sequence, table, under_root);
+        rewrite_words_sequence(&mut item.sequence, table, under_root, piped);
     }
 }
 
-fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool) {
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool, piped: bool) {
     match seq {
         Sequence::ShellVar(ev) => {
             if word_needs_assign_eval(&ev.value) {
@@ -4983,25 +4999,74 @@ fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: 
                 .into();
             }
         }
-        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table, under_root),
+        Sequence::Pipeline(p) => {
+            rewrite_words_pipeline(&mut p.inner, table, under_root, piped);
+            if piped {
+                contain_pipeline(&mut p.inner, table);
+            }
+        }
         Sequence::BooleanList(b) => {
-            rewrite_words_sequence(&mut b.current, table, under_root);
-            rewrite_words_sequence(&mut b.next, table, under_root);
+            rewrite_words_sequence(&mut b.current, table, under_root, piped);
+            rewrite_words_sequence(&mut b.next, table, under_root, piped);
         }
     }
 }
 
-fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool) {
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool, piped: bool) {
     match inner {
-        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root),
+        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root, piped),
         PipelineInner::PipeSequence(ps) => {
-            rewrite_words_command(&mut ps.current, table, under_root);
-            rewrite_words_pipeline(&mut ps.next, table, under_root);
+            rewrite_words_command(&mut ps.current, table, under_root, true);
+            rewrite_words_pipeline(&mut ps.next, table, under_root, piped);
         }
     }
 }
 
-fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
+/// `deno_task_shell` copies the output of a pipeline to where it belongs and panics
+/// if that fails, as in `(a | b) | head -1`. The whole command was lost. So the last
+/// command of such a pipeline writes there itself, and nothing is left to copy.
+fn contain_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+    fn last_command(inner: &mut PipelineInner) -> &mut parser::Command {
+        match inner {
+            PipelineInner::Command(c) => c,
+            PipelineInner::PipeSequence(ps) => last_command(&mut ps.next),
+        }
+    }
+    let run_apart = |inner: PipelineInner, output| {
+        let sequence = Sequence::Pipeline(Pipeline { negated: false, inner });
+        let mut list = SequentialList {
+            items: vec![parser::SequentialListItem { is_async: false, ends_line: true, sequence }],
+        };
+        let has_async = sequential_list_has_async(&list);
+        rewrite_dynamic_commands(&mut list);
+        table_command(table, RewriteEntry::Subshell { list, redirect: None, has_async, output })
+    };
+    if matches!(inner, PipelineInner::Command(_)) {
+        return;
+    }
+    let placeholder = || parser::Command {
+        inner: CommandInner::Simple(parser::SimpleCommand { env_vars: Vec::new(), args: Vec::new() }),
+        redirect: None,
+    };
+    let last = last_command(inner);
+    let command = std::mem::replace(last, placeholder());
+    last.inner = run_apart(PipelineInner::Command(command), SubshellOutput::Contained);
+    let pipeline = std::mem::replace(inner, PipelineInner::Command(placeholder()));
+    last_command(inner).inner = run_apart(pipeline, SubshellOutput::Container);
+}
+
+fn table_command(table: &RewriteTable, entry: RewriteEntry) -> CommandInner {
+    let idx = table.push(entry);
+    CommandInner::Simple(parser::SimpleCommand {
+        env_vars: Vec::new(),
+        args: vec![
+            parser::Word::new_word(WORD_EXEC_INTERNAL),
+            parser::Word::new_word(&idx.to_string()),
+        ],
+    })
+}
+
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool, piped: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
             let redir_needs = cmd.redirect.as_ref().is_some_and(|r| {
@@ -5036,7 +5101,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
         }
         CommandInner::Subshell(sub) => {
             let has_async = sequential_list_has_async(sub);
-            rewrite_shell_words_into(sub, table, under_root);
+            rewrite_words_list(sub, table, under_root, piped || cmd.redirect.is_some());
             // Files that deno opens are checked against the root only before
             // the whole command starts, and their globs ignore case. It also
             // opens `/dev/stdout`, which a variable can name too, as a file.
@@ -5052,14 +5117,15 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
             if let Some(redirect) = redirect {
                 rewrite_dynamic_commands(sub);
                 let list = std::mem::replace(&mut **sub, SequentialList { items: Vec::new() });
-                let idx = table.push(RewriteEntry::Subshell { list, redirect, has_async });
-                cmd.inner = CommandInner::Simple(parser::SimpleCommand {
-                    env_vars: Vec::new(),
-                    args: vec![
-                        parser::Word::new_word(WORD_EXEC_INTERNAL),
-                        parser::Word::new_word(&idx.to_string()),
-                    ],
-                });
+                cmd.inner = table_command(
+                    table,
+                    RewriteEntry::Subshell {
+                        list,
+                        redirect: Some(redirect),
+                        has_async,
+                        output: SubshellOutput::Own,
+                    },
+                );
             }
         }
     }

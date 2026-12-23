@@ -60,11 +60,10 @@ use super::heredoc::{here_word, lift_heredocs, HerePart};
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
-    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, param_glob_strip,
-    parse_param_spec,
-    lower_command, parse_lowered, rewrite_dynamic_commands, rewrite_shell_words_into,
+    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, lower_command,
+    param_glob_strip, parse_lowered, parse_param_spec, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
-    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
+    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable, SubshellOutput,
     ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
@@ -3122,8 +3121,10 @@ fn is_export_assignment(prefix: &[OsString], word: &parser::Word) -> bool {
 }
 
 tokio::task_local! {
-    // Takes the exit status of the subshell that `execute_redirected_subshell` runs.
+    // Takes the exit status of the subshell that `execute_subshell_entry` runs.
     static SUBSHELL_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<i32>>>;
+    // The output of a `SubshellOutput::Container` for the part that writes it.
+    static CONTAINER_STDOUT: std::cell::Cell<Option<ShellPipeWriter>>;
 }
 
 struct SubshellDoneCommand;
@@ -3142,15 +3143,17 @@ impl ShellCommand for SubshellDoneCommand {
     }
 }
 
-/// Runs `( list ) > file` with a file that we open, not deno.
+/// Runs `( list ) > file` with a file that we open, not deno, or a part of a
+/// pipeline that `contain_pipeline` took out.
 ///
 /// `execute_with_pipes` kills the caller's whole tree if its list fails, and it
 /// waits for background jobs, which a subshell leaves to its parent. So run
 /// `( list ) && done || done`: `done` reports the status and always succeeds.
-async fn execute_redirected_subshell(
+async fn execute_subshell_entry(
     list: SequentialList,
-    redirect: parser::Redirect,
+    redirect: Option<parser::Redirect>,
     has_async: bool,
+    output: SubshellOutput,
     context: ShellCommandContext,
     ctx: ExecCtx,
     table: RewriteTable,
@@ -3160,7 +3163,12 @@ async fn execute_redirected_subshell(
     let mut stdin = context.stdin.clone();
     let mut stdout = context.stdout.clone();
     let mut stderr = context.stderr.clone();
-    let opened = match single_redirect_to_spec(redirect) {
+    if output == SubshellOutput::Contained {
+        if let Ok(Some(container)) = CONTAINER_STDOUT.try_with(|cell| cell.take()) {
+            stdout = container;
+        }
+    }
+    let opened = match redirect.map_or(Ok(None), single_redirect_to_spec) {
         Ok(spec) => {
             apply_redirect_specs_async(
                 spec.into_iter().collect(),
@@ -3209,9 +3217,13 @@ async fn execute_redirected_subshell(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     // A task of its own keeps nested subshells from using up the stack.
-    let jobs = tokio::task::spawn_local(SUBSHELL_DONE.scope(
-        std::cell::Cell::new(Some(tx)),
-        execute_with_pipes(list, state, stdin, stdout, stderr),
+    let container = (output == SubshellOutput::Container).then(|| stdout.clone());
+    let jobs = tokio::task::spawn_local(CONTAINER_STDOUT.scope(
+        std::cell::Cell::new(container),
+        SUBSHELL_DONE.scope(
+            std::cell::Cell::new(Some(tx)),
+            execute_with_pipes(list, state, stdin, stdout, stderr),
+        ),
     ));
     match rx.await {
         Ok(code) if has_async => ExecuteResult::Continue(code, Vec::new(), vec![jobs]),
@@ -3239,11 +3251,12 @@ impl ShellCommand for WordExecCommand {
             .and_then(|a| a.to_str())
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
-        if let Some(RewriteEntry::Subshell { list, redirect, has_async }) = entry {
-            return execute_redirected_subshell(
+        if let Some(RewriteEntry::Subshell { list, redirect, has_async, output }) = entry {
+            return execute_subshell_entry(
                 list,
                 redirect,
                 has_async,
+                output,
                 context,
                 self.ctx.clone(),
                 self.table.clone(),
