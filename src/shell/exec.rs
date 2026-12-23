@@ -5968,6 +5968,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     custom_commands,
                     kill_signal.clone(),
                 );
+                state.apply_change(&EnvChange::SetShellVar("?".into(), "0".into()));
                 // Seed once after request overrides and Windows key normalization.
                 // Bare and braced expansions share this non-exported shell variable;
                 // an explicit empty HOME wins and a later `unset HOME` stays unset.

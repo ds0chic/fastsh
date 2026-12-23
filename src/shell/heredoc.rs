@@ -669,6 +669,7 @@ pub(super) mod tests {
         ("cat <<EOF\n$\n$ x $% a$ $. $/ $)\nEOF", "$\n$ x $% a$ $. $/ $)\n", 0),
         ("cat <<EOF\n$1|$#|$@|$*|$12\nEOF", "|0|||2\n", 0),
         ("false; cat <<EOF\n$?\nEOF", "1\n", 0),
+        ("echo $? ${?:-x}; cat <<< $?", "0 0\n0\n", 0),
         ("cat <<EOF\n$(false)\nEOF\necho $?", "\n0\n", 0),
         ("cat <<EOF\n$(printf 'a\\n\\n')|$(echo b; echo c)\nEOF", "a|b\nc\n", 0),
         ("V='a  *  b'; cat <<EOF\n$V $(echo 'x  y')\nEOF", "a  *  b x  y\n", 0),
