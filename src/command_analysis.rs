@@ -138,13 +138,16 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The last stage when `cmd` is nothing but one command or one plain pipeline, so that the
-/// exit code can only be that stage's own. Lists, groups and `!` have no such stage.
+/// exit code can only be that stage's own. Lists, groups and `!` have no such stage. A `cd`
+/// may come first: when it fails, it says so on stderr.
 fn sole_pipeline_end(cmd: &str) -> Option<&str> {
     // What stands between two stages, without comments and white space.
     let link = |gap: &str| -> String {
         gap.lines().map(|line| line.split('#').next().unwrap_or(line).trim()).collect()
     };
+    let is_cd = |stage: &str| Words(stage).word().is_some_and(|w| w == "cd") && !stage.contains('>');
     let mut last: Option<&str> = None;
+    let mut only_cd = true;
     let mut end = 0;
     for stage in stages(cmd) {
         // `stages` borrows from `cmd`.
@@ -152,11 +155,16 @@ fn sole_pipeline_end(cmd: &str) -> Option<&str> {
         let before = link(&cmd[end..start]);
         let follows = match last {
             None => before.is_empty() && !stage.starts_with('!'),
-            Some(_) => matches!(before.as_str(), "|" | "|&"),
+            Some(_) if only_cd && matches!(before.as_str(), "" | ";" | "&&") => !stage.starts_with('!'),
+            Some(_) => {
+                only_cd = false;
+                matches!(before.as_str(), "|" | "|&")
+            }
         };
         if !follows {
             return None;
         }
+        only_cd &= is_cd(stage);
         last = Some(stage);
         end = start + stage.len();
     }
@@ -165,10 +173,18 @@ fn sole_pipeline_end(cmd: &str) -> Option<&str> {
 
 /// Whether exit code 1 of `cmd` can mean "nothing found", "files differ" or "test is false"
 /// instead of an error. These commands report errors with a higher code or on stderr.
+/// The project's own `script/test`, `./grep` or `test.bat` may fail with 1 as any script.
 pub(crate) fn exit_one_is_an_answer(cmd: &str) -> bool {
     sole_pipeline_end(&crate::shell::without_here_texts(cmd))
         .and_then(head)
-        .is_some_and(|h| matches!(h.verb.as_str(), "rg" | "grep" | "diff" | "test"))
+        .is_some_and(|h| match h.verb.as_str() {
+            "test" => matches!(h.word.as_ref(), "test" | "[" | "[["),
+            "rg" | "grep" | "diff" => {
+                let word = h.word.as_ref();
+                !word.contains(['/', '\\']) || word.starts_with(['/', '\\']) || word.get(1..2) == Some(":")
+            }
+            _ => false,
+        })
 }
 
 pub(crate) struct Words<'a>(&'a str);
@@ -314,6 +330,8 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
 
 pub(crate) struct Head<'a> {
     pub(crate) verb: String,
+    /// The word that `verb` was taken from, as written but without quotes.
+    word: Cow<'a, str>,
     pub(crate) args: Words<'a>,
     pub(crate) env_has_warnings: bool,
 }
@@ -323,6 +341,7 @@ pub(crate) struct Head<'a> {
 pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
     let mut args = Words(stage);
     let mut verb = None;
+    let mut verb_word = Cow::Borrowed("");
     let mut wrapper: Option<String> = None;
     let mut fallback = None;
     let mut accepts_flags = false;
@@ -370,6 +389,7 @@ pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
         let current = normalized_verb(tok);
         if !is_command_wrapper(&current) {
             verb = Some(current);
+            verb_word = word;
             break;
         }
         if fallback.is_none() && !matches!(current.as_str(), "command" | "exec" | "builtin") {
@@ -379,7 +399,7 @@ pub(crate) fn head(stage: &str) -> Option<Head<'_>> {
         accepts_flags = true;
         wrapper = Some(current);
     }
-    Some(Head { verb: verb.or(fallback)?, args, env_has_warnings })
+    Some(Head { verb: verb.or(fallback)?, word: verb_word, args, env_has_warnings })
 }
 
 #[cfg(test)]
@@ -411,6 +431,7 @@ mod tests {
             "diff <(sort a) <(sort b)", "grep x $(cat list; echo f) 2>/dev/null",
             "# find it; now\n\nrg x src # done && dusted\n",
             "grep x <<EOF\necho; ls\nEOF", "cat <<'A' |\nit's\nA\n  grep x\n", "grep x - <<< 'a; b'",
+            "cd d && rg x", "cd 'a b' ; cd c\ngrep x f", "cd d && cat f | grep x", "/usr/bin/grep x f",
             "grep x \\\n  f", "grep -f <(cat <<-EOF\n\tx; y\n\tEOF\n) f",
         ] {
             assert!(exit_one_is_an_answer(cmd), "{cmd}");
@@ -418,7 +439,10 @@ mod tests {
         for cmd in [
             "", "cargo check", "echo grep x", "grep x f | sort", "sh -c 'grep x f'",
             "false && grep x f", "grep x f && echo y", "grep x f || false", "false; grep x f",
-            "false\ngrep x f", "cd d && rg x", "set -o pipefail; false | grep x f", "sleep 1 & grep x f",
+            "false\ngrep x f", "cd d 2>/dev/null && rg x", "cd d && ! rg x", "cd d || rg x", "cd d & rg x",
+            "cd d", "cd d && cd e", "cd d && rg x && cd e", "cd d && rg x; rg y", "cd d && ./test",
+            "./test", "script/test", "./script/test --all", "env CI=1 ./test", "test.bat", "test.cmd", "TEST.EXE",
+            r"scripts\test", "/repo/script/test", "'./test'", "./grep x f", r"tools\rg.exe x", "bin/diff a b", "set -o pipefail; false | grep x f", "sleep 1 & grep x f",
             "grep x f &", "! grep x f", "! cat f | grep x", "(grep x f)", "(false; grep x f)",
             "{ grep x f; }", "if false; then :; else grep x f; fi", "case a in a) grep x f;; esac",
             "for f in a; do grep x $f; done", "grep x <<EOF\na\nEOF\necho", "cat <<EOF\ngrep x f\nEOF",
