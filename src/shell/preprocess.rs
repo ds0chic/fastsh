@@ -465,7 +465,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
     }
 }
 
-fn native_word_prefix(bytes: &[u8]) -> bool {
+pub(super) fn native_word_prefix(bytes: &[u8]) -> bool {
     matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
         || match_unc_start(bytes, 0, false)
 }
@@ -675,7 +675,7 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
 }
 
 /// The parser takes a `\` before these itself, or `preprocess_command` rewrites it.
-const PARSER_ESCAPES: [char; 16] =
+pub(super) const PARSER_ESCAPES: [char; 16] =
     ['$', '`', '"', '\'', '~', '(', ')', ';', '&', '|', '<', '>', ' ', '\t', '\r', '\n'];
 
 /// Whether an unquoted `\` in front of `rest` only quotes the next character, which
@@ -687,7 +687,7 @@ const PARSER_ESCAPES: [char; 16] =
 ///   are escapes, while `src\*.rs` is a glob in `src`.
 /// - in the rest of a word that began with such an escape (`\*foo\*`)
 /// - in `\\` before an expansion or a double quote (`dir\\$name`)
-fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
+pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     if rest.starts_with(PARSER_ESCAPES) {
         return false;
     }
@@ -1787,6 +1787,12 @@ pub(super) fn lower_command(cmd: &str, table: &RewriteTable) -> Result<String, S
     let cmd = preprocess_multiple_redirects(&preprocess_command(cmd), table)?;
     let cmd = preprocess_param_expansions(&cmd)?;
     Ok(preprocess_arithmetic(&cmd)?.into_owned())
+}
+
+/// Refuses a `$(...)` or `$((...))` that cannot be evaluated.
+pub(super) fn check_substitution(text: &str) -> Result<(), String> {
+    let lowered = lower_command(text, &RewriteTable::default())?;
+    parse_lowered(&format!("__w \"{lowered}\"")).map(drop)
 }
 
 /// Parses `text`, which went through every rewrite of the command line.

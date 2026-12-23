@@ -2842,13 +2842,13 @@ async fn eval_here_text(
     Ok(out)
 }
 
+/// As in bash, a substitution in a target or here text has the streams that the
+/// redirects before it opened.
 #[allow(clippy::too_many_arguments)]
 async fn apply_redirect_specs_async(
     specs: Vec<MultiRedirSpec>,
     eval_state: &mut ShellState,
     changes: &mut Vec<EnvChange>,
-    orig_stdin: &ShellPipeReader,
-    orig_stderr: &ShellPipeWriter,
     run_stdin: &mut ShellPipeReader,
     run_stdout: &mut ShellPipeWriter,
     run_stderr: &mut ShellPipeWriter,
@@ -2881,8 +2881,8 @@ async fn apply_redirect_specs_async(
                     let text = eval_here_text(
                         parts,
                         eval_state,
-                        orig_stdin,
-                        orig_stderr,
+                        run_stdin,
+                        run_stderr,
                         table,
                         ctx.root.as_deref(),
                     )
@@ -2902,8 +2902,8 @@ async fn apply_redirect_specs_async(
                     false,
                     eval_state,
                     changes,
-                    orig_stdin.clone(),
-                    orig_stderr.clone(),
+                    run_stdin.clone(),
+                    run_stderr.clone(),
                     table,
                     ctx.root.as_deref(),
                     0,
@@ -3166,8 +3166,6 @@ async fn execute_redirected_subshell(
                 spec.into_iter().collect(),
                 &mut state,
                 &mut Vec::new(),
-                &context.stdin,
-                &context.stderr,
                 &mut stdin,
                 &mut stdout,
                 &mut stderr,
@@ -3323,8 +3321,6 @@ impl ShellCommand for WordExecCommand {
                         specs,
                         &mut eval_state,
                         &mut changes,
-                        &context.stdin,
-                        &context.stderr,
                         &mut run_stdin,
                         &mut run_stdout,
                         &mut run_stderr,
@@ -3428,8 +3424,6 @@ impl ShellCommand for MultiRedirExecCommand {
                 specs,
                 &mut eval_state,
                 &mut changes,
-                &context.stdin,
-                &context.stderr,
                 &mut run_stdin,
                 &mut run_stdout,
                 &mut run_stderr,
