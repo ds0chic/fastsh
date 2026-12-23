@@ -1,3 +1,6 @@
+#[path = "runner_win/bash_choice.rs"]
+mod bash_choice;
+
 #[path = "runner_win/git_msys.rs"]
 mod git_msys;
 
@@ -53,6 +56,8 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
+use git_msys::MAX_WIN32_CMDLINE_UTF16;
+
 use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 
 #[link(name = "kernel32")]
@@ -73,7 +78,6 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -498,7 +502,9 @@ pub fn resolve_executable(
     if let Some((is_cwd_specific, entry)) = candidate_hit {
         // For global PATH entries, always check whether the current `cwd` shadows PATH locally.
         if !is_cwd_specific {
-            if let Some(local_hit) = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts) {
+            if let Some(local_hit) = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts)
+                .filter(|hit| !git_install::unusable(hit))
+            {
                 return Ok(local_hit);
             }
         }
@@ -506,7 +512,7 @@ pub fn resolve_executable(
             .prefix_dirs
             .iter()
             .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
-        if dirs_fresh && entry.resolved.is_file() {
+        if dirs_fresh && entry.resolved.is_file() && !git_install::unusable(&entry.resolved) {
             return Ok(entry.resolved);
         }
         let mut guard = cache.write();
@@ -542,20 +548,23 @@ pub fn resolve_executable(
     }
 
     let mut prefix_dirs: Vec<(PathBuf, Option<u128>)> = Vec::new();
-    let mut found: Option<PathBuf> = None;
-    for dir in &search_dirs {
+    let hits = search_dirs.iter().filter_map(|dir| {
         prefix_dirs.push((dir.clone(), dir_mtime_ns(dir)));
-        let candidate = dir.join(cmd_name);
-        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
-            found = Some(hit);
-            break;
-        }
-    }
+        resolve_candidate_in_dir(&dir.join(cmd_name), &exts)
+    });
+    let (found, launcher) = bash_choice::first_usable(hits, git_install::unusable);
 
     let Some(resolved) = found else {
         // Do not cache a fallback: an executable added to PATH must win immediately.
-        return git_install::on_miss(cmd_name, &exts).ok_or_else(|| format_command_not_found(&raw));
+        // With no other bash, the WSL launcher says itself what is missing.
+        return git_install::on_miss(cmd_name, &exts)
+            .or(launcher)
+            .ok_or_else(|| format_command_not_found(&raw));
     };
+    if launcher.is_some() {
+        // Not cached either: the launcher must win again once a distribution is installed.
+        return Ok(resolved);
+    }
 
     {
         let mut guard = cache.write();
@@ -655,9 +664,13 @@ pub fn resolve_all_executables(
             }
         }
     }
+    // Same order as `resolve_executable`: a launcher without a distribution comes last.
+    let (launchers, mut out): (Vec<_>, Vec<_>) =
+        out.into_iter().partition(|path| git_install::unusable(path));
     if out.is_empty() {
         out.extend(git_install::on_miss(cmd_name, &exts));
     }
+    out.extend(launchers);
     out
 }
 
@@ -729,11 +742,11 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
+    if git_msys::applies(program) {
+        return git_msys::build(program, args);
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    if git_msys::applies(program) {
-        return git_msys::build(&cmdline, args);
-    }
     let is_cmd = is_cmd_exe_program(program);
     let mut after_cmd_exec_flag = false;
     let mut i = 0usize;
@@ -2644,6 +2657,113 @@ mod tests {
         assert_eq!(w_shadowed, dir1.join("widget.cmd"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_bash_passes_over_the_wsl_launcher_only_without_a_distribution() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_wsl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let touch = |rel: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"MZ").unwrap();
+            path
+        };
+        let launcher = touch(r"Windows\System32\bash.exe");
+        let other = touch(r"msys\bash.exe");
+        let dir = |path: &Path| path.parent().unwrap().to_path_buf();
+        let env = |dirs: &[PathBuf]| -> HashMap<OsString, OsString> {
+            [("PATH".into(), std::env::join_paths(dirs).unwrap()), ("PATHEXT".into(), ".EXE".into())].into()
+        };
+        let both = env(&[dir(&launcher), dir(&other)]);
+        let only = env(&[dir(&launcher)]);
+        let bash = OsStr::new("bash");
+        // Installing and removing a distribution takes effect at once, whatever was cached.
+        for installed in [true, false, true, false] {
+            git_install::WSL_INSTALLED.set(Some(installed));
+            let (first, last) = if installed { (&launcher, &other) } else { (&other, &launcher) };
+            for name in ["bash", "bash.exe"] {
+                assert_eq!(&resolve_executable(OsStr::new(name), &base, &both).unwrap(), first);
+            }
+            assert_eq!(resolve_all_executables(bash, &base, &both), [first.clone(), last.clone()]);
+            // An explicit path is never replaced.
+            assert_eq!(resolve_executable(launcher.as_os_str(), &base, &both).unwrap(), launcher);
+
+            // With no other bash on PATH: Git for Windows if it is installed, else the launcher.
+            let git = git_install::on_miss(bash, &[".exe".into()]).filter(|_| !installed);
+            let expected = git.clone().unwrap_or_else(|| launcher.clone());
+            assert_eq!(resolve_executable(bash, &base, &only).unwrap(), expected);
+            let all: Vec<_> = git.into_iter().chain([launcher.clone()]).collect();
+            assert_eq!(resolve_all_executables(bash, &base, &only), all);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn arguments_reach_installed_msys_programs_unchanged() {
+        let git = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Git");
+        let bin = git.join("usr").join("bin");
+        if !bin.join("msys-2.0.dll").is_file() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "Git for Windows is missing");
+            eprintln!("skipped: Git for Windows is not installed");
+            return;
+        }
+        // Wildcards that leaked to the runtime would match these files.
+        let cwd = std::env::temp_dir().join(format!("fastsh_rw_msys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("a.md"), "ab\n").unwrap();
+        std::fs::write(cwd.join("b.md"), "ab\n").unwrap();
+
+        let run = |program: &Path, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let out = run_external::<std::io::Empty>(
+                program, &args, &cwd, &cached_process_env(), None,
+                Some(Instant::now() + Duration::from_secs(60)), &AtomicBool::new(false), None,
+            ).unwrap();
+            assert_eq!(out.exit_code, 0, "{}: {}", program.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let mut values: Vec<String> = [
+            "", " ", "'", "~", "*", "*.md", "?.md", "[ab].md", "{a,b}.md", "~/x y", "@a.md", "@a.md x",
+            "$HOME `id`", r#"say "hi" it's"#, "a\tb", "a\nb", "a\r\nb", r"s/\(a\)/\1/", r"\bfoo bar\b",
+            r"\w+\s*", r"C:\My Docs\*.txt", r#"C:\a "b" c\"#, "C:/a b", "x: y", "中文 é 😀",
+        ].map(String::from).into();
+        for prefix in ["a", "a ", "C:", "C: "] {
+            for n in 1..=4 {
+                for suffix in ["", "b", "\"", "'", " ", "*", "n x"] {
+                    values.push(format!("{prefix}{}{suffix}", r"\".repeat(n)));
+                }
+            }
+        }
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let launcher = git.join("bin").join("bash.exe");
+        let shell = ["-c", r#"printf '<%s>' "$@""#, "name"];
+        let perl = ["-e", r#"print "<$_>" for @ARGV"#];
+        for (program, args) in [
+            (&bin.join("printf.exe"), &["<%s>"][..]),
+            (&bin.join("perl.exe"), &perl),
+            (&bin.join("bash.exe"), &shell),
+            (&launcher, &shell),
+        ] {
+            // One value at a time names the culprit, all together shows that they stay apart.
+            for value in values.iter().take(25) {
+                let got = run(program, &[args, &[*value]].concat());
+                assert_eq!(got, format!("<{value}>"), "{}", program.display());
+            }
+            let expected: String = values.iter().map(|v| format!("<{v}>")).collect();
+            assert_eq!(run(program, &[args, &values].concat()), expected, "{}", program.display());
+        }
+        assert_eq!(run(&bin.join("sed.exe"), &["-e", r"s/\(a\)b/[\1]/", "a.md"]), "[a]\n");
+
+        for (program, msys) in [
+            (bin.join("tar.exe"), true), (bin.join("sed.exe"), true), (bin.join("ssh.exe"), true),
+            (launcher, true), (git.join("bin").join("git.exe"), false), (git.join("cmd").join("git.exe"), false),
+            (resolve_comspec(&cached_process_env()), false),
+        ] {
+            assert_eq!(git_msys::applies(&program), msys, "{}", program.display());
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]

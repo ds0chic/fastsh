@@ -13,6 +13,7 @@ use grep_searcher::Encoding as GrepEncoding;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::atomic_fs::SafeAtomicFile;
+use crate::shell::fence::{is_stdin, std_stream, StdStream};
 use crate::shell::{arg_strings, ExecCtx, PathAccess, ShellPipeWriterAdapter, ShellWriteLine};
 
 /// Adapters bridging `deno_task_shell` pipe handles (which expose inherent `read`/`write_all`)
@@ -976,17 +977,28 @@ pub(crate) fn decode_vec_smart(
     pref: FallbackPreference,
     allow_os_codepage: bool,
 ) -> DecodedText {
-    decode_vec_smart_preserving_binary(bytes, pref, allow_os_codepage, false).0
+    decode_vec_smart_keeping_raw(bytes, pref, allow_os_codepage, false).0
 }
 
-/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload is
-/// binary (invalid UTF-8 containing NUL bytes, not UTF-16 text), also returns the
-/// untouched raw bytes so non-TTY CLI stdout can pass binary streams through intact.
-pub(crate) fn decode_vec_smart_preserving_binary(
+/// Whether `raw` is UTF-16 with a BOM that holds exactly `text`. Then a `U+FFFD` in
+/// it was in the file and replaces nothing.
+fn is_utf16_of(text: &str, raw: &[u8]) -> bool {
+    let (units, to_bytes): (_, fn(u16) -> [u8; 2]) = match raw {
+        [0xFF, 0xFE, units @ ..] => (units, u16::to_le_bytes),
+        [0xFE, 0xFF, units @ ..] => (units, u16::to_be_bytes),
+        _ => return false,
+    };
+    text.encode_utf16().flat_map(to_bytes).eq(units.iter().copied())
+}
+
+/// Like `decode_vec_smart`. With `keep_raw` it also returns the untouched bytes if
+/// decoding replaced any with `U+FFFD`, for a redirected CLI stdout to pass on.
+/// Those replacements do not count as loss.
+pub(crate) fn decode_vec_smart_keeping_raw(
     bytes: Vec<u8>,
     pref: FallbackPreference,
     allow_os_codepage: bool,
-    preserve_binary: bool,
+    keep_raw: bool,
 ) -> (DecodedText, Option<Vec<u8>>) {
     if bytes.is_empty() {
         return (
@@ -998,6 +1010,17 @@ pub(crate) fn decode_vec_smart_preserving_binary(
             None,
         );
     }
+    let decode = |raw: Vec<u8>| {
+        let mut dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
+        let kept = (keep_raw
+            && dec.text.contains(char::REPLACEMENT_CHARACTER)
+            && !is_utf16_of(&dec.text, &raw))
+        .then_some(raw);
+        if kept.is_some() {
+            dec.invalid_sequences = 0;
+        }
+        (dec, kept)
+    };
     let explicit_utf16 =
         matches!(pref, FallbackPreference::Explicit(enc) if is_utf16_encoding(enc));
     if !explicit_utf16 {
@@ -1012,17 +1035,10 @@ pub(crate) fn decode_vec_smart_preserving_binary(
                     None,
                 );
             }
-            Err(err) => {
-                let raw = err.into_bytes();
-                let dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
-                let kept = (preserve_binary && dec.is_binary).then_some(raw);
-                return (dec, kept);
-            }
+            Err(err) => return decode(err.into_bytes()),
         }
     }
-    let dec = decode_bytes_smart(&bytes, pref, allow_os_codepage);
-    let kept = (preserve_binary && dec.is_binary).then_some(bytes);
-    (dec, kept)
+    decode(bytes)
 }
 
 /// Appends a single actionable stderr diagnostic when invalid non-UTF-8 text bytes were
@@ -1905,6 +1921,7 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
     let discard_unmappable = parsed.has("discard");
     let list_mode = parsed.has("list");
     let output_path: Option<String> = parsed.last_str("output").map(str::to_string);
+    let stream = output_path.as_deref().and_then(std_stream);
     let files: Vec<String> = parsed.into_positionals();
 
     if list_mode {
@@ -1933,7 +1950,8 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
         }
     };
 
-    let out_resolved = if let Some(ref out_arg) = output_path {
+    let to_stream = matches!(stream, Some(StdStream::Out | StdStream::Err));
+    let out_resolved = if let Some(out_arg) = output_path.as_ref().filter(|_| !to_stream) {
         if out_arg.is_empty() {
             let _ = stderr.write_line("iconv: -o requires a non-empty file path");
             return 1;
@@ -1967,7 +1985,7 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
             return transcode(Box::new(PipeReaderAdapter(stdin.clone())));
         }
         for f in &files {
-            if f == "-" {
+            if is_stdin(f) {
                 transcode(Box::new(PipeReaderAdapter(stdin.clone())))?;
             } else {
                 let resolved = ctx.resolve_path(cwd, f, PathAccess::Read)?;
@@ -2009,14 +2027,13 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
         }
         0
     } else {
-        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
-        if let Err(e) = run_inputs(&mut buffered) {
-            let _ = buffered.flush();
+        let target = if stream == Some(StdStream::Err) { &mut *stderr } else { stdout };
+        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, target);
+        let done = run_inputs(&mut buffered);
+        let flushed = buffered.flush().map_err(|e| format!("iconv: write error: {e}"));
+        drop(buffered);
+        if let Err(e) = done.and(flushed) {
             let _ = stderr.write_line(&e);
-            return 1;
-        }
-        if let Err(e) = buffered.flush() {
-            let _ = stderr.write_line(&format!("iconv: write error: {e}"));
             return 1;
         }
         0

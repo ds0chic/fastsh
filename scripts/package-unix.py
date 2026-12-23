@@ -13,15 +13,22 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+CROSS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+
+
 def package(target):
-    binary = Path("target/release/fastsh")
     host = next(line[6:] for line in subprocess.check_output(
         ["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
     cpu = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
     system = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
     expected = cpu + {"macos": "-apple-darwin", "linux": "-unknown-linux-gnu"}[system]
-    if target != host or host != expected:
+    # Apple Silicon runners are often out of capacity, so an Intel Mac may build that package too.
+    cross = (host, target) == CROSS
+    if host != expected or (target != host and not cross):
         raise RuntimeError(f"native target mismatch: {target} vs {host} vs {expected}")
+    if cross:
+        cpu = "aarch64"
+    binary = Path("target", target if cross else "", "release/fastsh")
 
     with binary.open("rb") as f:
         header = f.read(32)
@@ -59,6 +66,7 @@ def package(target):
         "version": project["version"], "commit": source, "target": target,
         "workflow_commit": os.environ["GITHUB_SHA"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
         "sha256": sha256(binary), "run": os.environ["GITHUB_RUN_ID"],
+        **({"cross_compiled_on": host} if cross else {}),
     }, indent=2) + "\n", encoding="utf-8")
 
     archive = build / (filename + ".tar.gz")

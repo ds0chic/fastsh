@@ -36,7 +36,7 @@ jobs:
           components: clippy
 
       - name: Run unit & integration tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Run Clippy (zero warnings)
         run: cargo clippy --all-targets --locked -- -D warnings

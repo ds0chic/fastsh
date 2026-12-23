@@ -15,15 +15,16 @@ use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::local_time::Zone;
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
-    raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
-    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, filter_io, PathAccess,
+    raw_implies_dir_target, stdin_is_connected, validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, filter_io, PathAccess,
     ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
+use crate::shell::fence::{is_stdin, std_stream, StdStream};
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
@@ -717,6 +718,17 @@ pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
+        match std_stream(&f) {
+            Some(StdStream::Out) => {
+                let _ = stdout.write_all(&data);
+                continue;
+            }
+            Some(StdStream::Err) => {
+                let _ = stderr.write_all(&data);
+                continue;
+            }
+            _ => {}
+        }
         if raw_implies_dir_target(&f) {
             let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
             code = 1;
@@ -1029,7 +1041,8 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
         let results = parking_lot::Mutex::new(Vec::<(usize, i32, Vec<u8>, Vec<u8>, bool)>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
+                let worker = std::thread::Builder::new().stack_size(crate::WORKER_THREAD_STACK_BYTES);
+                worker.spawn_scoped(s, || loop {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1048,7 +1061,7 @@ pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
                         { let mut bytes = trace_prefix.into_bytes(); bytes.extend_from_slice(&e); bytes }
                     };
                     results.lock().push((idx, code, o, combined_err, used_ext));
-                });
+                }).expect("failed to spawn xargs worker");
             }
         });
         let mut done = results.into_inner();
@@ -1380,7 +1393,7 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
             }
             continue;
         }
-        let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+        let full = match ctx.resolve_name(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -1767,7 +1780,7 @@ pub(crate) fn run_path_util_sync(
             };
             (0, format!("{d}\n"), String::new())
         }
-        PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
+        PathUtilKind::Realpath => match ctx.resolve_name(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
                 // Rooted reads already return the approved canonical path, including
                 // explicitly permitted batch artifacts. Don't resolve a different path.
@@ -2757,107 +2770,86 @@ impl ShellCommand for SysUtilCommand {
         let args = arg_strings(&context.args);
         let env_map = context.state.env_vars().clone();
         exec_blocking_triple(context, move || match kind {
-            SysUtilKind::Date => run_date_sync(&args),
+            SysUtilKind::Date => run_date_sync(&args, &env_map),
             SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
             SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
         })
     }
 }
 
-fn format_date_pattern(fmt: &str, secs: i64) -> String {
-    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
-    let mut out = String::with_capacity(fmt.len() + 16);
-    let mut chars = fmt.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('Y') => out.push_str(&format!("{y:04}")),
-            Some('m') => out.push_str(&format!("{m:02}")),
-            Some('d') => out.push_str(&format!("{d:02}")),
-            Some('H') => out.push_str(&format!("{hour:02}")),
-            Some('M') => out.push_str(&format!("{min:02}")),
-            Some('S') => out.push_str(&format!("{sec:02}")),
-            Some('s') => out.push_str(&secs.to_string()),
-            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
-            Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
-            Some('Z') => out.push_str("UTC"),
-            Some('z') => out.push_str("+0000"),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
+pub(crate) fn run_date_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    fn iso_format(precision: &str) -> Option<&'static str> {
+        Some(match precision {
+            "" | "date" => "%Y-%m-%d",
+            "hours" => "%Y-%m-%dT%H",
+            "minutes" => "%Y-%m-%dT%H:%M",
+            "seconds" => "%Y-%m-%dT%H:%M:%S",
+            _ => return None,
+        })
     }
-    out
-}
-
-pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
-    #[derive(Clone, Copy)]
-    enum DateFmt {
-        Rfc3339,
-        IsoDate,
-        IsoSeconds,
-    }
-    let mut mode = DateFmt::Rfc3339;
-    let mut custom_fmt: Option<String> = None;
+    let fail = |msg: String| (1, String::new(), format!("date: {msg}\n"));
+    let mut utc = false;
+    let mut iso = "%Y-%m-%dT%H:%M:%S";
+    let mut custom_fmt: Option<&str> = None;
     for a in args {
         if a == "-h" || a == "--help" {
             return (
                 0,
-                "usage: date [-u|--utc] [-I|--iso-8601|-Iseconds] [+FORMAT]\n".to_string(),
+                "usage: date [-u|--utc] [-I[date|hours|minutes|seconds]|--iso-8601[=PRECISION]] [+FORMAT]\n".to_string(),
                 String::new(),
             );
-        } else if a == "-u" || a == "--utc" || a == "--universal" {
-            // Output is always UTC.
-        } else if a == "-I" || a == "--iso-8601" {
-            mode = DateFmt::IsoDate;
-            custom_fmt = None;
-        } else if a == "-Iseconds" || a == "--iso-8601=seconds" {
-            mode = DateFmt::IsoSeconds;
+        } else if a == "--utc" || a == "--universal" {
+            utc = true;
+        } else if let Some(precision) = a.strip_prefix("--iso-8601") {
+            let precision = if precision.is_empty() { Some("") } else { precision.strip_prefix('=') };
+            let Some(format) = precision.and_then(iso_format) else {
+                return fail(format!("unsupported flag '{a}'"));
+            };
+            iso = format;
             custom_fmt = None;
         } else if let Some(f) = a.strip_prefix('+') {
-            custom_fmt = Some(f.to_string());
-        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-            for ch in a[1..].chars() {
+            custom_fmt = Some(f);
+        } else if a.starts_with("--") {
+            return fail(format!("unsupported flag '{a}'"));
+        } else if a.starts_with('-') && a.len() > 1 {
+            let mut flags = a[1..].chars();
+            while let Some(ch) = flags.next() {
                 match ch {
-                    'u' => {}
+                    'u' => utc = true,
                     'I' => {
-                        mode = DateFmt::IsoDate;
+                        let Some(format) = iso_format(flags.as_str()) else {
+                            return fail(format!("unsupported flag '{a}'"));
+                        };
+                        iso = format;
                         custom_fmt = None;
+                        break;
                     }
-                    _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                    _ => return fail(format!("unsupported flag '-{ch}'")),
                 }
             }
-        } else if a.starts_with('-') {
-            return (1, String::new(), format!("date: unsupported flag '{a}'\n"));
         } else {
-            return (1, String::new(), format!("date: unsupported operand '{a}'\n"));
+            return fail(format!("unsupported operand '{a}'"));
         }
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let body = match custom_fmt {
-        Some(ref f) => format_date_pattern(f, secs),
-        None => {
-            let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
-            match mode {
-                DateFmt::IsoDate => format!("{y:04}-{m:02}-{d:02}"),
-                DateFmt::Rfc3339 | DateFmt::IsoSeconds => {
-                    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-                }
-            }
-        }
+    let zone = match if utc { Ok(Zone::utc()) } else { Zone::from_env(env) } {
+        Ok(zone) => zone,
+        Err(msg) => return fail(msg),
     };
-    (0, format!("{body}\n"), String::new())
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let time = zone.at(now.as_secs() as i64);
+    let body = match custom_fmt {
+        Some(format) => time.format(format, now.subsec_nanos()),
+        None if !iso.contains('T') => time.format(iso, 0),
+        None if time.is_utc() => time.format(&format!("{iso}Z"), 0),
+        None => time.format(&format!("{iso}%:z"), 0),
+    };
+    match body {
+        Ok(body) => (0, format!("{body}\n"), String::new()),
+        Err(part) => fail(format!("unsupported format '{part}'")),
+    }
 }
 
 #[cfg(not(unix))]
@@ -4791,7 +4783,8 @@ impl AwkVm {
                     let (Some(prefix), Some(matched)) =
                         (orig.get(last..m.start()), orig.get(m.start()..m.end()))
                     else {
-                        return false;
+                        // An empty match between the bytes of a character.
+                        return true;
                     };
                     res.push_str(prefix);
                     res.push_str(&expand_awk_sub_repl(&repl, matched));
@@ -6499,14 +6492,19 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if crate::shell::fence::is_null_device(&pf) {
                 continue;
             }
-            let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return 1;
+            let read = if is_stdin(&pf) {
+                let mut program = Vec::new();
+                crate::capture::read_piped_input(stdin, &mut program).map(|_| Arc::new(program))
+            } else {
+                match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
+                    Ok(full) => workspace_cache::global().read_file_verified(&full),
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
                 }
             };
-            let bytes = match workspace_cache::global().read_file_verified(&full) {
+            let bytes = match read {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
@@ -6589,7 +6587,7 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if vm.exit_code.is_some() || vm.aborted() {
                 break;
             }
-            let data_arc: Arc<Vec<u8>> = if f == "-" {
+            let data_arc: Arc<Vec<u8>> = if is_stdin(&f) {
                 piped = stdin_blocks.take();
                 Arc::new(Vec::new())
             } else if crate::shell::fence::is_null_device(&f) {
@@ -6752,6 +6750,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             }
         }
     }
@@ -6940,6 +6939,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
 
         // Fields/chars keep source CRLF as the record terminator. Bytes mode
@@ -7044,6 +7044,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7088,6 +7089,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
 
@@ -7173,6 +7175,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let run = |prog: &str, file: &str| -> (i32, String) {
             let (in_r, in_w) = deno_task_shell::pipe();
@@ -7328,6 +7331,7 @@ mod tests {
             root: Some(root.clone()),
             abort_event: None,
             allowed_read_files: Arc::new(vec![artifact.clone()]),
+            wrappers: 0,
         };
         let resolve = |name: &str| run_path_util_sync(PathUtilKind::Realpath, &[name.into()], &root, &ctx);
         let (code, path, err) = resolve("../artifact.txt");
@@ -7345,6 +7349,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cwd = Path::new(".");
         for (input, expected) in [
@@ -7653,6 +7658,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let (tr_r, tr_w) = deno_task_shell::pipe();
         let (out_r, out_w) = deno_task_shell::pipe();
@@ -7778,6 +7784,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         aborted_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
         let (xin_r, mut xin_w) = deno_task_shell::pipe();
@@ -7892,7 +7899,7 @@ mod tests {
 
     #[tokio::test]
     async fn date_hostname_whoami_printenv_time_zero_spawn_and_edge_cases() {
-        // 1. date: UTC RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
+        // 1. date: RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
         let r = crate::shell::run_command("date -u", None, None).await.unwrap();
         assert_eq!(r.exit_code, 0, "{}", r.stderr);
         assert!(r.used_builtin && !r.used_external);
@@ -7906,11 +7913,11 @@ mod tests {
         assert_eq!(iso_s.len(), 10, "{iso_s}");
         assert_eq!(&iso_s[4..5], "-");
 
-        let r_isec = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        let r_isec = crate::shell::run_command("TZ=UTC date -Iseconds", None, None).await.unwrap();
         assert_eq!(r_isec.exit_code, 0);
         assert!(r_isec.stdout.trim().ends_with('Z'), "{}", r_isec.stdout);
 
-        let r_esc = crate::shell::run_command("date +%%Y-%Y-%Z", None, None).await.unwrap();
+        let r_esc = crate::shell::run_command("TZ=UTC date +%%Y-%Y-%Z", None, None).await.unwrap();
         assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
         assert!(
             r_esc.stdout.starts_with("%Y-20") && r_esc.stdout.trim_end().ends_with("-UTC"),
@@ -7920,6 +7927,10 @@ mod tests {
 
         let r_bad_date = crate::shell::run_command("date --bogus", None, None).await.unwrap();
         assert_ne!(r_bad_date.exit_code, 0);
+        for bad in ["date +%Q", "date +%F-%Ey", "date -Ins", "TZ=Foo/Bar date"] {
+            let r = crate::shell::run_command(bad, None, None).await.unwrap();
+            assert_eq!((r.exit_code, r.stdout.as_str()), (1, ""), "{bad}: {}", r.stderr);
+        }
 
         // 2. hostname & whoami: zero-spawn, honest flag rejection, env override
         let r_host = crate::shell::run_command("hostname", None, None).await.unwrap();
@@ -8152,6 +8163,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let env = HashMap::from([("GREETING".into(), "hi there".into())]);

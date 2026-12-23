@@ -1,11 +1,12 @@
-use std::collections::{HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
     EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
@@ -16,12 +17,13 @@ use futures::FutureExt;
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::capture::LineBlocks;
 use crate::encoding::BlockDecoder;
+use crate::local_time::Zone;
 use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, canonicalize_with_missing_tail, check_path_within_clean_root,
     check_path_within_root,
-    is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
+    is_null_device, is_reparse_or_symlink, is_stdin, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
@@ -208,11 +210,78 @@ impl<'a, R: Read + ?Sized> TextBlocks<'a, R> {
 pub(crate) fn stdin_is_connected(stdin: &ShellPipeReader) -> bool {
     match stdin {
         ShellPipeReader::OsPipe(_) => true,
-        ShellPipeReader::StdFile(file) => file
-            .metadata()
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false),
+        ShellPipeReader::StdFile(file) => {
+            is_stream(file) || file.metadata().is_ok_and(|m| m.file_type().is_file())
+        }
     }
+}
+
+/// A pipe or socket. As a `StdFile` it is what `fastsh run` was started with, and
+/// nobody has promised input on it: some hosts leave an idle pipe attached.
+#[cfg(unix)]
+pub(super) fn is_stream(file: &File) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    file.metadata().is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket())
+}
+
+#[cfg(windows)]
+pub(super) fn is_stream(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_PIPE }
+}
+
+/// Waits up to `limit` for input or its end.
+#[cfg(unix)]
+fn input_arrives(file: &File, limit: Duration) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        let ready = unsafe { libc::poll(&mut fd, 1, limit.as_millis() as libc::c_int) };
+        if ready >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return ready != 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn input_arrives(file: &File, limit: Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let start = std::time::Instant::now();
+    loop {
+        if peek_pipe(file.as_raw_handle()) != Ok(0) {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The number of bytes that wait in a pipe, or the error code.
+#[cfg(windows)]
+pub(super) fn peek_pipe(handle: std::os::windows::io::RawHandle) -> Result<u32, u32> {
+    use windows_sys::Win32::{Foundation::GetLastError, System::Pipes::PeekNamedPipe};
+    use std::ptr::null_mut;
+    let mut available = 0;
+    let ok = unsafe { PeekNamedPipe(handle, null_mut(), 0, null_mut(), &mut available, null_mut()) };
+    if ok != 0 { Ok(available) } else { Err(unsafe { GetLastError() }) }
+}
+
+pub(super) const IDLE_STDIN_NOTE: &str =
+    "rg: no input came from stdin, so this searched the current directory; use --stdin to wait for input, --no-stdin to ignore it\n";
+
+/// Whether a search without a path reads standard input. Like every other command,
+/// `grep` waits for it as long as in any shell. `rg` has another choice, the current
+/// directory. It takes that one if half a second passes without input, because it would
+/// hang where a host leaves an idle pipe attached. Then `idle` is set, and the caller
+/// has to print `IDLE_STDIN_NOTE`.
+pub(super) fn search_reads_stdin(stdin: Option<&ShellPipeReader>, is_rg: bool, idle: &Cell<bool>) -> bool {
+    if let (true, Some(ShellPipeReader::StdFile(file))) = (is_rg, stdin) {
+        idle.set(is_stream(file) && !input_arrives(file, Duration::from_millis(500)));
+    }
+    !idle.get() && stdin.is_some_and(stdin_is_connected)
 }
 
 pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
@@ -391,6 +460,8 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if s.is_empty() { ".".to_string() } else { s }
 }
 
+/// The lines of all inputs, each with its ending. A last line without one gets the ending
+/// of the line before it.
 pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     files: &[String],
     cwd: &Path,
@@ -398,7 +469,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     stdin: &mut R,
     cmd_name: &str,
     stderr: &mut W,
-) -> Result<Vec<String>, i32> {
+) -> Result<Vec<(String, &'static str)>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -406,7 +477,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     };
     let mut lines = Vec::new();
     for f in targets {
-        let text = if f == "-" {
+        let text = if is_stdin(&f) {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
@@ -416,7 +487,14 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
         } else {
             read_text_file(&f, cwd, ctx, cmd_name, stderr)?
         };
-        lines.extend(text_lines(&text, false).map(str::to_string));
+        let mut usual = "\n";
+        lines.extend(text.split_inclusive('\n').map(|line| {
+            let (body, ending) = split_line_ending(line);
+            if !ending.is_empty() {
+                usual = ending;
+            }
+            (body.to_string(), usual)
+        }));
     }
     Ok(lines)
 }
@@ -451,6 +529,17 @@ pub(super) fn read_text_file<W: Write + ?Sized>(
             let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
             Err(2)
         }
+    }
+}
+
+/// Splits a line from its ending: CRLF, LF or nothing.
+pub(super) fn split_line_ending(line: &str) -> (&str, &'static str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
     }
 }
 
@@ -605,7 +694,7 @@ where
         if is_null_device(f) {
             continue;
         }
-        if f == "-" {
+        if is_stdin(f) {
             planned.push(Target::Stdin);
             continue;
         }
@@ -708,10 +797,11 @@ impl ShellCommand for LsCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
 
-            let code = tokio::task::spawn_blocking(move || match run_ls_sync(&args, &cwd, &ctx) {
+            let code = tokio::task::spawn_blocking(move || match run_ls_sync(&args, &cwd, &env, &ctx) {
                 Ok((code, out, err)) => {
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
@@ -734,11 +824,12 @@ impl ShellCommand for LsCommand {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct LsOpts {
+#[derive(Clone, Copy)]
+struct LsOpts<'a> {
     all: bool,
     almost_all: bool,
-    long: bool,
+    /// The time zone of a long listing.
+    long: Option<&'a Zone>,
     human: bool,
     recursive: bool,
     reverse: bool,
@@ -751,6 +842,7 @@ struct LsOpts {
 pub(super) fn run_ls_sync(
     args: &[String],
     cwd: &Path,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), String> {
     let parsed = PosixArgParser::parse("ls", LS_FLAGS, args, ParseOptions::default())
@@ -776,10 +868,11 @@ pub(super) fn run_ls_sync(
         }
         long = last_is_long;
     }
+    let zone = if long { Some(Zone::from_env(env)?) } else { None };
     let opts = LsOpts {
         all: parsed.has("all"),
         almost_all: parsed.has("almost_all"),
-        long,
+        long: zone.as_ref(),
         human: parsed.has("human"),
         recursive: parsed.has("recursive"),
         reverse: parsed.has("reverse"),
@@ -801,7 +894,7 @@ pub(super) fn run_ls_sync(
     let mut dirs = Vec::new();
 
     for t in &targets {
-        let resolved = match ctx.resolve_path(cwd, t, PathAccess::Read) {
+        let resolved = match ctx.resolve_name(cwd, t, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -835,7 +928,7 @@ pub(super) fn run_ls_sync(
                 if opts.dir_only || !meta.is_dir() {
                     // Explicit operands use following metadata, so symlink
                     // detection still needs its own lookup (few operands).
-                    let is_sym = (opts.long || opts.classify)
+                    let is_sym = (opts.long.is_some() || opts.classify)
                         && fs::symlink_metadata(&resolved)
                             .map(|sm| is_reparse_or_symlink(&sm))
                             .unwrap_or(false);
@@ -1047,7 +1140,7 @@ fn format_ls_entry(
     entry_is_sym: bool,
     opts: LsOpts,
 ) {
-    let is_sym = (opts.long || opts.classify) && entry_is_sym;
+    let is_sym = (opts.long.is_some() || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
         if is_sym {
             "@"
@@ -1063,10 +1156,10 @@ fn format_ls_entry(
     } else {
         ""
     };
-    if !opts.long {
+    let Some(zone) = opts.long else {
         out.push_str(&format!("{name}{suffix}\n"));
         return;
-    }
+    };
 
     let kind = if meta.is_dir() {
         'd'
@@ -1107,7 +1200,7 @@ fn format_ls_entry(
     let mtime = meta
         .modified()
         .ok()
-        .map(format_system_time)
+        .map(|time| format_system_time(time, zone))
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
     out.push_str(&format!("{kind}{mode} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
@@ -1148,10 +1241,9 @@ pub(crate) fn utc_ymdhms_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) 
     (y, m, d, hour, min, sec)
 }
 
-fn format_system_time(st: SystemTime) -> String {
+fn format_system_time(st: SystemTime, zone: &Zone) -> String {
     let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    let (y, m, d, hour, min, _) = utc_ymdhms_from_secs(secs);
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    zone.at(secs).date_and_minute()
 }
 
 // ============================================================================
@@ -1240,7 +1332,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
             continue;
         }
         if lines_remaining == Some(0) {
-            if path_str != "-" {
+            if !is_stdin(&path_str) {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
                     Ok(p) => p,
                     Err(msg) => {
@@ -1257,7 +1349,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
             continue;
         }
         if !number_all && !number_nonblank && !squeeze_blank && lines_remaining.is_none() {
-            if path_str == "-" {
+            if is_stdin(&path_str) {
                 if let Err(e) = io::copy(&mut *stdin, &mut *stdout) {
                     // A reader that has seen enough (`| head`) is not worth a message.
                     if e.kind() != io::ErrorKind::BrokenPipe {
@@ -1307,7 +1399,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
 
         let cached_bytes;
-        let reader: Box<dyn BufRead + '_> = if path_str == "-" {
+        let reader: Box<dyn BufRead + '_> = if is_stdin(&path_str) {
             Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         } else {
             let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -1715,7 +1807,7 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
         let mut wrote_header = false;
         let null = is_null_device(path_str);
-        let full = if null || path_str == "-" {
+        let full = if null || is_stdin(path_str) {
             None
         } else {
             match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
@@ -2035,7 +2127,7 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let mut total = WcCounts::default();
     let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
     let mut exit_code = 0;
-    let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
+    let parallel = files.len() > 1 && !files.iter().any(|f| is_stdin(f));
     if parallel {
         let n = std::thread::available_parallelism()
             .map(|p| p.get())
@@ -2099,7 +2191,7 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let counts = if f == "-" {
+            let counts = if is_stdin(f) {
                 match count_wc_reader(
                     stdin,
                     f,
@@ -3509,6 +3601,7 @@ mod transfer_tests {
             root: Some(base.to_owned()),
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         }
     }
 

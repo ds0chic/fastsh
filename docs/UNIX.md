@@ -1,10 +1,10 @@
 # Native macOS and Linux builds
 
-The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Download **one** matching archive and `SHA256SUMS.txt` from [fastsh v1.5.9](https://github.com/ds0chic/fastsh/releases/tag/v1.5.9). The included `BUILD.json` identifies the version, source commit, build run, native target and executable checksum.
+The Unix builds use the same Rust CLI, MCP server, parser and built-in search engine as Windows. Download **one** matching archive and `SHA256SUMS.txt` from [fastsh v1.6.0](https://github.com/ds0chic/fastsh/releases/tag/v1.6.0). The included `BUILD.json` identifies the version, source commit, build run, native target and executable checksum.
 
 | Release archive | Native CI environment | Runtime |
 | --- | --- | --- |
-| `fastsh-macos-arm64.tar.gz` | macOS 26, Apple Silicon | Mach-O arm64 |
+| `fastsh-macos-arm64.tar.gz` | macOS 15, Apple Silicon; cross-compiled on Intel, and not run, if `BUILD.json` has `cross_compiled_on` | Mach-O arm64 |
 | `fastsh-macos-x86_64.tar.gz` | macOS 15, Intel | Mach-O x86_64 |
 | `fastsh-linux-x86_64.tar.gz` | Ubuntu 24.04, AMD64 | GNU/Linux, glibc and OpenSSL 3 |
 | `fastsh-linux-arm64.tar.gz` | Ubuntu 24.04, ARM64 | GNU/Linux, glibc and OpenSSL 3 |

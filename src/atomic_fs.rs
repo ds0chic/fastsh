@@ -641,9 +641,22 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(&ro, perms).unwrap();
 
-        let t0 = std::time::Instant::now();
         let res = write_atomic_safe(&ro, b"overwrite", None, false);
-        let elapsed = t0.elapsed();
+        // Counted rather than timed: a busy machine can take longer than the whole backoff.
+        #[cfg(windows)]
+        {
+            let mut attempts = 0;
+            let refused = rename_with_backoff(
+                &ro,
+                |_| Ok(()),
+                || {
+                    attempts += 1;
+                    fs::rename(&durable, &ro)
+                },
+                is_transient_win_lock,
+            );
+            assert_eq!((refused.is_err(), attempts), (true, 1), "a read-only target is not a passing lock");
+        }
 
         // Restore writable bit so TempTestDir Drop can clean up cleanly.
         let mut perms2 = fs::metadata(&ro).unwrap().permissions();
@@ -652,9 +665,5 @@ mod tests {
         let _ = fs::set_permissions(&ro, perms2);
 
         assert!(res.is_err(), "expected error overwriting readonly file");
-        assert!(
-            elapsed < std::time::Duration::from_millis(250),
-            "readonly overwrite should fast-fail without retry backoff, took {elapsed:?}"
-        );
     }
 }

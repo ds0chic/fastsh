@@ -279,7 +279,7 @@ fn days_in_month(year: i32, month: u8) -> u8 {
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let y = year as i64 - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -1969,34 +1969,21 @@ fn is_known_op_verb(verb: &str) -> bool {
     )
 }
 
-/// Keep at most four unique allowlisted operations. On a silent exit 1,
-/// keep looking past that display cap and classify by the last syntactic
-/// verb, before deduplication. This is attribution, not an execution trace:
-/// a shell short-circuit may skip the last segment.
-fn command_metrics(cmd: &str, out: Option<&RunOutput>) -> (Vec<String>, bool) {
+/// At most four unique allowlisted operations. This is attribution, not an execution trace:
+/// a shell short-circuit may skip some of them.
+fn command_ops(cmd: &str) -> Vec<String> {
     let mut ops = Vec::new();
-    let mut failed = out.is_none_or(RunOutput::failed);
-    let inspect_tail = out.is_some_and(|o| {
-        o.exit_code == 1 && !o.timed_out && o.stderr.trim().is_empty()
-    });
-    for stage in crate::command_analysis::stages(cmd) {
-        let Some(head) = crate::command_analysis::head(stage) else {
-            continue;
-        };
-        if inspect_tail {
-            failed = !matches!(head.verb.as_str(), "rg" | "grep" | "diff" | "test");
+    let cmd = crate::shell::without_here_texts(cmd);
+    for head in crate::command_analysis::stages(&cmd).filter_map(crate::command_analysis::head) {
+        let verb = if is_known_op_verb(&head.verb) { head.verb } else { "cmd".into() };
+        if !ops.contains(&verb) {
+            ops.push(verb);
         }
-        if ops.len() < 4 {
-            let verb = if is_known_op_verb(&head.verb) { head.verb } else { "cmd".into() };
-            if !ops.contains(&verb) {
-                ops.push(verb);
-            }
-            if ops.len() == 4 && !inspect_tail {
-                break;
-            }
+        if ops.len() == 4 {
+            break;
         }
     }
-    (ops, failed)
+    ops
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -2022,7 +2009,7 @@ pub fn build_run_event(
     formatted: &FormattedOutput,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let (ops, failed) = command_metrics(cmd, Some(out));
+    let ops = command_ops(cmd);
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
@@ -2042,7 +2029,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(failed),
+        failed: u32::from(out.command_failed(cmd)),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -2089,7 +2076,7 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
-        let (job_ops, is_fail) = command_metrics(&job.cmd, res.as_ref().ok());
+        let job_ops = command_ops(&job.cmd);
         for op in &job_ops {
             if ops.len() < 4 && !ops.contains(op) {
                 ops.push(op.clone());
@@ -2103,7 +2090,7 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                if is_fail {
+                if o.command_failed(&job.cmd) {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
                         let jp = sanitize_project(job.cwd.as_deref().or(default_cwd));
@@ -3273,11 +3260,11 @@ mod tests {
     use super::*;
 
     fn extract_primary_ops(cmd: &str) -> Vec<String> {
-        command_metrics(cmd, None).0
+        command_ops(cmd)
     }
 
     fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
-        command_metrics(cmd, Some(out)).1
+        out.command_failed(cmd)
     }
 
     fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
@@ -3804,7 +3791,7 @@ mod tests {
         let exit_one = mk_run_out("", false, 1, 0, 0);
         let search = "(cargo test; rg needle .)";
         assert_eq!(extract_primary_ops(search), vec!["cargo", "rg"]);
-        assert!(!is_command_failure(search, &exit_one));
+        assert!(is_command_failure(search, &exit_one));
         assert_eq!(classify_command_codec(search), OutputCodec::Search);
 
         let build = "(rg needle . && (cargo test))";
@@ -3816,7 +3803,7 @@ mod tests {
         );
         let trailing = "(rg x; (cargo test)) && grep x f";
         assert_eq!(extract_primary_ops(trailing), vec!["rg", "cargo", "grep"]);
-        assert!(!is_command_failure(trailing, &exit_one));
+        assert!(is_command_failure(trailing, &exit_one));
         assert_eq!(classify_command_codec(trailing), OutputCodec::Search);
 
         let arg = r#"echo $(cargo test; rg needle .) '(rg x; git status)' "(grep y | cat)""#;
@@ -3835,7 +3822,8 @@ mod tests {
             "([[ ( -f a || -f b ) ]]) 2>&1",
         ] {
             assert_eq!(extract_primary_ops(cmd), ["test"], "{cmd}");
-            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            // Only a command that stands alone can answer with exit 1.
+            assert_eq!(is_command_failure(cmd, &exit_one), cmd.starts_with('('), "{cmd}");
         }
         for cmd in [
             "case $x in (cargo) rg x;; esac",
@@ -3843,7 +3831,7 @@ mod tests {
             "(case $x in cargo|git) rg x;; esac) 2>&1",
         ] {
             assert_eq!(extract_primary_ops(cmd), ["rg"], "{cmd}");
-            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert!(is_command_failure(cmd, &exit_one), "{cmd}");
             assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
         }
     }
@@ -3859,7 +3847,7 @@ mod tests {
             "case $x in(a|b)cargo test | rg x;; esac",
         ] {
             assert_eq!(extract_primary_ops(cmd), ["cargo", "rg"], "{cmd}");
-            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert!(is_command_failure(cmd, &exit_one), "{cmd}");
             assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
         }
         for cmd in [
@@ -3897,7 +3885,7 @@ mod tests {
             ("time -p (cargo test; rg x)", "cargo"),
         ] {
             assert_eq!(extract_primary_ops(cmd), [first, "rg"], "{cmd}");
-            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert!(is_command_failure(cmd, &exit_one), "{cmd}");
             assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
         }
     }
@@ -3967,11 +3955,11 @@ mod tests {
 
     #[test]
     fn metrics_scrubs_unknown_verbs_urls_heredocs_and_userprofile_pii() {
-        // Unknown binary, URL, heredoc body secrets, and $VAR all map to `"cmd"` (never leak)
+        // Unknown binary, URL and $VAR map to `"cmd"`, a heredoc body to nothing (never leak)
         let ops = extract_primary_ops(
             "cat <<'EOF'\nghp_SuperSecretToken12345\nhttps://user:pass@secret.example/cargo?tok=xyz\nEOF",
         );
-        assert_eq!(ops, vec!["cat", "cmd"]);
+        assert_eq!(ops, vec!["cat"]);
 
         let custom_ops = extract_primary_ops(
             "C:\\tools\\internal-secret-tool.exe --flag | https://api.secret.local/v1/rg | $SECRET_CMD",
@@ -5157,7 +5145,7 @@ mod tests {
     }
 
     #[test]
-    fn compound_exit_one_uses_final_verb_without_widening_metrics() {
+    fn compound_exit_one_is_a_failure_and_ops_stay_capped() {
         let fmt = FormattedOutput {
             text: String::new(),
             raw_bytes: 0,
@@ -5166,14 +5154,15 @@ mod tests {
         };
         let exit_one = mk_run_out("", true, 1, 0, 0);
         let cases: &[(&str, &[&str], u32)] = &[
-            ("rg a src && cargo test && rg b src", &["rg", "cargo"], 0),
+            ("rg a src && cargo test && rg b src", &["rg", "cargo"], 1),
             ("python a.py && rg foo && python b.py", &["python", "rg"], 1),
             ("tool_a && rg foo && tool_b", &["cmd", "rg"], 1),
-            ("echo a; git status; cat f; cargo test; grep x f", &["echo", "git", "cat", "cargo"], 0),
+            ("echo a; git status; cat f; cargo test; grep x f", &["echo", "git", "cat", "cargo"], 1),
             ("echo a; git status; cat f; grep x f; cargo test", &["echo", "git", "cat", "grep"], 1),
-            ("grep x f; git status; timeout 3 grep -q y f # done", &["grep", "git"], 0),
-            ("diff a b; cargo test; diff a c", &["diff", "cargo"], 0),
-            ("test -f a; pwd; [ -f b ]", &["test", "pwd"], 0),
+            ("grep x f; git status; timeout 3 grep -q y f # done", &["grep", "git"], 1),
+            ("diff a b; cargo test; diff a c", &["diff", "cargo"], 1),
+            ("test -f a; pwd; [ -f b ]", &["test", "pwd"], 1),
+            ("cat f | timeout 3 grep -q y # done", &["cat", "grep"], 0),
         ];
         for &(cmd, ops, expected) in cases {
             let event = build_run_event("cli", "run", cmd, None, &exit_one, &fmt);
@@ -5194,16 +5183,16 @@ mod tests {
             total_elapsed_ms: 8,
         };
         let event = build_batch_event("cli", "batch", &jobs, &batch, &fmt);
-        assert_eq!(event.failed, 3);
+        assert_eq!(event.failed, 8);
         assert_eq!(event.ops, ["rg", "cargo", "python", "cmd"]);
-        assert_eq!(event.op_sig, hash_op_sig(&event.project, &jobs[1].cmd));
+        assert_eq!(event.op_sig, hash_op_sig(&event.project, &jobs[0].cmd));
         let json = serde_json::to_string(&event).unwrap();
         assert!(!json.contains("tool_a") && !json.contains("tool_b"));
     }
 
     #[test]
     fn a_predicate_does_not_mask_timeouts_diagnostics_or_errors() {
-        let cmd = "rg x; cargo test; rg y";
+        let cmd = "cat f | rg y";
         let mut out = mk_run_out("", false, 1, 0, 0);
         out.stderr = "  \n".into();
         assert!(!is_command_failure(cmd, &out));

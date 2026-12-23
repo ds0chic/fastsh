@@ -2,6 +2,7 @@ mod batch;
 mod exec;
 pub(crate) mod fence;
 mod fs_ops;
+mod heredoc;
 mod preprocess;
 pub(crate) mod search;
 mod text_ops;
@@ -36,6 +37,7 @@ pub(crate) use fs_ops::{
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
+pub(crate) use heredoc::without_here_texts;
 pub(crate) use text_ops::{ere_to_rust, regex_names_cr, RegexClassState};
 
 /// Line-writing helper for generic `std::io::Write` sinks used by the
@@ -129,6 +131,7 @@ pub struct ExecStats {
     pub(crate) endless_producers: AtomicUsize,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
+    pub(crate) keep_raw_stdout: bool,
     pub(crate) meta: parking_lot::Mutex<ExecMeta>,
     pub(crate) lossy_replacements: AtomicUsize,
     pub web_raw_bytes: AtomicUsize,
@@ -176,6 +179,16 @@ impl RunOutput {
     pub(crate) fn failed(&self) -> bool {
         self.exit_code != 0 || self.timed_out
     }
+
+    /// `failed` for reports about `cmd`: a silent exit 1 of a search, `diff` or `test` is its
+    /// answer, not an error. Dependent jobs and `fail_fast` go by the exit code (`failed`).
+    pub(crate) fn command_failed(&self, cmd: &str) -> bool {
+        self.failed()
+            && !(self.exit_code == 1
+                && !self.timed_out
+                && self.stderr.trim().is_empty()
+                && crate::command_analysis::exit_one_is_an_answer(cmd))
+    }
 }
 
 /// Single job in a `run_batch` fan-out or DAG.
@@ -211,9 +224,16 @@ mod tests {
         assert_eq!(preprocess_command(input), if cfg!(windows) { windows } else { macos });
     }
 
+    /// On Unix no path is rewritten, and only escapes outside quotes become quotes.
     #[track_caller]
     fn assert_path_preprocessing(input: &str, windows: &str) {
-        assert_preprocessing(input, windows, input);
+        let output = preprocess_command(input);
+        if cfg!(windows) {
+            assert_eq!(output, windows);
+        } else {
+            let text = |s: &str| s.replace(['\\', '\'', '"'], "");
+            assert_eq!(text(&output), text(input));
+        }
     }
 
     fn write_external_fixture(bin: &Path, name: &str, body: &str) {
@@ -266,6 +286,8 @@ mod tests {
             (r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" c:\work\data.txt"#,
              r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" C:/work/data.txt"#),
             (r#"grep -E "s:\d+" c:\work\data.txt"#, r#"grep -E "s:\d+" C:/work/data.txt"#),
+            (r#"grep -r --include "*.rs" --exclude-dir target "s:\d+" c:\work"#,
+             r#"grep -r --include "*.rs" --exclude-dir target "s:\d+" C:/work"#),
             (r#"rg -- "s:\d+" c:\work\data.txt > c:\out.txt"#,
              r#"rg -- "s:\d+" C:/work/data.txt > C:/out.txt"#),
             (r#"rg -f c:\work\pat.txt c:\work\data.txt"#, "rg -f C:/work/pat.txt C:/work/data.txt"),
@@ -467,6 +489,139 @@ mod tests {
         for name in ["null", "nul.txt", "NUL/data", "/dev/nullx", "/dev/null/child"] {
             assert!(!is_null_device(name), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn stream_names_mean_the_streams_of_the_command() {
+        let dir = std::env::temp_dir().join(format!("fastsh_stream_names_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        let cases = [
+            // Output.
+            ("echo a > /dev/stdout", 0, "a\n", ""),
+            ("echo a >> /dev/fd/1", 0, "a\n", ""),
+            ("echo a > /dev/stderr", 0, "", "a\n"),
+            ("echo a > '/proc/self/fd/2'", 0, "", "a\n"),
+            ("echo a &> /dev/stderr", 0, "", "a\n"),
+            ("echo a > /dev/stderr | cat", 0, "", "a\n"),
+            ("(echo a; echo b) > /dev/stdout", 0, "a\nb\n", ""),
+            ("(echo a; echo b) > /dev/fd/2", 0, "", "a\nb\n"),
+            ("(cat nope) 2> /dev/stdout | wc -l", 0, "1\n", ""),
+            ("cat nope 2> /dev/stdout | wc -l", 0, "1\n", ""),
+            ("echo a > f2 > /dev/stdout; cat f2", 0, "a\n", ""),
+            ("x=$(echo a > /dev/stdout); echo \"[$x]\"", 0, "[a]\n", ""),
+            ("echo a | tee /dev/stdout", 0, "a\na\n", ""),
+            ("echo a | tee /dev/stderr | wc -l", 0, "1\n", "a\n"),
+            ("echo a | tee /dev/fd/2 > /dev/null", 0, "", "a\n"),
+            ("uniq f.txt /dev/stdout", 0, "one\n", ""),
+            ("uniq f.txt /dev/stderr", 0, "", "one\n"),
+            ("iconv -o /dev/stdout f.txt", 0, "one\n", ""),
+            ("iconv -o /dev/stderr f.txt", 0, "", "one\n"),
+            // Input.
+            ("echo a | cat /dev/stdin f.txt", 0, "a\none\n", ""),
+            ("echo a | cat -n /dev/stdin", 0, "     1\ta\n", ""),
+            ("echo a | cat < /dev/stdin", 0, "a\n", ""),
+            ("echo a | (cat) < /dev/fd/0", 0, "a\n", ""),
+            ("cat < f.txt < /dev/stdin", 0, "one\n", ""),
+            ("echo a | head -1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | tail -1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | sort /dev/stdin", 0, "a\n", ""),
+            ("echo a | uniq /proc/self/fd/0", 0, "a\n", ""),
+            ("echo a | cut -c1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | sed -n p /dev/stdin", 0, "a\n", ""),
+            ("echo a | awk '{print}' /dev/stdin", 0, "a\n", ""),
+            ("echo '{print $1}' | awk -f - f.txt", 0, "one\n", ""),
+            ("echo '{print $1}' | awk -f /dev/stdin f.txt", 0, "one\n", ""),
+            ("echo 1 | jq . /dev/stdin", 0, "1\n", ""),
+            ("echo one | diff f.txt /dev/stdin", 0, "", ""),
+            ("echo a | grep a /dev/stdin", 0, "a\n", ""),
+            ("echo a | rg a -", 0, "a\n", ""),
+            ("echo a | rg --counts a -", 0, "a\t1\n", ""),
+            ("echo a | iconv /dev/stdin", 0, "a\n", ""),
+            ("echo a | compact /dev/stdin", 0, "a\n", ""),
+            ("echo a | env cat /dev/stdin", 0, "a\n", ""),
+            // No input at all.
+            ("cat /dev/stdin", 0, "", ""),
+            ("cat -", 0, "", ""),
+            ("cat < /dev/stdin", 0, "", ""),
+            ("grep a /dev/stdin", 1, "", ""),
+            ("wc -l < /dev/fd/0", 0, "0\n", ""),
+        ];
+        for root in [None, Some(dir.as_path())] {
+            for (command, code, stdout, stderr) in cases {
+                let run = run_command_with_root(command, dir.to_str(), Some(20_000), root);
+                let out = run.await.unwrap();
+                assert_eq!(
+                    (out.exit_code, out.stdout.as_str(), out.stderr.as_str()),
+                    (code, stdout, stderr),
+                    "{command} (root: {})",
+                    root.is_some()
+                );
+            }
+            // A stream in the wrong place is an error, never the one of the process.
+            for command in [
+                "echo a > /dev/stdin",
+                "echo a > /dev/fd/3",
+                "(echo a) > /dev/fd/3",
+                "cat < /dev/stdout",
+                "cat /dev/fd/1",
+                "cat /dev/fd/7",
+                "echo a | tee /dev/stdin > /dev/null",
+                "cp f.txt /dev/stdout",
+                "mv f.txt /dev/stdout",
+                "rm /dev/stdin",
+                "touch /dev/stdout",
+                "sed -i s/a/b/ /dev/stdin",
+                "echo a | slice /dev/stdin:1",
+                "echo a | grep a - f.txt",
+                "fetch -o /dev/stdout http://127.0.0.1:1/",
+            ] {
+                let run = run_command_with_root(command, dir.to_str(), Some(20_000), root);
+                let out = run.await.unwrap();
+                assert_ne!(out.exit_code, 0, "{command}");
+                assert!(out.stdout.is_empty(), "{command}: {}", out.stdout);
+                assert!(out.stderr.contains("stream of the command") || out.stderr.contains("search stdin"), "{command}: {}", out.stderr);
+            }
+        }
+        let out = run_command("F=/dev/stdout; (echo a) > $F; echo b > $F", dir.to_str(), None);
+        assert_eq!(out.await.unwrap().stdout, "a\nb\n");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nested_wrappers_stop_before_the_stack_ends() {
+        let dir = std::env::temp_dir().join(format!("fastsh_wrappers_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        // The stack that the program gives its workers.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(crate::WORKER_THREAD_STACK_BYTES)
+            .build()
+            .unwrap();
+        let run = |command: String| {
+            rt.block_on(run_command(&command, dir.to_str(), Some(60_000))).unwrap()
+        };
+        let out = run(format!("{}echo ok", "env ".repeat(32)));
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, "ok\n"));
+        // The workers of `xargs -P` count on and have room for a deep command, too.
+        let deep = format!("jq -cn '{}{}'", "[".repeat(60), "]".repeat(60));
+        let out = run(format!("printf 'a\\nb\\n' | xargs -P2 -I{{}} {}{deep}", "env ".repeat(31)));
+        assert_eq!((out.exit_code, out.stdout.lines().count()), (0, 2), "{}", out.stderr);
+        for command in [
+            format!("{}echo no", "env ".repeat(5000)),
+            format!("{}echo no", "time ".repeat(5000)),
+            format!("echo x | {}echo no", "xargs ".repeat(5000)),
+            format!("printf 'a\\nb\\n' | xargs -P2 -n1 {}echo no", "env ".repeat(5000)),
+            format!("find f.txt -exec {}echo no ';'", "env ".repeat(5000)),
+        ] {
+            let out = run(command.clone());
+            assert_eq!(out.exit_code, 125, "{}", &command[..40]);
+            assert_eq!(out.stdout, "", "{}", &command[..40]);
+            assert!(out.stderr.contains("more than 32 nested commands"), "{}", &command[..40]);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1655,6 +1810,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_keeps_the_line_ends_of_the_file() {
+        let base = std::env::temp_dir().join(format!("fastsh_grep_crlf_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("in.txt"), "one a\r\n\r\ntwo\nthree a\r\n").unwrap();
+        let cwd = base.to_string_lossy();
+        for (args, expected) in [
+            ("-v two", "one a\r\n\r\nthree a\r\n"),
+            ("a", "one a\r\nthree a\r\n"),
+            ("-n -A1 -B1 two", "2-\r\n3:two\n4-three a\r\n"),
+            ("-o 'e.*'", "e a\r\nee a\r\n"),
+            ("-o a", "a\na\n"),
+            // Unlike GNU, `$` matches before the CR.
+            ("-o 'a$'", "a\na\n"),
+        ] {
+            for cmd in [format!("grep {args} in.txt > out.txt"), format!("cat in.txt | grep {args} > out.txt")] {
+                let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+                assert_eq!(fs::read_to_string(base.join("out.txt")).unwrap(), expected, "{cmd}");
+            }
+        }
+        // For reading, not for rewriting files.
+        let out = run_command("rg -N a in.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(out.stdout, "one a\nthree a\n");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
     async fn search_line_anchors_match_every_line_lf_and_crlf() {
         let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -1852,6 +2034,11 @@ mod tests {
             (r"echo 'α[(' | grep '^[[:digit:]α][[]($'", "α[("),
             (r"echo '5[' | grep '^[[:digit:][]\+$'", "5["),
             (r"echo '][' | grep '^[]][][]$'", "]["),
+            (r"echo 'a\b' | grep -o '[/\]b'", r"\b"),
+            (r"echo 'a\b' | grep -oE '[/\]b'", r"\b"),
+            (r"echo 'x&&y' | grep -o '[&&]y'", "&y"),
+            (r"echo 'x&a' | grep -oE '[a&&b]+'", "&a"),
+            (r"echo '1.2' | grep -oE '[--/]2'", ".2"),
             (r"echo ']+(' | grep '^[]][^]]($'", "]+("),
             (r"echo 'a\(' | grep '^a\\($'", r"a\("),
             (r"echo 'α(' | grep '^\p{Greek}($'", "α("),
@@ -2806,11 +2993,60 @@ mod tests {
             (r#"printf '%s' "x`printf '%s' "a\(b"`y""#, r"xa\(by"),
             (r#"printf '%s' "a\`b""#, "a`b"),
             (r#"echo 'drop(x)' | rg "drop\(""#, "drop(x)\n"),
+            // These hold on Windows, too, where `\` can be a path separator.
+            (r"printf '[%s]' \* \?x \[a] --include=\*.rs \*x\*\y x/\*", "[*][?x][[a]][--include=*.rs][*x*y][x/*]"),
+            (r"printf '%s ' \{\} \!x \#y", "{} !x #y "),
+            (r"printf '%s' a\\$(echo hi)", r"a\hi"),
+            (r"x=1; printf '%s' a\\$x\\`echo 2`\\'3'", if cfg!(windows) { r"a\1\2\\3" } else { r"a\1\2\3" }),
         ] {
             let out = run_command(cmd, None, None).await.unwrap();
             assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
             assert_eq!(out.stdout, expected, "{cmd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unquoted_backslash_quotes_any_character_as_in_bash() {
+        let dir = std::env::temp_dir().join(format!("fastsh_escapes_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.h", "b.h", "q*.h"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, expected) in [
+            (r"find . -name \*.h | sort", "./a.h\n./b.h\n./q*.h\n"),
+            (r"find . -name 'q\*.h' -o -name '\a.?' | sort", "./a.h\n./q*.h\n"),
+            (r"ls *\**", "q*.h\n"),
+            (r"printf '[%s]' \*.h a\\b \a\é \{a,b} {c\,d,e} \#x \\*.h", r"[*.h][a\b][aé][{a,b}][c,d][e][#x][\*.h]"),
+            (r"\echo x\=1 \-n; X\=2 || echo no", "x=1 -n\nno\n"),
+            (r#"X=\*; echo "$X" >\*o; cat \*o; rm \*o"#, "*\n"),
+            (r"echo `echo \\*.h` `echo '\\'n`", "a.h b.h q*.h \\n\n"),
+            (r#"echo "`echo \"\*\" \\*`" '\*' "\*""#, "\\* * \\* \\*\n"),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.stdout, expected, "{cmd}: {}", out.stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lines_that_end_in_a_backslash_are_joined_before_redirects_are_read() {
+        let dir = std::env::temp_dir().join(format!("fastsh_joined_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), "in\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "cat <a \\\n>b \\\n2>&1\necho next; cat b",
+            "cat <a \\\r\n >b \\\r\n 2>&1 \\\r\n\r\necho next; cat b",
+            "cat <a \\\n>b\necho next; cat b",
+            "cat <a >\\\nb 2>\\\n&1 \\\n&& echo next; cat b",
+            "`echo cat` <a \\\n>b 2>&1\necho `echo \\\nnext`; cat b",
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!((out.exit_code, &*out.stdout), (0, "next\nin\n"), "{cmd}: {}", out.stderr);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2840,7 +3076,7 @@ mod tests {
             r#"ls ""'\'"server\share"'\'"""#,
         );
         assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo ""'\'"""#);
-        assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
+        assert_preprocessing(r"cat \\?\C:\foo", r"cat \\?\C:\foo", r"cat '\'?'C':'f'oo");
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_path_preprocessing(
             "sed -ne /a/p /f/data.txt",
@@ -3622,6 +3858,34 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    // As POSIX says, an action is also a test: one that fails keeps the later ones from the file.
+    #[tokio::test]
+    async fn find_takes_all_actions_in_order() {
+        let dir = std::env::temp_dir().join(format!("fastsh_find_actions_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "x\n").unwrap();
+        fs::write(dir.join("b.txt"), "y\n").unwrap();
+        for (command, expected) in [
+            ("find . -name '*.txt' -exec echo 1 {} \\; -exec echo 2 {} \\;", "1 ./a.txt\n2 ./a.txt\n1 ./b.txt\n2 ./b.txt\n"),
+            ("find . -name '*.txt' -exec grep -q x {} \\; -exec echo 2 {} \\;", "2 ./a.txt\n"),
+            ("find . -name '*.txt' -exec echo 1 {} + -exec echo 2 {} \\; -exec echo 3 {} +",
+                "2 ./a.txt\n2 ./b.txt\n1 ./a.txt ./b.txt\n3 ./a.txt ./b.txt\n"),
+            ("find . -name '*.txt' -exec grep -q y {} \\; -print", "./b.txt\n"),
+            ("find . -name '*.txt' -print", "./a.txt\n./b.txt\n"),
+        ] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.as_str(), out.stderr.as_str()), (0, expected, ""), "{command}");
+        }
+        // Not in this order: a file would be left out of the first action without a word.
+        for command in ["find . -exec echo {} \\; -name a.txt", "find . ! -exec grep -q x {} \\; -print"] {
+            let out = run_command_with_root(command, dir.to_str(), None, Some(&dir)).await.unwrap();
+            assert_eq!((out.exit_code, out.stdout.as_str()), (2, ""), "{command}");
+            assert!(out.stderr.contains("find: unsupported "), "{command}: {}", out.stderr);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn find_preserves_depth_zero_duplicate_roots_and_case_filters() {
         let base = std::env::temp_dir().join(format!("fastsh_find_roots_{}", std::process::id()));
@@ -3668,6 +3932,60 @@ mod tests {
             let result = run_command(cmd, Some(&cwd), None).await.unwrap();
             assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
             assert_eq!(result.stdout, expected, "{cmd}");
+        }
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_include_and_exclude_follow_gnu() {
+        let base = std::env::temp_dir().join(format!("fastsh_include_{}", std::process::id()));
+        for file in ["a.c", "a.h", ".b.c", "sub/a.c", "sub/x.txt", "sub/deep/a.c", "node_modules/n.c"] {
+            let file = base.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "hit\n").unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+        // On Windows the second round uses the file lists that these commands leave behind.
+        for warm_up in [None, Some("rg -u --hidden -l hit . && rg -u --hidden -l hit . sub")] {
+            if let Some(cmd) = warm_up {
+                assert_eq!(run_command(cmd, Some(&cwd), None).await.unwrap().exit_code, 0);
+            }
+            for (args, expected) in [
+                ("-r --include='*.c' --exclude-dir=node_modules hit .", ".b.c a.c sub/a.c sub/deep/a.c"),
+                // The last glob that matches decides, else the kind of the first one.
+                ("-r --include='a.*' --exclude='*.c' hit .", "a.h"),
+                ("-r --exclude='*.c' --include='a.*' hit .", "a.c a.h sub/a.c sub/deep/a.c sub/x.txt"),
+                ("-r --include '*.h' --include '*.txt' hit .", "a.h sub/x.txt"),
+                (r"-r --include=\*.txt hit .", "sub/x.txt"),
+                ("-r --include=*.h hit .", "a.h"),
+                ("-r --exclude='*.c' --exclude-dir='s*' hit .", "a.h"),
+                ("-r --exclude-dir=node_modules/ --exclude-dir=sub --exclude='.*' hit .", "a.c a.h"),
+                ("-r --exclude-dir=sub/deep --include=a.c hit .", "a.c sub/a.c sub/deep/a.c"),
+                // Operands are compared with their directories, and those below them are not.
+                ("--exclude='sub/*' hit a.c sub/x.txt", "a.c"),
+                ("--include=a.c hit a.c a.h sub/a.c /dev/null", "a.c sub/a.c"),
+                ("-r --exclude-dir=sub hit sub/deep", "sub/deep/a.c"),
+                ("-r --exclude-dir=sub --include=a.c hit . sub/deep", "a.c sub/deep/a.c"),
+                ("-r --exclude-dir=sub --include=a.c hit . sub/a.c", "a.c sub/a.c"),
+                ("-r --exclude-dir=sub hit sub", ""),
+                ("--exclude=a.c hit a.c", ""),
+            ] {
+                let cmd = format!("grep -l {args}");
+                let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.stdout.lines().collect::<Vec<_>>().join(" "), expected, "{cmd} {warm_up:?}");
+                assert_eq!((out.exit_code, &*out.stderr), (i32::from(expected.is_empty()), ""), "{cmd}");
+            }
+        }
+        for (cmd, stdout, code) in [
+            ("grep -c --include='*.c' hit a.c a.h /dev/null", "a.c:1\n", 0),
+            ("echo hit | grep --include='*.c' hit", "hit\n", 0),
+            ("grep -r --include='[x.c' hit .", "", 2),
+            ("grep -r --include='[[:alpha:]].c' hit .", "", 2),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!((&*out.stdout, out.exit_code), (stdout, code), "{cmd}: {}", out.stderr);
         }
         workspace_cache::global().unwatch_root(&base);
         fs::remove_dir_all(&base).unwrap();
@@ -4131,25 +4449,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heredoc_diagnostics_distinguish_literal_text_and_supported_inputs() {
-        use super::preprocess::check_remaining_heredocs;
-        for cmd in [
-            "echo '<<END'",
-            "echo \"<<END\"",
-            "echo $((1 << 2))",
-            "cat <<< 'notes'",
-            "echo ok # <<END",
-            "cat <&0",
+    async fn heredoc_operators_in_literal_text_are_not_heredocs() {
+        for (cmd, want) in [
+            ("echo '<<END'", "<<END\n"),
+            ("echo \"<<END\"", "<<END\n"),
+            ("echo $((1 << 2))", "4\n"),
+            ("echo ok # <<END", "ok\n"),
         ] {
-            assert!(check_remaining_heredocs(cmd).is_ok(), "{cmd}");
-        }
-        for cmd in [
-            "cat <<END\nreport\nEND",
-            "cat <<'END'\nreport",
-            "cat <<END\n${report.title}\nEND",
-        ] {
-            let err = run_command(cmd, None, None).await.unwrap_err().to_string();
-            assert!(err.contains("unsupported heredoc"), "{cmd}: {err}");
+            assert_eq!(run_command(cmd, None, None).await.unwrap().stdout, want, "{cmd}");
         }
         let out = run_command(
             "echo $((1 << 2)); cat <<-'END'\n\tliteral <<DOC\n\tEND\ncat <<< 'ok'",
@@ -4159,42 +4466,8 @@ mod tests {
         assert_eq!(out.stdout, "4\nliteral <<DOC\nok\n");
     }
 
-    #[test]
-    fn here_string_lowering_rewrites_and_rejects() {
-        use super::preprocess::lower_here_strings;
-        assert_eq!(
-            lower_here_strings("cat <<< hello"),
-            "( printf '%s\\n' hello | cat )"
-        );
-        assert_eq!(
-            lower_here_strings("cat <<< 'literal $HOME'"),
-            "( printf '%s\\n' 'literal $HOME' | cat )"
-        );
-        assert_eq!(
-            lower_here_strings("cat <<< \"file-bytes\" > out.txt"),
-            "( printf '%s\\n' \"file-bytes\" | cat  > out.txt )"
-        );
-        assert_eq!(
-            lower_here_strings("cat > out.txt <<< \"file-bytes\""),
-            "( printf '%s\\n' \"file-bytes\" | cat > out.txt )"
-        );
-        // Everything unlowerable stays byte-identical for the parser to reject.
-        for cmd in [
-            "cat <<< a <<< b",
-            "echo a | cat <<< b",
-            "cat <<<",
-            "cd <<< /tmp",
-            "cat < in.txt <<< hi",
-            "cat <<< hi < in.txt",
-            "cat 2<<< hi",
-            "echo plain",
-        ] {
-            assert_eq!(lower_here_strings(cmd), cmd, "must stay unchanged: {cmd}");
-        }
-    }
-
     #[tokio::test]
-    async fn here_string_lowering_end_to_end() {
+    async fn here_strings_end_to_end() {
         let base = std::env::temp_dir().join(format!("fastsh_hs_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -4252,25 +4525,6 @@ mod tests {
             .unwrap();
         assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
         assert_eq!(r.stdout, "fallback\n");
-
-        // Unlowerable forms deterministically fail in the parser.
-        for cmd in [
-            "cat < in.txt <<< hi",
-            "cat <<< hi < in.txt",
-            "cat <<< a <<< b",
-            "echo a | cat <<< b",
-            "cat <<<",
-            "cd <<< /tmp",
-            "cat 2<<< bad_fd",
-        ] {
-            let err = run_command(cmd, Some(&cwd), None)
-                .await
-                .expect_err(&format!("{cmd} must fail to parse"));
-            assert!(
-                err.to_string().contains("Expected redirect path."),
-                "{cmd} error: {err}"
-            );
-        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4764,6 +5018,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = argv[1..].iter().map(|a| a.to_string()).collect();
         let cwd = std::env::temp_dir();
@@ -4776,7 +5031,7 @@ mod tests {
                 crate::builtins_text::run_awk_sync(&args, &cwd, &env, &ctx, input, &mut *out, &mut *err)
             }
             name => match search::run_search_sync(
-                name == "rg", &args, &cwd, true, Some(input), Some(&mut *out), Some(&env), &ctx,
+                name == "rg", &args, &cwd, &|| true, Some(input), Some(&mut *out), Some(&env), &ctx,
             ) {
                 Ok((code, rest, _)) => {
                     let _ = out.write_all(rest.as_bytes());
@@ -5779,8 +6034,8 @@ mod tests {
         let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
         let ok_sub = format!(
             "{}echo nested_ok{}",
-            "(".repeat(MAX_SHELL_NEST_DEPTH),
-            ")".repeat(MAX_SHELL_NEST_DEPTH)
+            "( ".repeat(MAX_SHELL_NEST_DEPTH),
+            " )".repeat(MAX_SHELL_NEST_DEPTH)
         );
         let dir = std::env::temp_dir().join(format!("fastsh_tight_stack_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -6230,7 +6485,7 @@ mod tests {
 
         let unquoted_hd_deep = format!("cat <<EOF\n{}echo hi{}\nEOF", "$( ".repeat(30), " )".repeat(30));
         assert!(
-            preprocess::validate_shell_complexity(&unquoted_hd_deep).is_err(),
+            run_command(&unquoted_hd_deep, None, None).await.is_err(),
             "deeply nested expansions inside unquoted heredoc must still be rejected"
         );
 
@@ -6659,6 +6914,43 @@ mod tests {
         assert!(r_cancel.stderr.contains("watchdog fired"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// deno panicked when the reader of a pipeline in a group had gone.
+    #[tokio::test]
+    async fn pipelines_in_groups_survive_a_reader_that_stops() {
+        let numbers = "awk 'BEGIN { for (i = 1; i <= 100000; i++) print i }'";
+        for (cmd, stdout, code) in [
+            ("(NUMBERS | sort) | head -2; echo after", "1\n10\nafter\n", 0),
+            ("((NUMBERS | sort) | cat; echo z) | head -1; echo after", "1\nafter\n", 0),
+            ("NUMBERS | (cat | cat) | head -1", "1\n", 0),
+            ("echo $( (NUMBERS | sort) | head -1)", "1\n", 0),
+            ("(NUMBERS | cat; false | exit 3) | head -1; echo $?", "1\n0\n", 0),
+            ("(NUMBERS | cat) | true; echo after", "after\n", 0),
+            // What a pipeline in a group did before.
+            ("(V=5; echo $V | cat | tr 5 6; printf '1\n2\n3\n' | (sort -r; echo end)) | cat", "6\n3\n2\n1\nend\n", 0),
+            ("(echo a | cat && echo b | tr b c || echo d) | cat", "a\nc\n", 0),
+            ("(! echo a | cat || echo b) | cat", "a\nb\n", 0),
+            ("(echo e | cat >&2) 2>&1 | cat", "e\n", 0),
+            ("(echo a | $(echo cat); echo b | exit 4) | cat", "a\n", 0),
+            ("set -o pipefail; (exit 3 | cat) | cat; echo $?", "3\n", 0),
+        ] {
+            let cmd = &cmd.replace("NUMBERS", numbers);
+            for _ in 0..3 {
+                let out = run_command(cmd, None, Some(20_000)).await.unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                assert_eq!((&*out.stdout, out.exit_code), (stdout, code), "{cmd}: {}", out.stderr);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = run_command("(echo a | cat) > /dev/full; echo $?", None, None).await.unwrap();
+            assert_eq!(out.stdout, "1\n");
+            assert!(out.stderr.contains("No space left"), "{}", out.stderr);
+        }
+        let sleep = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "/bin/sleep 30" };
+        let start = std::time::Instant::now();
+        let out = run_command(&format!("({sleep} | cat) | head -1"), None, Some(300)).await.unwrap();
+        assert!(out.timed_out && start.elapsed() < Duration::from_secs(15), "{out:?}");
     }
 
     #[tokio::test]

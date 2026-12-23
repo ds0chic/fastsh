@@ -577,6 +577,20 @@ pub(crate) fn is_hard_error_line(trimmed: &str) -> bool {
 }
 
 fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
+    is_error_report_lower(trimmed, lower) || lower.contains(" error ") || lower.contains(": error ")
+}
+
+/// Whether an error line reports a failure, not only mentions one as documentation,
+/// source code and change logs do.
+pub(crate) fn is_error_report(trimmed: &str) -> bool {
+    const LEVELS: [&str; 6] = ["ERROR", "FATAL", "FAILED", "FAILURE", "FAIL", "PANIC"];
+    is_error_report_lower(trimmed, &trimmed.to_ascii_lowercase())
+        || trimmed
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| LEVELS.contains(&word))
+}
+
+fn is_error_report_lower(trimmed: &str, lower: &str) -> bool {
     lower.starts_with("error:")
         || lower.starts_with("error[")
         || lower.starts_with("fatal:")
@@ -615,9 +629,7 @@ fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("例外:")
         || lower.contains(" [error]")
         || lower.contains(" [fatal]")
-        || lower.contains(" error ")
         || lower.contains(": error:")
-        || lower.contains(": error ")
         || lower.contains(": fatal error")
         || lower.contains("]: error")
 }
@@ -1012,6 +1024,44 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
         return fit_head_utf8_fence_safe(text, max_bytes);
     }
 
+    if let Some((sample, _)) = head_tail_sample(text, max_bytes, note) {
+        return sample;
+    }
+
+    let total = text.len();
+    let compact_marker = if note.is_empty() {
+        format!("\n... [capped: {total}B] ...")
+    } else {
+        format!("\n... [capped: {total}B; {note}] ...")
+    };
+    if max_bytes > compact_marker.len() + 8 {
+        let candidate = BudgetFrame {
+            header: "",
+            body: text,
+            footer: &compact_marker,
+        }
+        .render(max_bytes, CutMode::Head);
+        if candidate.len() <= max_bytes {
+            return candidate;
+        }
+    }
+
+    if !note.is_empty() {
+        let short = format!("[capped: {total}B; {note}]");
+        if short.len() <= max_bytes {
+            return short;
+        }
+    }
+    let minimal = format!("[capped: {total}B]");
+    if minimal.len() <= max_bytes {
+        return minimal;
+    }
+    fit_head_utf8_fence_safe(text, max_bytes)
+}
+
+/// The start and the end of `text` around a marker, and the bytes left out between them.
+/// `None` if `max_bytes` leaves no room for that.
+fn head_tail_sample(text: &str, max_bytes: usize, note: &str) -> Option<(String, std::ops::Range<usize>)> {
     let total = text.len();
     let make_marker = |omitted: usize| -> String {
         if note.is_empty() {
@@ -1057,40 +1107,12 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
                 format!("{head}{marker}{tail}")
             };
             if candidate.len() <= max_bytes {
-                return candidate;
+                return Some((candidate, head_end..tail_start));
             }
             reserve += candidate.len() - max_bytes + 4;
         }
     }
-
-    let compact_marker = if note.is_empty() {
-        format!("\n... [capped: {total}B] ...")
-    } else {
-        format!("\n... [capped: {total}B; {note}] ...")
-    };
-    if max_bytes > compact_marker.len() + 8 {
-        let candidate = BudgetFrame {
-            header: "",
-            body: text,
-            footer: &compact_marker,
-        }
-        .render(max_bytes, CutMode::Head);
-        if candidate.len() <= max_bytes {
-            return candidate;
-        }
-    }
-
-    if !note.is_empty() {
-        let short = format!("[capped: {total}B; {note}]");
-        if short.len() <= max_bytes {
-            return short;
-        }
-    }
-    let minimal = format!("[capped: {total}B]");
-    if minimal.len() <= max_bytes {
-        return minimal;
-    }
-    fit_head_utf8_fence_safe(text, max_bytes)
+    None
 }
 
 /// Strictly truncates UTF-8 `text` keeping head and tail so the returned string is NEVER longer
@@ -1230,7 +1252,8 @@ fn first_subcommand_skipping<'a>(
 pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     use crate::command_analysis::{head, stages};
     // A group can end in bare redirects or closing keywords, not a command.
-    let Some(command) = stages(cmd).filter_map(head).last() else {
+    let cmd = crate::shell::without_here_texts(cmd);
+    let Some(command) = stages(&cmd).filter_map(head).last() else {
         return OutputCodec::Auto;
     };
     let verb = command.verb;
@@ -2527,48 +2550,52 @@ fn append_spill_note(mut rendered: String, budget: usize, path: &str) -> String 
     rendered
 }
 
-fn head_tail_sample(streams: &StreamBody, budget: usize) -> String {
-    let segments = streams.parts();
-    let head_cap = budget / 2;
-    let tail_cap = budget.saturating_sub(head_cap);
-    let mut sample = String::with_capacity(budget);
-    let mut taken = 0usize;
-    for seg in &segments {
-        if taken >= head_cap {
-            break;
-        }
-        let want = (head_cap - taken).min(seg.len());
-        let mut end = want;
-        while end > 0 && !seg.is_char_boundary(end) {
-            end -= 1;
-        }
-        sample.push_str(&seg[..end]);
-        taken += end;
-        if end < want {
-            break;
+/// Looking for errors takes far longer than cutting the output, so it stops after this.
+const MAX_ERROR_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many lines of `text[omitted]` report an error, the first of them, and where the
+/// lines begin that were not checked.
+fn omitted_errors_note(text: &str, omitted: std::ops::Range<usize>, max_line: usize) -> Option<String> {
+    // The rest of a line that is shown in part is not a line.
+    let start = match text[..omitted.start].ends_with('\n') {
+        true => omitted.start,
+        false => omitted.start + text[omitted.clone()].find('\n')? + 1,
+    };
+    let limit = floor_char_boundary(text, start + MAX_ERROR_SCAN_BYTES);
+    let end = if limit < omitted.end { start + text[start..limit].rfind('\n').map_or(0, |n| n + 1) } else { omitted.end };
+    let line_number = |at: usize| layout::line_breaks(&text[..at]) + 1;
+    let unchecked = if end < omitted.end { format!("lines from L{} on not checked for errors", line_number(end)) } else { String::new() };
+    let mut lower = String::new();
+    let mut errors = text[start..end].lines().enumerate().filter(|(_, line)| {
+        let line = line.trim();
+        analyze_signal_line_with_buf(line, &mut lower).level == SignalLevel::Error && is_error_report(line)
+    });
+    let Some((idx, line)) = errors.next() else {
+        return (!unchecked.is_empty()).then(|| format!("\n[{unchecked}]"));
+    };
+    let line = line.trim();
+    let shown = &line[..floor_char_boundary(line, max_line)];
+    let more = if shown.len() < line.len() { "…" } else { "" };
+    let number = line_number(start) + idx;
+    let (plus, unchecked) = if unchecked.is_empty() { ("", unchecked) } else { ("+", format!("; {unchecked}")) };
+    Some(format!("\n[{}{plus} error line(s) not shown, the first at L{number}: {shown}{more}{unchecked}]", errors.count() + 1))
+}
+
+/// Start and end of an output too long to look at its structure, within `budget`.
+fn sample_huge_output(text: &str, footer: &str, budget: usize) -> String {
+    let footer = if budget > footer.len() + 24 { footer } else { "" };
+    let room = budget.saturating_sub(footer.len());
+    let max_line = (room / 8).min(240);
+    let reserve = max_line + if text.len() > MAX_ERROR_SCAN_BYTES { 130 } else { 80 };
+    if let Some((sample, omitted)) = head_tail_sample(text, room.saturating_sub(reserve), "") {
+        if let Some(note) = omitted_errors_note(text, omitted, max_line) {
+            return format!("{}{note}{footer}", sample.trim_end_matches('\n'));
         }
     }
-    let mut tail_parts: Vec<&str> = Vec::new();
-    let mut taken = 0usize;
-    for seg in segments.iter().rev() {
-        if taken >= tail_cap {
-            break;
-        }
-        let want = (tail_cap - taken).min(seg.len());
-        let mut start = seg.len() - want;
-        while start < seg.len() && !seg.is_char_boundary(start) {
-            start += 1;
-        }
-        tail_parts.push(&seg[start..]);
-        taken += seg.len() - start;
-        if seg.len() - start < want {
-            break;
-        }
+    match head_tail_sample(text, room, "") {
+        Some((sample, _)) => format!("{}{footer}", sample.trim_end_matches('\n')),
+        None => BudgetFrame { header: "", body: text, footer }.render(budget, CutMode::HeadTail),
     }
-    for part in tail_parts.iter().rev() {
-        sample.push_str(part);
-    }
-    sample
 }
 
 fn digest_for_run_with_codec(
@@ -2599,20 +2626,15 @@ fn digest_for_run_with_codec(
         };
         let combined_len = streams.combined_len();
         let huge_threshold = (1024 * 1024).max(body_budget.saturating_mul(32));
-        let rendered = if combined_len > huge_threshold && !codec.is_exact() {
-            let mut rendered = head_tail_sample(streams, body_budget);
-            if let JumpHint::SpillFile {
-                path,
-                is_batch: false,
-            } = &hint
-            {
-                rendered = append_spill_note(rendered, body_budget, path);
-            }
-            rendered
-        } else {
-            digest_local_output_with_codec(streams, codec, out.failed(), body_budget, 0, &hint)
-        };
         spilled = matches!(hint, JumpHint::SpillFile { .. });
+        if combined_len > huge_threshold && !codec.is_exact() {
+            let footer = match &hint {
+                JumpHint::SpillFile { path, .. } => format!("\n[full output saved to: {path}]"),
+                _ => "\n[failed to save full output]".to_string(),
+            };
+            return (sample_huge_output(&streams.render_combined(), &footer, body_budget), spilled);
+        }
+        let rendered = digest_local_output_with_codec(streams, codec, out.failed(), body_budget, 0, &hint);
         if spilled {
             rendered
         } else {
@@ -2838,6 +2860,73 @@ mod tests {
             rendered.contains("full output saved to:"),
             "missing spill note"
         );
+    }
+
+    #[test]
+    fn huge_digest_tells_how_much_is_missing_and_which_errors() {
+        let lines = |errors: &[usize]| -> String {
+            (0..60_000)
+                .map(|i| if errors.contains(&i) { format!("ERROR: disk {i} is full\n") } else { format!("step {i} did its work\n") })
+                .collect()
+        };
+        let render = |stdout: &str, budget| {
+            let out = mk_run(stdout);
+            let streams = StreamBody::from_run_for_codec(&out, false, &OutputCodec::Auto);
+            let (text, spilled) = digest_for_run_with_codec(&out, &streams, &OutputCodec::Auto, budget);
+            assert!(spilled && text.len() <= budget, "{budget}: {}", text.len());
+            cleanup_test_spill(&text);
+            text
+        };
+        let plain = lines(&[]);
+        for (errors, note) in [
+            (vec![], None),
+            (vec![30_000], Some("[1 error line(s) not shown, the first at L30001: ERROR: disk 30000 is full]")),
+            (vec![3, 200, 30_000, 40_000, 59_998], Some("the first at L30001: ERROR: disk 30000 is full]")),
+        ] {
+            let stdout = lines(&errors);
+            for budget in [600, 1024, 4096, 16384] {
+                let text = render(&stdout, budget);
+                assert_eq!(text.matches("output capped").count(), 1, "{text}");
+                let (_, marker) = text.split_once("... [output capped: ").unwrap();
+                let (total, rest) = marker.split_once(" bytes total, ").unwrap();
+                let (omitted, rest) = rest.split_once(" bytes omitted] ...\n\n").unwrap();
+                assert_eq!(total.parse(), Ok(stdout.len()));
+                let head = text.split_once("\n\n... [").unwrap().0.len() + 1;
+                let tail = rest.split_once("\n[").unwrap().0.len() + 1;
+                assert_eq!(omitted.parse(), Ok(stdout.len() - head - tail), "{text}");
+                match note {
+                    // Line 201 is only out of sight in the smaller ones.
+                    Some(note) if budget == 16384 || errors.len() == 1 => assert!(text.contains(note), "{text}"),
+                    Some(_) => assert!(text.contains(" not shown, the first at L201: ERROR: disk 200 "), "{text}"),
+                    None => assert!(!text.contains("not shown"), "{text}"),
+                }
+            }
+            render(&stdout, 100);
+        }
+        // Only so much is searched, and the note says where that ended.
+        let long = plain.repeat(5);
+        assert!(long.len() > MAX_ERROR_SCAN_BYTES + 100_000);
+        for (at, note) in [
+            (None, "\n[lines from L"),
+            (Some(150_000), "\n[1+ error line(s) not shown, the first at L150001: ERROR: disk; lines from L"),
+            (Some(290_000), "\n[lines from L"),
+        ] {
+            let stdout: String = long
+                .lines()
+                .enumerate()
+                .map(|(i, line)| if Some(i) == at { "ERROR: disk\n".to_string() } else { format!("{line}\n") })
+                .collect();
+            for budget in [600, 16384] {
+                let text = render(&stdout, budget);
+                let (_, rest) = text.split_once(note).unwrap_or_else(|| panic!("{note}: {text}"));
+                let (line, rest) = rest.split_once(" on not checked for errors]").unwrap();
+                assert!((150_002..290_001).contains(&line.parse::<usize>().unwrap()), "{text}");
+                assert!(rest.contains("full output saved to"), "{text}");
+            }
+            render(&stdout, 100);
+        }
+        // One line has no lines that are missing.
+        assert!(!render(&format!("ERROR {}", plain.replace('\n', " ")), 2048).contains("not shown"));
     }
 
     #[test]

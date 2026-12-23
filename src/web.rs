@@ -895,28 +895,29 @@ pub(crate) fn read_cached_display_body(
     let cached = web_runtime().ok().and_then(|rt| {
         let key = cache_key(url, raw);
         rt.mem_cache.lock().get(&key).map(|entry| {
-            (Arc::clone(&entry.record.body), entry.record.display_body.clone())
+            (Arc::clone(&entry.record.body), entry.record.display_body.clone(), entry.record.kind == "md")
         })
     });
-    let (body, display) = if let Some(cached) = cached {
+    let (body, display, strips_links) = if let Some(cached) = cached {
         cached
     } else {
         let path = cache_path?;
         let body = fs::read_to_string(path).ok()?;
-        let display = if path.file_stem().and_then(|s| s.to_str()).is_some_and(is_cache_key_stem) {
+        let (display, strips_links) = if path.file_stem().and_then(|s| s.to_str()).is_some_and(is_cache_key_stem) {
             // A managed cache path needs a committed, matching manifest. Plain
             // source files supplied by callers do not have one.
             let meta = CacheMeta::read(path).ok()?;
             if !meta.matches_body(url, &body) {
                 return None;
             }
-            if raw || keep_links { None } else { meta.read_display(path).map(Arc::new) }
+            let display = if raw || keep_links { None } else { meta.read_display(path).map(Arc::new) };
+            (display, meta.kind == "md")
         } else {
-            None
+            (None, true)
         };
-        (Arc::new(body), display)
+        (Arc::new(body), display, strips_links)
     };
-    if raw || keep_links {
+    if raw || keep_links || !strips_links {
         return Some((*body).clone());
     }
     if let Some(display) = display {
@@ -1769,8 +1770,8 @@ async fn fetch_url_internal(
     if !opts.fresh && opts.out_file.is_none() {
         match read_cache_status(rt, &opts.url, opts.raw) {
             CacheLookup::Fresh(rec) => {
-                let is_md = !opts.raw && rec.kind == "md";
-                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &rec.kind);
+                let markdown = markdown_form(&opts, &rec.kind, &rec.final_url, &rec.body);
+                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), markdown.kind_hint(&rec.kind));
                 let mut tag = "web · cached".to_string();
                 if let Some(ref tok) = rec.x_markdown_tokens {
                     tag.push_str(&format!(" · {tok} tok"));
@@ -1779,7 +1780,7 @@ async fn fetch_url_internal(
                 return match format_fetched_body_checked_extras(
                     Cow::Borrowed(rec.body.as_str()),
                     &opts,
-                    is_md,
+                    markdown,
                     &rec.final_url,
                     rec.is_link_hub,
                     allow_long_url_in_hints,
@@ -1936,8 +1937,8 @@ async fn fetch_url_internal(
             rec.x_markdown_tokens = resp_md_tokens.or(rec.x_markdown_tokens);
             let orig_b = rec.original_bytes.max(rec.body.len());
             refresh_cache_meta_only(rt, &opts.url, opts.raw, &mut rec, resp_etag);
-            let is_md = !opts.raw && rec.kind == "md";
-            let src_ref = build_source_ref(&opts, rec.cache_path, &rec.kind);
+            let markdown = markdown_form(&opts, &rec.kind, &rec.final_url, &rec.body);
+            let src_ref = build_source_ref(&opts, rec.cache_path, markdown.kind_hint(&rec.kind));
             let mut web_tag = "web · 304 cached".to_string();
             if let Some(ref tok) = rec.x_markdown_tokens {
                 web_tag.push_str(&format!(" · {tok} tok"));
@@ -1945,7 +1946,7 @@ async fn fetch_url_internal(
             return match format_fetched_body_checked_extras(
                 Cow::Borrowed(rec.body.as_str()),
                 &opts,
-                is_md,
+                markdown,
                 &rec.final_url,
                 rec.is_link_hub,
                 allow_long_url_in_hints,
@@ -2001,7 +2002,7 @@ async fn fetch_url_internal(
                         return match format_fetched_body_checked(
                             Cow::Owned(raw_text),
                             &opts,
-                            false,
+                            MarkdownForm::No,
                             &final_url_str,
                             false,
                             allow_long_url_in_hints,
@@ -2282,7 +2283,7 @@ async fn fetch_url_internal(
                 match format_fetched_body_checked_extras(
                     Cow::Borrowed(rec.body.as_str()),
                     &opts,
-                    true,
+                    MarkdownForm::Cleaned,
                     &final_url_str,
                     hub,
                     allow_long_url_in_hints,
@@ -2348,6 +2349,8 @@ async fn fetch_url_internal(
             Arc::new(text),
         );
 
+        let markdown = markdown_form(&opts, kind, &final_url_str, &rec.body);
+        let kind = markdown.kind_hint(kind);
         let mut web_tag = format!("web · {} {}", format_bytes(text_len), kind);
         if let Some(ref tok) = resp_md_tokens {
             web_tag.push_str(&format!(" · {tok} tok"));
@@ -2356,7 +2359,7 @@ async fn fetch_url_internal(
         match format_fetched_body_checked_extras(
             Cow::Borrowed(rec.body.as_str()),
             &opts,
-            is_md,
+            markdown,
             &final_url_str,
             hub,
             allow_long_url_in_hints,
@@ -2485,6 +2488,49 @@ fn looks_like_html(text: &str) -> bool {
     let head: String = trimmed.chars().take(64).collect();
     let lower = head.to_ascii_lowercase();
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+/// Raw file hosts serve Markdown as `text/plain`. Go by the file name: a `# ` line in
+/// other text is as likely a comment. An `llms.txt` must also start with its title.
+fn is_markdown_file(url: &str, body: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let name = url.path().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((stem, "md" | "markdown" | "mdown" | "mkd" | "mdx")) => !stem.is_empty(),
+        Some((stem, "txt")) => {
+            (stem == "llms" || stem.starts_with("llms-"))
+                && body.trim_start_matches('\u{FEFF}').trim_start().starts_with("# ")
+        }
+        _ => false,
+    }
+}
+
+/// How far a fetched body is treated as Markdown.
+#[derive(Clone, Copy, PartialEq)]
+enum MarkdownForm {
+    No,
+    /// A Markdown file served as plain text: it has a map and sections, but its text stays
+    /// as it came, since `fetch URL > SKILL.md` must write that file.
+    Verbatim,
+    /// Links were made absolute, and those that only clutter a page are not shown.
+    Cleaned,
+}
+
+impl MarkdownForm {
+    fn kind_hint(self, kind: &str) -> &str {
+        if self == Self::Verbatim { "md" } else { kind }
+    }
+}
+
+fn markdown_form(opts: &FetchOptions, kind: &str, final_url: &str, body: &str) -> MarkdownForm {
+    match kind {
+        _ if opts.raw => MarkdownForm::No,
+        "md" => MarkdownForm::Cleaned,
+        "text" if [&opts.url, final_url].iter().any(|url| is_markdown_file(url, body)) => MarkdownForm::Verbatim,
+        _ => MarkdownForm::No,
+    }
 }
 
 fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
@@ -3379,26 +3425,27 @@ fn extract_section_md_cached(
 fn format_fetched_body_checked(
     md: Cow<'_, str>,
     opts: &FetchOptions,
-    is_markdown: bool,
+    markdown: MarkdownForm,
     final_url: &str,
     link_hub: bool,
     allow_long_url: bool,
 ) -> Result<String, (i32, String)> {
-    format_fetched_body_checked_extras(md, opts, is_markdown, final_url, link_hub, allow_long_url, None, None)
+    format_fetched_body_checked_extras(md, opts, markdown, final_url, link_hub, allow_long_url, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn format_fetched_body_checked_extras<'a>(
     mut md: Cow<'a, str>,
     opts: &FetchOptions,
-    is_markdown: bool,
+    markdown: MarkdownForm,
     final_url: &str,
     link_hub: bool,
     allow_long_url: bool,
     display_body: Option<&'a str>,
     structure: Option<&digest::CachedStructure>,
 ) -> Result<String, (i32, String)> {
-    let strip_applied = is_markdown && !opts.raw && !opts.keep_links;
+    let is_markdown = markdown != MarkdownForm::No;
+    let strip_applied = markdown == MarkdownForm::Cleaned && !opts.raw && !opts.keep_links;
     if strip_applied {
         // Cached display variant replaces the per-call strip rewrite. The
         // cached structure is built over exactly this text, so it is only
@@ -3427,7 +3474,7 @@ fn format_fetched_body_checked_extras<'a>(
                 return Err((1, format!("fetch: section '{sec}' not found")));
             }
         } else {
-            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown)".to_string()));
+            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown); use --find, --query or --lines".to_string()));
         }
     }
     if let Some(ref q) = opts.query {
@@ -3488,7 +3535,8 @@ fn format_fetched_body_checked_extras<'a>(
 
 #[cfg(test)]
 pub fn format_fetched_body(md: String, opts: &FetchOptions) -> String {
-    match format_fetched_body_checked(Cow::Owned(md), opts, !opts.raw, &opts.url, false, true) {
+    let markdown = if opts.raw { MarkdownForm::No } else { MarkdownForm::Cleaned };
+    match format_fetched_body_checked(Cow::Owned(md), opts, markdown, &opts.url, false, true) {
         Ok(s) => s,
         Err((_, msg)) => format!("[{msg}]"),
     }
@@ -4190,7 +4238,7 @@ mod tests {
         for section in [None, Some("Alpha".to_owned())] {
             opts.section = section;
             let cached = format_fetched_body_checked_extras(
-                Cow::Borrowed(source), &opts, true, &opts.url, false, true,
+                Cow::Borrowed(source), &opts, MarkdownForm::Cleaned, &opts.url, false, true,
                 display.as_deref().map(String::as_str), structure.as_deref(),
             ).unwrap();
             assert_eq!(cached, format_fetched_body(source.into(), &opts));
@@ -4838,6 +4886,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn markdown_files_served_as_plain_text_have_sections() {
+        let readme = "# Tool\n\nSee [guide](docs/guide.md).\n\n## Install\n\nRun [it](a b.md).\r\n\n## Usage\n\nCall it.\n";
+        let script = "# Install\nimport os\n\n# See [guide](docs/guide.md)\nprint(os.name)\n";
+        let log = "# run 1\nstep ok\n## Install\nstep ok\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let body = match path.split('?').next().unwrap_or(path) {
+                    "/README.md" | "/llms.txt" => readme,
+                    "/build.log" | "/notes.txt" => log,
+                    _ => script,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let get = |path: &str, section: Option<&str>| {
+            fetch_url(FetchOptions {
+                url: format!("{base}{path}"),
+                raw: false,
+                fresh: false,
+                keep_links: false,
+                max_chars: None,
+                lines: None,
+                find: None,
+                section: section.map(str::to_owned),
+                query: None,
+                timeout_ms: Some(5_000),
+                out_file: None,
+            })
+        };
+
+        for path in ["/README.md?ref=main", "/llms.txt"] {
+            // Fresh, then from the cache.
+            for _ in 0..2 {
+                let res = get(path, Some("Install")).await;
+                assert_eq!((res.exit_code, res.stdout.as_str()), (0, "## Install\n\nRun [it](a b.md).\n"), "{path}: {}", res.stderr);
+                // `fetch URL > SKILL.md` writes the file as the server has it.
+                let all = get(path, None).await;
+                let src = all.source_ref.unwrap();
+                assert_eq!((all.stdout.as_str(), src.kind.as_str()), (readme, "md"), "{path}");
+                // A query on a long output reads the text again.
+                let again = read_cached_display_body(&src.url, false, false, src.cache_path.as_deref());
+                assert_eq!(again.as_deref(), Some(readme), "{path}");
+            }
+        }
+        for (path, body) in [("/setup.py", script), ("/setup.sh", script), ("/build.log", log), ("/notes.txt", log)] {
+            let res = get(path, Some("Install")).await;
+            assert_eq!(res.exit_code, 1, "{path}: {}", res.stdout);
+            assert!(res.stderr.contains("requires Markdown"), "{path}: {}", res.stderr);
+            let all = get(path, None).await;
+            assert_eq!((all.stdout.as_str(), all.source_ref.unwrap().kind.as_str()), (body, "text"), "{path}");
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn markdown_files_cached_as_text_have_sections() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_oldkind_{}", std::process::id()));
+        let rt = test_cache(tmp.clone());
+        for (url, final_url, form) in [
+            ("https://cache.test/README.md", "https://cache.test/README.md", MarkdownForm::Verbatim),
+            ("https://cache.test/readme", "https://cache.test/README.md", MarkdownForm::Verbatim),
+            ("https://cache.test/a.py", "https://cache.test/a.py", MarkdownForm::No),
+        ] {
+            write_cache(
+                &rt, url, final_url, false, 200, 1, "text", Some("v1".into()), None, false,
+                Arc::new("# A\n".into()),
+            );
+            rt.mem_cache.lock().clear();
+            let CacheLookup::Fresh(rec) = read_cache_status(&rt, url, false) else { panic!("{url}") };
+            let opts = FetchOptions { url: url.into(), raw: false, fresh: false, keep_links: false, max_chars: None,
+                lines: None, find: None, section: None, query: None, timeout_ms: None, out_file: None };
+            assert!(markdown_form(&opts, &rec.kind, &rec.final_url, &rec.body) == form, "{url}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn only_file_names_mark_plain_text_as_markdown() {
+        let title = "\u{FEFF}\n# Docs\n";
+        for url in ["https://h/a/README.md", "https://h/x.MARKDOWN?raw=1#top", "https://h/llms.txt", "https://h/llms-full.txt"] {
+            assert!(is_markdown_file(url, title), "{url}");
+        }
+        for url in ["https://example.md", "https://example.md/", "https://h/.md", "https://h/robots.txt", "https://h/a.py", "https://h/README"] {
+            assert!(!is_markdown_file(url, title), "{url}");
+        }
+        assert!(!is_markdown_file("https://h/llms.txt", "User-agent: *\n# Docs\n"));
+    }
+
+    #[tokio::test]
     async fn out_bare_parent_304_with_location_and_binary_atomic_cleanup() {
         let bare_dir = std::env::temp_dir().join(format!("fastsh_web_bare_{}", std::process::id()));
         let _ = fs::remove_dir_all(&bare_dir);
@@ -5421,7 +5569,7 @@ mod tests {
                 let out = format_fetched_body_checked_extras(
                     Cow::Borrowed(rec.body.as_str()),
                     &opts,
-                    true,
+                    MarkdownForm::Cleaned,
                     &rec.final_url,
                     rec.is_link_hub,
                     true,

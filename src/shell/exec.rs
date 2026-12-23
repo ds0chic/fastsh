@@ -43,26 +43,27 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
     check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached, ExecCtx,
-    PathAccess,
+    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached,
+    std_stream, stream_misuse_err, ExecCtx, PathAccess, StdStream,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
-    run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand, GuardedCdCommand,
-    GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand, HeadCommand,
-    LsCommand, PipeReadAdapter, TailCommand, WcCommand,
+    run_mv_sync, run_rm_sync, run_wc_sync, search_reads_stdin, stdin_is_connected, CatCommand,
+    GuardedCdCommand, GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand,
+    HeadCommand, LsCommand, PipeReadAdapter, TailCommand, WcCommand, IDLE_STDIN_NOTE,
 };
 #[cfg(unix)]
-use super::fs_ops::reader_gone;
+use super::fs_ops::{is_stream, reader_gone};
+#[cfg(windows)]
+use super::fs_ops::peek_pipe;
+use super::heredoc::{here_word, lift_heredocs, HerePart};
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
-    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, param_glob_strip,
-    parse_param_spec,
-    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
-    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
+    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, lower_command,
+    param_glob_strip, parse_lowered, parse_param_spec, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
-    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
+    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable, SubshellOutput,
     ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
@@ -383,21 +384,24 @@ fn d_search(
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
-    let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
+    let offered = stdin.clone();
+    let idle = std::cell::Cell::new(false);
     let mut stdin = stdin.map(|st| LimitedInput::new(PipeReadAdapter(st)));
-    match run_search_sync(
+    let (code, out, mut err) = run_search_sync(
         is_rg,
         args,
         cwd,
-        has_stdin,
+        &|| search_reads_stdin(offered.as_ref(), is_rg, &idle),
         stdin.as_mut().map(|s| s as &mut dyn std::io::Read),
         None,
         Some(env),
         ctx,
-    ) {
-        Ok((code, o, e)) => (code, o, e),
-        Err((code, e)) => (code, String::new(), format!("{e}\n")),
+    )
+    .unwrap_or_else(|(code, e)| (code, String::new(), format!("{e}\n")));
+    if idle.get() {
+        err.insert_str(0, IDLE_STDIN_NOTE);
     }
+    (code, out, err)
 }
 
 fn d_fd(
@@ -440,11 +444,11 @@ fn d_ls(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    match run_ls_sync(args, cwd, ctx) {
+    match run_ls_sync(args, cwd, env, ctx) {
         Ok((code, out, err)) => (code, out, err),
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
@@ -871,7 +875,7 @@ fn d_sys_util(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     match name {
-        "date" => run_date_sync(args),
+        "date" => run_date_sync(args, env),
         "hostname" => run_hostname_sync(args, env),
         _ => run_whoami_sync(args, env),
     }
@@ -977,7 +981,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     full!("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     full!("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
     full!("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
-    full!("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
+    full!("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false).with_env(),
     full!("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
     full!("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
     full!("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
@@ -1001,7 +1005,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     full!("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
     full!("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
     full!("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
-    full!("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
+    full!("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
     full!("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     full!("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     full!("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
@@ -1897,14 +1901,9 @@ fn eval_param_sub_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command(&snippet);
-        let p_mr = preprocess_multiple_redirects(&p1, table)?;
-        let p2 = preprocess_param_expansions(&p_mr)?;
-        let p3 = preprocess_arithmetic(&p2)?;
-        let dummy = format!("__w \"{p3}\"");
+        let dummy = format!("__w \"{}\"", lower_command(&snippet, table)?);
         validate_shell_complexity(&dummy)?;
-        let mut parsed =
-            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+        let mut parsed = parse_lowered(&dummy)?;
         uppercase_var_names(&mut parsed);
         // Run the same checks on nested parameter snippets as on the outer
         // command. Windows also checks output paths outside a restricted
@@ -2799,13 +2798,56 @@ impl ShellCommand for SetVarCommand {
     }
 }
 
+/// Expands a here text. As with a program that bash starts, `${x:=v}` in the
+/// text does not outlive the command.
+async fn eval_here_text(
+    parts: Vec<HerePart>,
+    state: &mut ShellState,
+    stdin: &ShellPipeReader,
+    stderr: &ShellPipeWriter,
+    table: &RewriteTable,
+    root: Option<&Path>,
+) -> Result<String, String> {
+    let mut changes = Vec::new();
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            HerePart::Text(text) => out.push_str(&text),
+            HerePart::Var(name) => {
+                if let Some(val) = state.get_var(&canon_var_name(&name)) {
+                    out.push_str(&val.to_string_lossy());
+                }
+            }
+            HerePart::Home => {
+                let home = dirs_home_for_state(state)
+                    .ok_or_else(|| "failed resolving home directory for tilde expansion".to_string())?;
+                out.push_str(&home.to_string_lossy());
+            }
+            HerePart::Param { body, quoted } => {
+                let val = eval_param_body(
+                    &body, quoted, state, &mut changes, stdin.clone(), stderr.clone(), table, root, 0,
+                )
+                .await?;
+                out.push_str(&val.to_string_lossy());
+            }
+            HerePart::Command(snippet) => out.push_str(
+                &eval_param_sub_snippet(
+                    snippet, state, &mut changes, stdin.clone(), stderr.clone(), table, root, 0,
+                )
+                .await?,
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// As in bash, a substitution in a target or here text has the streams that the
+/// redirects before it opened.
 #[allow(clippy::too_many_arguments)]
 async fn apply_redirect_specs_async(
     specs: Vec<MultiRedirSpec>,
     eval_state: &mut ShellState,
     changes: &mut Vec<EnvChange>,
-    orig_stdin: &ShellPipeReader,
-    orig_stderr: &ShellPipeWriter,
     run_stdin: &mut ShellPipeReader,
     run_stdout: &mut ShellPipeWriter,
     run_stderr: &mut ShellPipeWriter,
@@ -2831,14 +2873,36 @@ async fn apply_redirect_specs_async(
                 let word = spec
                     .target
                     .ok_or_else(|| "redirect path was empty".to_string())?;
+                if let Some(idx) = here_word(&word) {
+                    let Some(RewriteEntry::Here(parts)) = table.get(idx) else {
+                        return Err("internal here text missing".to_string());
+                    };
+                    let text = eval_here_text(
+                        parts,
+                        eval_state,
+                        run_stdin,
+                        run_stderr,
+                        table,
+                        ctx.root.as_deref(),
+                    )
+                    .await?;
+                    let (reader, mut writer) = pipe();
+                    // Not awaited: the write ends when the text is through or
+                    // when the command that reads it is gone.
+                    tokio::task::spawn_blocking(move || {
+                        let _ = writer.write_all(text.as_bytes());
+                    });
+                    *run_stdin = reader;
+                    continue;
+                }
                 let targets = eval_word_parts_bash(
                     word.into_parts(),
                     false,
                     false,
                     eval_state,
                     changes,
-                    orig_stdin.clone(),
-                    orig_stderr.clone(),
+                    run_stdin.clone(),
+                    run_stderr.clone(),
                     table,
                     ctx.root.as_deref(),
                     0,
@@ -2855,22 +2919,29 @@ async fn apply_redirect_specs_async(
                     return Err("redirect path was empty".to_string());
                 }
                 match spec.op {
-                    MultiRedirOp::Input => {
-                        *run_stdin = open_input_redirect_async(
+                    MultiRedirOp::Input => match std_stream(&raw_path) {
+                        Some(StdStream::In) => {}
+                        Some(_) => return Err(stream_misuse_err(&raw_path)),
+                        None => *run_stdin = open_input_redirect_async(
                             eval_state.cwd().clone(),
                             raw_path,
                             ctx.root.clone(),
                         )
-                        .await?;
-                    }
+                        .await?,
+                    },
                     MultiRedirOp::Output { fd, append } => {
-                        let (pipe_w, path_opt) = open_output_redirect_async(
-                            eval_state.cwd().clone(),
-                            raw_path,
-                            append,
-                            ctx.root.clone(),
-                        )
-                        .await?;
+                        let (pipe_w, path_opt) = match std_stream(&raw_path) {
+                            Some(StdStream::Out) => (run_stdout.clone(), None),
+                            Some(StdStream::Err) => (run_stderr.clone(), None),
+                            Some(_) => return Err(stream_misuse_err(&raw_path)),
+                            None => open_output_redirect_async(
+                                eval_state.cwd().clone(),
+                                raw_path,
+                                append,
+                                ctx.root.clone(),
+                            )
+                            .await?,
+                        };
                         if let Some(entry) = path_opt {
                             redirect_guard.0.push(entry);
                         }
@@ -2956,7 +3027,6 @@ async fn dispatch_evaluated_command(
     ctx: ExecCtx,
     deadline: Option<Instant>,
     mut changes: Vec<EnvChange>,
-    allow_multiredir: bool,
 ) -> ExecuteResult {
     if sub_ctx.args.is_empty() {
         return ExecuteResult::Continue(0, changes, Vec::new());
@@ -2981,8 +3051,8 @@ async fn dispatch_evaluated_command(
             | PARAM_EXEC_INTERNAL
             | FG_DONE_INTERNAL
             | SUBSHELL_DONE_INTERNAL
-    ) || (cmd_str == MULTI_REDIR_INTERNAL && !allow_multiredir)
-    {
+            | MULTI_REDIR_INTERNAL
+    ) {
         return async_err_continue(
             sub_ctx.stdout,
             sub_ctx.stderr,
@@ -3051,8 +3121,10 @@ fn is_export_assignment(prefix: &[OsString], word: &parser::Word) -> bool {
 }
 
 tokio::task_local! {
-    // Takes the exit status of the subshell that `execute_redirected_subshell` runs.
+    // Takes the exit status of the subshell that `execute_subshell_entry` runs.
     static SUBSHELL_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<i32>>>;
+    // The output of a `SubshellOutput::Container` for the part that writes it.
+    static CONTAINER_STDOUT: std::cell::Cell<Option<ShellPipeWriter>>;
 }
 
 struct SubshellDoneCommand;
@@ -3071,15 +3143,17 @@ impl ShellCommand for SubshellDoneCommand {
     }
 }
 
-/// Runs `( list ) > file` with a file that we open, not deno.
+/// Runs `( list ) > file` with a file that we open, not deno, or a part of a
+/// pipeline that `contain_pipeline` took out.
 ///
 /// `execute_with_pipes` kills the caller's whole tree if its list fails, and it
 /// waits for background jobs, which a subshell leaves to its parent. So run
 /// `( list ) && done || done`: `done` reports the status and always succeeds.
-async fn execute_redirected_subshell(
+async fn execute_subshell_entry(
     list: SequentialList,
-    redirect: parser::Redirect,
+    redirect: Option<parser::Redirect>,
     has_async: bool,
+    output: SubshellOutput,
     context: ShellCommandContext,
     ctx: ExecCtx,
     table: RewriteTable,
@@ -3089,14 +3163,17 @@ async fn execute_redirected_subshell(
     let mut stdin = context.stdin.clone();
     let mut stdout = context.stdout.clone();
     let mut stderr = context.stderr.clone();
-    let opened = match single_redirect_to_spec(redirect) {
+    if output == SubshellOutput::Contained {
+        if let Ok(Some(container)) = CONTAINER_STDOUT.try_with(|cell| cell.take()) {
+            stdout = container;
+        }
+    }
+    let opened = match redirect.map_or(Ok(None), single_redirect_to_spec) {
         Ok(spec) => {
             apply_redirect_specs_async(
                 spec.into_iter().collect(),
                 &mut state,
                 &mut Vec::new(),
-                &context.stdin,
-                &context.stderr,
                 &mut stdin,
                 &mut stdout,
                 &mut stderr,
@@ -3140,9 +3217,13 @@ async fn execute_redirected_subshell(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     // A task of its own keeps nested subshells from using up the stack.
-    let jobs = tokio::task::spawn_local(SUBSHELL_DONE.scope(
-        std::cell::Cell::new(Some(tx)),
-        execute_with_pipes(list, state, stdin, stdout, stderr),
+    let container = (output == SubshellOutput::Container).then(|| stdout.clone());
+    let jobs = tokio::task::spawn_local(CONTAINER_STDOUT.scope(
+        std::cell::Cell::new(container),
+        SUBSHELL_DONE.scope(
+            std::cell::Cell::new(Some(tx)),
+            execute_with_pipes(list, state, stdin, stdout, stderr),
+        ),
     ));
     match rx.await {
         Ok(code) if has_async => ExecuteResult::Continue(code, Vec::new(), vec![jobs]),
@@ -3170,18 +3251,19 @@ impl ShellCommand for WordExecCommand {
             .and_then(|a| a.to_str())
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
-        if let Some(RewriteEntry::Subshell { list, redirect, has_async }) = entry {
-            return execute_redirected_subshell(
+        if let Some(RewriteEntry::Subshell { list, redirect, has_async, output }) = entry {
+            return execute_subshell_entry(
                 list,
                 redirect,
                 has_async,
+                output,
                 context,
                 self.ctx.clone(),
                 self.table.clone(),
             )
             .boxed_local();
         }
-        let Some(RewriteEntry::ExecCmd { command, redirect }) = entry else {
+        let Some(RewriteEntry::ExecCmd { mut command, redirect }) = entry else {
             return async move {
                 async_err_continue(
                     context.stdout,
@@ -3194,12 +3276,16 @@ impl ShellCommand for WordExecCommand {
             }
             .boxed_local();
         };
-        let allow_multiredir = command
-            .args
-            .first()
-            .and_then(literal_word_text)
-            .as_deref()
-            == Some(MULTI_REDIR_INTERNAL);
+        // Open several redirects here too, so that they do not see the variables
+        // in front of the command.
+        let mut multi_specs = None;
+        if command.args.first().and_then(literal_word_text).as_deref() == Some(MULTI_REDIR_INTERNAL) {
+            let idx = command.args.get(1).and_then(literal_word_text).and_then(|s| s.parse().ok());
+            if let Some(RewriteEntry::MultiRedir(specs)) = idx.and_then(|idx| self.table.get(idx)) {
+                command.args.drain(..2);
+                multi_specs = Some(specs);
+            }
+        }
         let ctx = self.ctx.clone();
         let deadline = self.deadline;
         let table = self.table.clone();
@@ -3207,11 +3293,9 @@ impl ShellCommand for WordExecCommand {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
             let mut evaluated_args = Vec::new();
-            let command_start = if allow_multiredir { 2 } else { 0 };
             for w in command.args {
-                let prefix = evaluated_args.get(command_start..).unwrap_or_default();
-                let url_operand = ctx.root.is_some() && is_fetch_url_operand(prefix, &w);
-                let assignment = is_export_assignment(prefix, &w);
+                let url_operand = ctx.root.is_some() && is_fetch_url_operand(&evaluated_args, &w);
+                let assignment = is_export_assignment(&evaluated_args, &w);
                 match eval_word_parts_bash(
                     w.into_parts(),
                     assignment,
@@ -3239,21 +3323,17 @@ impl ShellCommand for WordExecCommand {
             let mut run_stdout = context.stdout.clone();
             let mut run_stderr = context.stderr.clone();
 
-            if let Some(redir) = redirect {
-                let spec_opt = match single_redirect_to_spec(redir) {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
-                            .await;
-                    }
-                };
-                if let Some(spec) = spec_opt {
-                    if let Err(msg) = apply_redirect_specs_async(
-                        vec![spec],
+            let specs = match (multi_specs, redirect) {
+                (Some(specs), _) => Ok(specs),
+                (None, Some(redir)) => single_redirect_to_spec(redir).map(|s| s.into_iter().collect()),
+                (None, None) => Ok(Vec::new()),
+            };
+            let applied = match specs {
+                Ok(specs) => {
+                    apply_redirect_specs_async(
+                        specs,
                         &mut eval_state,
                         &mut changes,
-                        &context.stdin,
-                        &context.stderr,
                         &mut run_stdin,
                         &mut run_stdout,
                         &mut run_stderr,
@@ -3262,11 +3342,11 @@ impl ShellCommand for WordExecCommand {
                         &table,
                     )
                     .await
-                    {
-                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
-                            .await;
-                    }
                 }
+                Err(msg) => Err(msg),
+            };
+            if let Err(msg) = applied {
+                return async_err_continue(context.stdout, context.stderr, msg, 1, changes).await;
             }
 
             let mut cmd_state = eval_state.clone();
@@ -3308,7 +3388,6 @@ impl ShellCommand for WordExecCommand {
                 ctx,
                 deadline,
                 changes,
-                allow_multiredir,
             )
             .await
         })
@@ -3358,8 +3437,6 @@ impl ShellCommand for MultiRedirExecCommand {
                 specs,
                 &mut eval_state,
                 &mut changes,
-                &context.stdin,
-                &context.stderr,
                 &mut run_stdin,
                 &mut run_stdout,
                 &mut run_stderr,
@@ -3384,7 +3461,6 @@ impl ShellCommand for MultiRedirExecCommand {
                 ctx,
                 deadline,
                 changes,
-                false,
             )
             .await
         })
@@ -3891,12 +3967,12 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
         "-z" => Ok(arg.is_empty()),
         "-L" | "-h" => {
             // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Unlink)?;
             let meta = std::fs::symlink_metadata(&resolved).ok();
             Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
         }
         "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
                 "-e" => meta.is_some(),
@@ -4974,7 +5050,7 @@ impl ExternalWinCommand {
 // Command Execution & Dispatch
 // ============================================================================
 
-fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+pub(super) fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
@@ -5012,7 +5088,7 @@ pub async fn run_cli_command_with_root(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
 ) -> anyhow::Result<RunOutput> {
-    run_cli(cmd, cwd, timeout_ms, root, Some(false)).await
+    run_cli(cmd, cwd, timeout_ms, root, Some(false), true).await
 }
 
 pub async fn run_cli(
@@ -5021,6 +5097,7 @@ pub async fn run_cli(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
     stdin: Option<bool>,
+    keep_raw_stdout: bool,
 ) -> anyhow::Result<RunOutput> {
     run_command_with_root_env_and_files_cancel_opts(
         cmd,
@@ -5031,6 +5108,7 @@ pub async fn run_cli(
         Vec::new(),
         None,
         true,
+        keep_raw_stdout,
         if stdin == Some(false) {
             None
         } else {
@@ -5040,82 +5118,44 @@ pub async fn run_cli(
     .await
 }
 
+/// The standard input of `fastsh run`. A pipe or socket is always passed on: only the
+/// command knows whether it reads, and input may come late. Without `force` it stays a
+/// `StdFile`, which tells `search_reads_stdin` that it may be an idle one.
 #[cfg(unix)]
 fn cli_input(force: bool) -> Option<ShellPipeReader> {
-    use std::os::{
-        fd::{AsFd, AsRawFd},
-        unix::fs::FileTypeExt,
-    };
+    use std::os::fd::{AsFd, OwnedFd};
     let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().ok()?);
-    let kind = file.metadata().ok()?.file_type();
-    if kind.is_file() {
+    if file.metadata().ok()?.is_file() || (!force && is_stream(&file)) {
         return Some(ShellPipeReader::from_std(file));
     }
-    let mut fd = libc::pollfd {
-        fd: file.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // Do not wait forever on an idle stdin pipe inherited from an agent harness.
-    if !force
-        && (!(kind.is_fifo() || kind.is_socket()) || unsafe { libc::poll(&mut fd, 1, 5) } <= 0)
-    {
-        return None;
-    }
-    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(
-        std::os::fd::OwnedFd::from(file),
-    )))
+    force.then(|| ShellPipeReader::from_raw(OwnedFd::from(file).into()))
 }
 
 #[cfg(windows)]
 fn cli_input(force: bool) -> Option<ShellPipeReader> {
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_BROKEN_PIPE},
+        Foundation::{ERROR_BROKEN_PIPE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN},
-        System::Pipes::PeekNamedPipe,
     };
     let stdin = std::io::stdin();
     let raw = stdin.as_raw_handle();
-    if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return None;
     }
     // The standard input object keeps the borrowed OS handle alive until duplication.
     let owned = unsafe { BorrowedHandle::borrow_raw(raw) }
         .try_clone_to_owned()
         .ok()?;
-    let handle = owned.as_raw_handle();
-    match unsafe { GetFileType(handle) } {
-        FILE_TYPE_DISK => return Some(ShellPipeReader::from_std(File::from(owned))),
-        FILE_TYPE_UNKNOWN => return None,
-        FILE_TYPE_PIPE if !force => {
-            let ready = || unsafe {
-                let mut available = 0;
-                let ok = PeekNamedPipe(
-                    handle,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut available,
-                    std::ptr::null_mut(),
-                );
-                if ok != 0 {
-                    available != 0
-                } else {
-                    GetLastError() == ERROR_BROKEN_PIPE
-                }
-            };
-            if !ready() {
-                std::thread::sleep(Duration::from_millis(5));
-                if !ready() {
-                    return None;
-                }
-            }
-        }
-        _ if !force => return None,
-        _ => {}
+    match unsafe { GetFileType(owned.as_raw_handle()) } {
+        FILE_TYPE_DISK => Some(ShellPipeReader::from_std(File::from(owned))),
+        FILE_TYPE_UNKNOWN => None,
+        // Sockets have this type, too, but cannot be read as a file.
+        FILE_TYPE_PIPE if !force => matches!(peek_pipe(owned.as_raw_handle()), Ok(_) | Err(ERROR_BROKEN_PIPE))
+            .then(|| ShellPipeReader::from_std(File::from(owned))),
+        _ if !force => None,
+        _ => Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned))),
     }
-    Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned)))
 }
 
 /// Runs a single command string with optional `--root` fence and cooperative cancellation.
@@ -5558,6 +5598,7 @@ struct DirectRun<'a> {
     root: Option<&'a Path>,
     allowed_read_files: &'a Arc<Vec<PathBuf>>,
     ephemeral: bool,
+    keep_raw_stdout: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&'a CancelHandle>,
@@ -5611,6 +5652,7 @@ impl DirectRun<'_> {
             used_builtin: AtomicBool::new(builtin.is_some()),
             used_external: AtomicBool::new(builtin.is_none()),
             ephemeral: self.ephemeral,
+            keep_raw_stdout: self.keep_raw_stdout,
             ..Default::default()
         });
         if let Some(out) = self.early_output(&stats) {
@@ -5622,6 +5664,7 @@ impl DirectRun<'_> {
             root: self.root.map(Path::to_path_buf),
             abort_event: None,
             allowed_read_files: Arc::clone(self.allowed_read_files),
+            wrappers: 0,
         };
         ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
         // Decide fallback from arguments, never from arbitrary output after a
@@ -5715,6 +5758,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         allowed_read_files,
         cancel,
         false,
+        false,
         None,
     )
     .await
@@ -5730,6 +5774,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
+    keep_raw_stdout: bool,
     cli_stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
@@ -5773,6 +5818,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned.as_deref(),
         allowed_read_files: &allowed_read_files,
         ephemeral: ephemeral_direct,
+        keep_raw_stdout,
         start,
         timeout_ms,
         cancel: cancel.as_ref(),
@@ -5787,21 +5833,15 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let heredoc_cmd = super::preprocess::lower_quoted_heredocs(cmd);
-    super::preprocess::check_remaining_heredocs(&heredoc_cmd).map_err(anyhow::Error::msg)?;
-    let here_str_cmd = super::preprocess::lower_here_strings(&heredoc_cmd);
-    let normalized_cmd = preprocess_command(&here_str_cmd);
     let mut rewrite_table = RewriteTable::default();
-    let multi_cmd =
-        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let param_cmd =
-        preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
-    let arith_cmd =
-        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    let lifted_cmd = lift_heredocs(cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
+    let lowered_cmd = lower_command(&lifted_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
+    let mut list = parse_lowered(&lowered_cmd).map_err(anyhow::Error::msg)?;
 
-    let mut ast_info = AstWalkInfo::default();
+    let mut ast_info = AstWalkInfo {
+        has_dynamic_command: rewrite_table.here_runs_commands(),
+        ..Default::default()
+    };
     if let Some(extra) = extra_env {
         ast_info.extra_env_upper = extra
             .keys()
@@ -5897,6 +5937,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root: root_owned,
         abort_event,
         allowed_read_files,
+        wrappers: 0,
     };
     ctx.record_fallback_from_env(&env_vars);
     rewrite_table.walk_budget = Some((ctx.clone(), deadline));
@@ -5940,6 +5981,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     custom_commands,
                     kill_signal.clone(),
                 );
+                state.apply_change(&EnvChange::SetShellVar("?".into(), "0".into()));
                 // Seed once after request overrides and Windows key normalization.
                 // Bare and braced expansions share this non-exported shell variable;
                 // an explicit empty HOME wins and a later `unset HOME` stays unset.
@@ -6067,11 +6109,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         stderr: stderr_capture_result.truncated,
     });
     let final_pref = ctx_for_decode.fallback_preference();
-    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_keeping_raw(
         stdout_capture_result.bytes,
         final_pref,
         true,
-        ephemeral_direct,
+        keep_raw_stdout,
     );
     let dec_err = crate::encoding::decode_vec_smart(stderr_capture_result.bytes, final_pref, true);
     ctx_for_decode.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
@@ -6181,11 +6223,11 @@ fn decode_captured(
     err_bytes: Vec<u8>,
 ) -> (i32, String, String) {
     let pref = ctx.fallback_preference();
-    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_keeping_raw(
         out_bytes,
         pref,
         true,
-        ctx.stats.ephemeral,
+        ctx.stats.keep_raw_stdout,
     );
     ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
     let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
@@ -6250,6 +6292,8 @@ fn block_on_tokio_future<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+const MAX_NESTED_WRAPPERS: usize = 32;
+
 /// Shared subcommand dispatcher for `xargs`, `env`, and `find -exec` (direct zero-injection fast path).
 pub(crate) fn dispatch_subcommand(
     cmd_name: &str,
@@ -6259,6 +6303,14 @@ pub(crate) fn dispatch_subcommand(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, Vec<u8>, Vec<u8>, bool) {
+    // Each wrapper runs its command on the stack of the wrapper before it.
+    if ctx.wrappers >= MAX_NESTED_WRAPPERS {
+        let msg = format!(
+            "{cmd_name}: not run: more than {MAX_NESTED_WRAPPERS} nested commands (env, time, xargs, find -exec)\n"
+        );
+        return (125, Vec::new(), msg.into_bytes(), false);
+    }
+    let ctx = &ExecCtx { wrappers: ctx.wrappers + 1, ..ctx.clone() };
     let lower = cmd_name.to_ascii_lowercase();
     let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
@@ -6348,6 +6400,7 @@ mod tests {
                 root: None,
                 abort_event: None,
                 allowed_read_files: Arc::new(Vec::new()),
+                wrappers: 0,
             };
             if cancelled {
                 ctx.request_abort(AbortReason::Cancelled);
@@ -6411,6 +6464,7 @@ mod tests {
             root: None,
             allowed_read_files: &allowed,
             ephemeral: false,
+            keep_raw_stdout: false,
             start: Instant::now() - Duration::from_millis(10),
             timeout_ms: Some(1),
             cancel: None,
@@ -6486,6 +6540,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let cancel = CancelHandle::new();
         let kill = KillSignal::default();

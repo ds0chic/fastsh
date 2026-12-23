@@ -9,7 +9,10 @@ mod diff;
 mod digest;
 mod encoding;
 mod hash_ops;
+#[cfg(any(windows, test))] // Unix keeps no file lists
+mod ignore_stamps;
 mod install;
+mod local_time;
 mod metrics;
 mod output;
 #[cfg_attr(unix, path = "runner_unix.rs")]
@@ -57,7 +60,8 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
-        /// Forward stdin even when an attached pipe has no data yet.
+        /// Forward stdin whatever it is. Without this, a terminal is not forwarded, and `rg`
+        /// without a path searches the directory if no input comes in half a second.
         #[arg(long, conflicts_with = "no_stdin")]
         stdin: bool,
         /// Do not forward stdin.
@@ -523,7 +527,7 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                if out.exit_code != 0 {
+                if out.command_failed(&args.cmd) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
                     Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -639,8 +643,8 @@ impl FastshMcp {
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().all(|r| match r {
-                Ok(o) => o.exit_code != 0,
+            && jobs.iter().zip(&batch_out.results).all(|(job, r)| match r {
+                Ok(o) => o.command_failed(&job.cmd),
                 Err(_) => true,
             });
         if all_failed {
@@ -901,6 +905,9 @@ fn resolve_cli_effective_cwd_from(
     Some(clean.to_string_lossy().into_owned())
 }
 
+/// For every thread that runs built-ins. Nested commands and expressions share it.
+pub(crate) const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 && ui::launched_by_explorer_double_click() {
         if ui::spawn_detached_ui().is_ok() {
@@ -921,7 +928,6 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_THREAD_STACK_BYTES)
@@ -929,6 +935,25 @@ fn main() -> anyhow::Result<()> {
     let res = rt.block_on(async_main(cli));
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
     res
+}
+
+/// Moves the protocol to descriptors that only the server knows. Whatever still
+/// opens `/dev/stdin` or `/dev/stdout`, through a link for example, then finds an
+/// empty input and the log instead of eating requests or forging answers.
+#[cfg(unix)]
+fn private_stdio() -> std::io::Result<(tokio::fs::File, tokio::fs::File)> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let output = std::io::stdout().as_fd().try_clone_to_owned()?;
+    let null = std::fs::File::open("/dev/null")?;
+    let log = std::io::stderr();
+    for (from, to) in [(null.as_raw_fd(), 0), (log.as_raw_fd(), 1)] {
+        if unsafe { libc::dup2(from, to) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let file = |fd| tokio::fs::File::from_std(std::fs::File::from(fd));
+    Ok((file(input), file(output)))
 }
 
 fn env_flag_truthy(name: &str) -> bool {
@@ -1044,19 +1069,20 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
+            let mut stdout = std::io::stdout();
+            let stdout_is_tty = stdout.is_terminal();
             let mut out = shell::run_cli(
                 &cmd,
                 effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
                 if stdin { Some(true) } else if no_stdin { Some(false) } else { None },
+                !stdout_is_tty,
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
-            let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
-            let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
                 suppress_footer,
@@ -1233,7 +1259,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let resolved_root = resolve_cli_root(root)?;
             let mcp = FastshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
-            let service = mcp.serve(rmcp::transport::stdio()).await?;
+            #[cfg(unix)]
+            let transport = private_stdio()?;
+            #[cfg(windows)]
+            let transport = rmcp::transport::stdio();
+            let service = mcp.serve(transport).await?;
             let wait_res = service.waiting().await;
             let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
             wait_res?;
@@ -1930,6 +1960,36 @@ mod tests {
         assert_eq!(out_u16.exit_code, 0);
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "Hi\n");
+        // A name of its own for every text. On Windows the file cache knows a file by its size
+        // and time, and two writes can get the same time.
+        std::fs::write(base.join("fffd.txt"), b"\xff\xfea\0\xfd\xffb\0\n\0").unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat fffd.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert!(out_u16.raw_stdout_bytes.is_none());
+        assert_eq!(out_u16.stdout, "a\u{fffd}b\n");
+        let lone_surrogate = b"\xff\xfea\0\0\xd8b\0\n\0";
+        std::fs::write(base.join("surrogate.txt"), lone_surrogate).unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat surrogate.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_u16.raw_stdout_bytes.as_deref(), Some(&lone_surrogate[..]));
+
+        // Text in no known encoding must survive too, with or without NUL bytes, and
+        // a warning about replaced bytes would be false. Windows tries its code page, and some
+        // have a character for every byte, but not after the byte order mark of UTF-16.
+        for (n, bytes) in [&b"\xff\xfe\x80abc\n"[..], b"caf\xff\xfe \x81\n", b"\xe5\xa5\xbd \xff\xfe\x80\n"].into_iter().enumerate() {
+            std::fs::write(base.join(format!("odd{n}.txt")), bytes).unwrap();
+            for cmd in [format!("cat odd{n}.txt"), format!("cat odd{n}.txt; true")] {
+                let cmd = &*cmd;
+                let out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None).await.unwrap();
+                assert_eq!(out.raw_stdout_bytes.as_deref(), Some(bytes), "{cmd}");
+                assert_eq!(out.stderr, "", "{cmd}");
+                let out = shell::run_command(cmd, Some(&cwd), None).await.unwrap();
+                assert!(out.raw_stdout_bytes.is_none() && out.stdout.contains('\u{fffd}'), "{cmd}");
+                assert!(out.stderr.contains("replaced"), "{cmd}");
+            }
+        }
 
         // 5. MCP path (`run_command`, ephemeral=false) does NOT populate raw_stdout_bytes
         let out_mcp = shell::run_command("cat bin.dat", Some(&cwd), None)
@@ -2138,6 +2198,49 @@ mod tests {
 
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].client, "codex");
+    }
+
+    #[tokio::test]
+    async fn mcp_search_miss_is_an_answer_but_a_failure_stays_an_error() {
+        let run = |cmd: &str| ("run", serde_json::json!({"cmd": cmd}));
+        let batch = |cmds: [&str; 2]| ("run_batch", serde_json::json!({"cmds": cmds}));
+        // (call, isError, failed jobs in the ledger, end of the reply)
+        let cases = [
+            (run("grep -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
+            (run("rg -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
+            (run("cat Cargo.toml | grep -F no-such-text"), false, 0, " · exit 1]"),
+            (run("diff Cargo.toml README.md"), false, 0, " · exit 1]"),
+            (run("cd . && rg -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
+            (run("test -f no-such-file"), false, 0, " · exit 1]"),
+            (run("[ -f no-such-file ]"), false, 0, " · exit 1]"),
+            (run("grep fastsh no-such-file"), true, 1, " · exit 2]"),
+            (run("false && grep fastsh Cargo.toml"), true, 1, " · exit 1]"),
+            (run("grep -F no-such-text Cargo.toml && echo yes"), true, 1, " · exit 1]"),
+            (run("false"), true, 1, " · exit 1]"),
+            (batch(["rg -F no-such-text Cargo.toml", "test -f no-such-file"]), false, 0, " 2 built-in]"),
+            (batch(["rg -F no-such-text Cargo.toml", "false"]), false, 1, " · 1 failed]"),
+            (batch(["false", "false && test -f no-such-file"]), true, 2, " · 2 failed]"),
+        ];
+        let mut msgs = vec![
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codex","version":"1.0"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        ];
+        for (i, ((tool, args), ..)) in cases.iter().enumerate() {
+            msgs.push(serde_json::json!({
+                "jsonrpc": "2.0", "id": i + 10, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }).to_string());
+        }
+        let msgs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, recorded) = run_mcp_client_attribution_test("search_miss", &msgs).await;
+        for (i, ((_, args), is_error, _, end)) in cases.iter().enumerate() {
+            let resp = resps.iter().find(|r| r["id"] == i + 10).unwrap();
+            assert_eq!(resp["result"]["isError"] == true, *is_error, "{args}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.trim_end().ends_with(end), "{args}: {text}");
+        }
+        let failed: u32 = recorded.iter().map(|e| e.failed).sum();
+        assert_eq!(failed, cases.iter().map(|c| c.2).sum::<u32>());
     }
 
     #[test]

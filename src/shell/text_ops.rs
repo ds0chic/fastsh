@@ -14,11 +14,12 @@ use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
 use super::fence::{
-    check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
-    ExecCtx, PathAccess,
+    check_path_within_root_access, is_stdin, raw_implies_dir_target, std_stream,
+    validate_safe_write_path_components, ExecCtx, PathAccess, StdStream,
 };
 use super::fs_ops::{
-    arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, filter_io, PipeReadAdapter, TextBlocks,
+    arg_strings, read_text_file, read_text_inputs, split_line_ending, text_lines, FileStamp, filter_io, PipeReadAdapter,
+    TextBlocks,
 };
 use super::search::basic_regex_to_rust;
 use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
@@ -31,6 +32,7 @@ pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("reverse", Some('r'), Some("reverse")),
     FlagSpec::flag("numeric", Some('n'), Some("numeric-sort")),
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
+    FlagSpec::flag("version", Some('V'), Some("version-sort")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
     FlagSpec::flag("ignore_case", Some('f'), Some("ignore-case")),
     FlagSpec::flag("ignore_blanks", Some('b'), Some("ignore-leading-blanks")),
@@ -111,6 +113,75 @@ fn parse_human_sort_num(s: &str) -> f64 {
     base * mul
 }
 
+/// The order of GNU `sort -V` (`filevercmp` of gnulib): names that start with a dot come
+/// first, and file suffixes such as `.tar.gz` only count if the rest is equal.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let rank = |s: &str| match s {
+        "" => 0,
+        "." => 1,
+        ".." => 2,
+        _ if s.starts_with('.') => 3,
+        _ => 4,
+    };
+    let (a_rank, b_rank) = (rank(a), rank(b));
+    if a_rank != b_rank || a_rank < 3 {
+        return a_rank.cmp(&b_rank);
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    compare_version_parts(&a[..version_stem_len(a)], &b[..version_stem_len(b)])
+        .then_with(|| compare_version_parts(a, b))
+}
+
+/// Length of `s` without the longest suffix of the form `(\.[A-Za-z~][A-Za-z0-9~]*)*`,
+/// which never is all of `s`.
+fn version_stem_len(s: &[u8]) -> usize {
+    let mut stem = s.len();
+    let mut end = s.len();
+    while let Some(dot) = s[..end].iter().rposition(|c| !c.is_ascii_alphanumeric() && *c != b'~') {
+        let starts_suffix = s[dot + 1..end].first().is_some_and(|c| !c.is_ascii_digit());
+        if dot == 0 || s[dot] != b'.' || !starts_suffix {
+            break;
+        }
+        stem = dot;
+        end = dot;
+    }
+    stem
+}
+
+/// Compares runs of digits by value and all else by character: `~`, then the end of the
+/// text, then letters, then other characters.
+fn compare_version_parts(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    let order = |s: &[u8]| match s.first() {
+        Some(b'~') => -1,
+        None => 0,
+        Some(c) if c.is_ascii_digit() => 1,
+        Some(c) if c.is_ascii_alphabetic() => i32::from(*c),
+        Some(c) => i32::from(*c) + 256,
+    };
+    let starts_with_digit = |s: &[u8]| s.first().is_some_and(u8::is_ascii_digit);
+    fn split_number(s: &[u8]) -> (&[u8], &[u8]) {
+        let zeros = s.iter().take_while(|c| **c == b'0').count();
+        let digits = s[zeros..].iter().take_while(|c| c.is_ascii_digit()).count();
+        s[zeros..].split_at(digits)
+    }
+    while !a.is_empty() || !b.is_empty() {
+        while !(a.is_empty() || starts_with_digit(a)) || !(b.is_empty() || starts_with_digit(b)) {
+            let ord = order(a).cmp(&order(b));
+            if ord.is_ne() {
+                return ord;
+            }
+            (a, b) = (&a[1..], &b[1..]);
+        }
+        let ((a_number, a_rest), (b_number, b_rest)) = (split_number(a), split_number(b));
+        let ord = a_number.len().cmp(&b_number.len()).then_with(|| a_number.cmp(b_number));
+        if ord.is_ne() {
+            return ord;
+        }
+        (a, b) = (a_rest, b_rest);
+    }
+    std::cmp::Ordering::Equal
+}
+
 #[derive(Clone, Copy)]
 struct SortKeySpec {
     start_col: Option<usize>,
@@ -120,6 +191,7 @@ struct SortKeySpec {
     numeric: bool,
     reverse: bool,
     human: bool,
+    version: bool,
     ignore_case: bool,
     ignore_blanks: bool,
 }
@@ -133,6 +205,7 @@ struct SortKeyVal {
 
 struct SortItem {
     line: String,
+    ending: &'static str,
     keys: Vec<SortKeyVal>,
 }
 
@@ -184,6 +257,19 @@ fn find_field_bounds(line: &str, field_sep: Option<char>, target_1based: usize) 
 }
 
 fn sort_key_span(line: &str, spec: SortKeySpec, field_sep: Option<char>) -> (usize, usize) {
+    let find_field_bounds = |line: &str, field_sep: Option<char>, col: usize| {
+        if !spec.version || field_sep.is_some() {
+            return find_field_bounds(line, field_sep, col);
+        }
+        // As in GNU, the blanks before a field belong to it, and may be all it has.
+        let blank = [' ', '\t'];
+        let (mut start, mut rest) = (0, line);
+        for _ in 0..col {
+            start = line.len() - rest.len();
+            rest = rest.trim_start_matches(blank).trim_start_matches(|c| !blank.contains(&c));
+        }
+        (start < line.len()).then_some((start, line.len() - rest.len()))
+    };
     let (mut start, mut end) = match spec.start_col {
         None => (0, line.len()),
         Some(sc) => {
@@ -289,35 +375,33 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         (None, None, "")
     };
 
-    let mut numeric = false;
-    let mut reverse = false;
-    let mut human = false;
-    let mut ignore_case = false;
-    let mut ignore_blanks = false;
-    let mut any_mod = false;
-
+    let position = SortKeySpec {
+        start_col: Some(start_col),
+        start_char,
+        end_col,
+        end_char,
+        ..globals
+    };
+    if start_mods.is_empty() && end_mods.is_empty() {
+        return Ok(position);
+    }
+    let mut key = SortKeySpec {
+        numeric: false,
+        reverse: false,
+        human: false,
+        version: false,
+        ignore_case: false,
+        ignore_blanks: false,
+        ..position
+    };
     for ch in start_mods.chars().chain(end_mods.chars()) {
         match ch {
-            'n' => {
-                numeric = true;
-                any_mod = true;
-            }
-            'r' => {
-                reverse = true;
-                any_mod = true;
-            }
-            'h' => {
-                human = true;
-                any_mod = true;
-            }
-            'f' => {
-                ignore_case = true;
-                any_mod = true;
-            }
-            'b' => {
-                ignore_blanks = true;
-                any_mod = true;
-            }
+            'n' => key.numeric = true,
+            'r' => key.reverse = true,
+            'h' => key.human = true,
+            'V' => key.version = true,
+            'f' => key.ignore_case = true,
+            'b' => key.ignore_blanks = true,
             other => {
                 return Err(format!(
                     "sort: unsupported key modifier '-{other}' in '{spec}'"
@@ -325,26 +409,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
             }
         }
     }
-
-    if !any_mod {
-        numeric = globals.numeric;
-        reverse = globals.reverse;
-        human = globals.human;
-        ignore_case = globals.ignore_case;
-        ignore_blanks = globals.ignore_blanks;
-    }
-
-    Ok(SortKeySpec {
-        start_col: Some(start_col),
-        start_char,
-        end_col,
-        end_char,
-        numeric,
-        reverse,
-        human,
-        ignore_case,
-        ignore_blanks,
-    })
+    Ok(key)
 }
 
 fn compare_key_val(
@@ -358,6 +423,10 @@ fn compare_key_val(
     let sb = &b_line[kb.start..kb.end];
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
+    } else if spec.version && spec.ignore_case {
+        compare_versions(&sa.to_ascii_uppercase(), &sb.to_ascii_uppercase())
+    } else if spec.version {
+        compare_versions(sa, sb)
     } else if spec.ignore_case {
         super::fs_ops::cmp_ascii_ci(sa, sb)
     } else {
@@ -393,6 +462,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
         numeric: parsed.has("numeric"),
         reverse: parsed.has("reverse"),
         human: parsed.has("human"),
+        version: parsed.has("version"),
         ignore_case: parsed.has("ignore_case"),
         ignore_blanks: parsed.has("ignore_blanks"),
     };
@@ -415,6 +485,10 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     if !has_explicit_keys {
         key_specs.push(global_spec);
     }
+    if key_specs.iter().any(|spec| spec.version && (spec.numeric || spec.human)) {
+        let _ = stderr.write_line("sort: -V cannot be combined with -n or -h");
+        return 2;
+    }
 
     let files = parsed.into_positionals();
     let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sort", stderr) {
@@ -424,7 +498,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
 
     let mut items: Vec<SortItem> = lines
         .into_iter()
-        .map(|line| {
+        .map(|(line, ending)| {
             let keys = key_specs
                 .iter()
                 .map(|&spec| {
@@ -440,7 +514,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
                     SortKeyVal { start, end, num }
                 })
                 .collect();
-            SortItem { line, keys }
+            SortItem { line, ending, keys }
         })
         .collect();
 
@@ -450,6 +524,10 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
+        }
+        if unique {
+            // The first of equal lines in the input is the one to keep.
+            return std::cmp::Ordering::Equal;
         }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
             super::fs_ops::cmp_ascii_ci(&a.line, &b.line)
@@ -470,7 +548,9 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 .zip(&a.keys)
                 .zip(&b.keys)
                 .all(|((&spec, &ka), &kb)| {
-                    if spec.human || spec.numeric {
+                    if spec.version {
+                        compare_key_val(&a.line, &b.line, ka, kb, spec).is_eq()
+                    } else if spec.human || spec.numeric {
                         ka.num == kb.num
                     } else if spec.ignore_case {
                         a.line[ka.start..ka.end].eq_ignore_ascii_case(&b.line[kb.start..kb.end])
@@ -482,12 +562,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     if !items.is_empty() {
-        let mut out = items
-            .iter()
-            .map(|item| item.line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        out.push('\n');
+        let out: String = items.iter().flat_map(|item| [item.line.as_str(), item.ending]).collect();
         let _ = stdout.write_all(out.as_bytes());
     }
     0
@@ -580,7 +655,11 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     let input_files = &files[..files.len().min(1)];
-    let output = files.get(1).filter(|s| s.as_str() != "-");
+    let stream = files.get(1).and_then(|s| std_stream(s));
+    let to_stderr = stream == Some(StdStream::Err);
+    let output = files
+        .get(1)
+        .filter(|s| s.as_str() != "-" && !to_stderr && stream != Some(StdStream::Out));
     let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
     if aborted() {
         return 124;
@@ -609,7 +688,7 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
         };
         if let (Some(target), Some(src)) = (stamp, input_files.first().filter(|s| {
-            s.as_str() != "-" && !super::fence::is_null_device(s)
+            !is_stdin(s) && !super::fence::is_null_device(s)
         })) {
             let source = match ctx.resolve_path(cwd, src, PathAccess::Read) {
                 Ok(path) => path,
@@ -681,21 +760,13 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
         } else {
             text
         };
-        Box::new(text.split_inclusive('\n').map(|line| {
-            if let Some(body) = line.strip_suffix("\r\n") {
-                (body, "\r\n")
-            } else if let Some(body) = line.strip_suffix('\n') {
-                (body, "\n")
-            } else {
-                (line, "")
-            }
-        }))
+        Box::new(text.split_inclusive('\n').map(split_line_ending))
     } else {
         normal = match read_text_inputs(input_files, cwd, ctx, stdin, "uniq", stderr) {
             Ok(lines) => lines,
             Err(code) => return code,
         };
-        Box::new(normal.iter().map(|line| (line.as_str(), "\n")))
+        Box::new(normal.iter().map(|(line, ending)| (line.as_str(), *ending)))
     };
     for (line, ending) in lines {
         if aborted() {
@@ -739,7 +810,7 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
             return if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
         }
     } else if output.is_none() && !out.is_empty() {
-        let _ = stdout.write_all(out.as_bytes());
+        let _ = if to_stderr { stderr.write_all(out.as_bytes()) } else { stdout.write_all(out.as_bytes()) };
     }
     0
 }
@@ -891,7 +962,7 @@ struct SedRegexes {
 }
 
 /// Shared POSIX bracket-expression (`[...]`, `[]...]`, `[^]...]`, `[:...:]`, `[....]`, `[=..=]`)
-/// state machine used by `sed` address/substitution scanners, BRE->ERE conversion, and `awk` regex
+/// state machine used by `sed` address/substitution scanners and `awk` regex
 /// tokenization so delimiters like `/` inside `[...]` never terminate regex literals prematurely.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RegexClassState {
@@ -910,8 +981,8 @@ impl RegexClassState {
 
     /// Records a backslash escape, whose two characters bypass `step`. Without
     /// it, the `]` of `[\/]` would still count as a leading literal. Escapes keep
-    /// their meaning inside brackets here, so `[\d_]` matches digits; POSIX
-    /// would match a backslash and a `d`.
+    /// their meaning inside brackets here, except those of `backslash_is_member`, so
+    /// `[\d_]` matches digits; POSIX would match a backslash and a `d`.
     pub(crate) fn step_escape(&mut self) {
         self.at_start = false;
         self.after_caret = false;
@@ -983,31 +1054,10 @@ fn parse_sed_regex_addr<'a>(
     let rest_after_slash = s
         .strip_prefix('/')
         .ok_or_else(|| "sed: expected '/' for regex address".to_string())?;
-    let mut pat = String::new();
-    let mut chars = rest_after_slash.char_indices().peekable();
-    let mut end_idx = None;
-    let mut class_state = RegexClassState::default();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '\\' {
-            if let Some((_, next_ch)) = chars.next() {
-                if next_ch != '/' || class_state.in_class() {
-                    pat.push('\\');
-                }
-                pat.push(next_ch);
-                class_state.step_escape();
-            }
-        } else if ch == '/' && !class_state.in_class() {
-            end_idx = Some(idx + 1);
-            break;
-        } else {
-            let next_ch = chars.peek().map(|&(_, c)| c);
-            class_state.step(ch, next_ch);
-            pat.push(ch);
-        }
-    }
-    let end = end_idx.ok_or("sed: unterminated regex address")?;
+    let (pat, rest) = parse_delimited_part(rest_after_slash, '/', true)
+        .map_err(|_| "sed: unterminated regex address")?;
     let matcher = regexes.build(&pat, false)?;
-    Ok((matcher, rest_after_slash[end..].trim_start()))
+    Ok((matcher, rest.trim_start()))
 }
 
 fn parse_sed_endpoint<'a>(
@@ -1075,19 +1125,21 @@ fn parse_delimited_part(
     let mut chars = s.char_indices().peekable();
     let mut class_state = RegexClassState::default();
     while let Some((idx, ch)) = chars.next() {
-        if ch == '\\' {
+        let in_class = track_classes && class_state.in_class();
+        if ch == '\\' && !(in_class && backslash_is_member(&s[idx + 1..])) {
             if let Some((_, next_ch)) = chars.next() {
-                if next_ch == delim && !(track_classes && class_state.in_class()) {
-                    out.push(delim);
-                } else {
+                if next_ch != delim {
                     out.push('\\');
-                    out.push(next_ch);
+                } else if in_class {
+                    // GNU sed keeps this backslash as a member: `[\/]` matches both.
+                    out.push_str(r"\\");
                 }
+                out.push(next_ch);
                 class_state.step_escape();
             } else {
                 out.push('\\');
             }
-        } else if ch == delim && !(track_classes && class_state.in_class()) {
+        } else if ch == delim && !in_class {
             return Ok((out, &s[idx + ch.len_utf8()..]));
         } else {
             if track_classes {
@@ -1100,39 +1152,132 @@ fn parse_delimited_part(
     Err(format!("sed: unterminated '{delim}' delimiter"))
 }
 
-/// Translates a POSIX extended regex (`sed -E`, `awk`) to Rust regex syntax.
+/// Whether the backslash before `rest`, in a `sed` or `grep` bracket expression, is a
+/// plain character. For POSIX it always is, so `[/\]` ends here; before other characters
+/// it is still read as an escape.
+fn backslash_is_member(rest: &str) -> bool {
+    rest.starts_with(']') || ["[:", "[.", "[="].iter().any(|open| rest.starts_with(open))
+}
+
+/// One member of a POSIX bracket expression.
+enum BracketMember<'a> {
+    Char(char),
+    /// The character after a backslash.
+    Escape(char),
+    /// `[:alpha:]`
+    Class(&'a str),
+    /// Something that no POSIX tool accepts, such as `[:foo:]`.
+    Invalid(&'a str),
+}
+
+impl<'a> BracketMember<'a> {
+    fn parse(pat: &'a str, awk: bool) -> Option<(Self, &'a str)> {
+        const CLASSES: [&str; 12] = [
+            "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit",
+        ];
+        let mut chars = pat.chars();
+        let first = chars.next()?;
+        let rest = chars.as_str();
+        if first == '\\' && (awk || !backslash_is_member(rest)) {
+            let escaped = chars.next()?;
+            return Some((Self::Escape(escaped), chars.as_str()));
+        }
+        let Some(marker) = rest.chars().next().filter(|c| first == '[' && matches!(c, ':' | '.' | '=')) else {
+            return Some((Self::Char(first), rest));
+        };
+        let Some(len) = rest[1..].find(&format!("{marker}]")) else {
+            return Some((Self::Invalid(pat), ""));
+        };
+        let name = &rest[1..1 + len];
+        let (member, rest) = pat.split_at(len + 4);
+        let mut chars = name.chars();
+        let member = match (marker, chars.next(), chars.next()) {
+            (':', ..) if CLASSES.contains(&name) => Self::Class(member),
+            ('.' | '=', Some(only), None) => Self::Char(only),
+            _ => Self::Invalid(member),
+        };
+        Some((member, rest))
+    }
+
+    fn push_to(&self, out: &mut String) {
+        match self {
+            Self::Char(c) => {
+                if matches!(c, '\\' | '[' | ']' | '^' | '-' | '&' | '~') {
+                    out.push('\\');
+                }
+                out.push(*c);
+            }
+            Self::Escape(c) => out.extend(['\\', *c]),
+            Self::Class(class) => out.push_str(class),
+            // No property has such a name, so the regex is rejected with this text.
+            Self::Invalid(text) => out.extend([r"\p{", text, "}"]),
+        }
+    }
+}
+
+/// Translates the bracket expression whose `[` comes just before `pat` to Rust regex
+/// syntax, and returns the pattern after it.
 ///
-/// Rust reads `[`, `&&` and `~~` inside a bracket expression as nested classes
-/// and set operations; POSIX has only literals there. With `literal_brace`, a
-/// `{` that does not open a valid interval is literal too, as in awk.
-pub(crate) fn ere_to_rust(pat: &str, literal_brace: bool) -> String {
-    let mut out = String::with_capacity(pat.len());
-    let mut chars = pat.chars();
-    let mut class_state = RegexClassState::default();
-    let mut has_atom = false;
-    while let Some(ch) = chars.next() {
-        let was_in_class = class_state.in_class();
-        if ch == '\\' {
-            out.push(ch);
-            out.extend(chars.next());
-            class_state.step_escape();
-            has_atom = true;
+/// Rust reads `[`, `&&`, `--` and `~~` in there as nested classes and set operations;
+/// POSIX has only literals and ranges, as in `[+--]`. An expression without an end stays
+/// one, which Rust rejects.
+pub(super) fn bracket_to_rust<'a>(pat: &'a str, awk: bool, out: &mut String) -> &'a str {
+    out.push('[');
+    let mut rest = pat;
+    if let Some(negated) = rest.strip_prefix('^') {
+        out.push('^');
+        rest = negated;
+    }
+    let mut first = true;
+    while first || !rest.starts_with(']') {
+        first = false;
+        let Some((member, after)) = BracketMember::parse(rest, awk) else {
+            return "";
+        };
+        member.push_to(out);
+        rest = after;
+        if matches!(member, BracketMember::Class(_)) || rest.starts_with("-]") {
             continue;
         }
-        let rest = chars.as_str();
-        let next = rest.chars().next();
-        let in_named_class = class_state.posix_inner.is_some();
-        class_state.step(ch, next);
-        if was_in_class {
-            if !in_named_class
-                && (matches!(ch, '&' | '~') || (ch == '[' && class_state.posix_inner.is_none()))
-            {
-                out.push('\\');
+        let end = rest.strip_prefix('-').and_then(|end| BracketMember::parse(end, awk));
+        if let Some((end, after)) = end {
+            out.push('-');
+            match end {
+                BracketMember::Class(class) => BracketMember::Invalid(class).push_to(out),
+                end => end.push_to(out),
             }
-        } else if literal_brace && ch == '{' && !(has_atom && opens_interval(rest)) {
-            out.push('\\');
+            rest = after;
         }
-        has_atom = !matches!(ch, '(' | '|' | '^') || class_state.in_class();
+    }
+    out.push(']');
+    &rest[1..]
+}
+
+/// Translates a POSIX extended regex (`sed -E`, `grep -E`, `awk`) to Rust regex syntax.
+///
+/// In `awk`, a backslash escapes any character in brackets, and a `{` that does not open
+/// a valid interval is literal.
+pub(crate) fn ere_to_rust(pat: &str, awk: bool) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    let mut has_atom = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                out.extend(chars.next());
+                has_atom = true;
+                continue;
+            }
+            '[' => {
+                chars = bracket_to_rust(chars.as_str(), awk, &mut out).chars();
+                has_atom = true;
+                continue;
+            }
+            '{' if awk && !(has_atom && opens_interval(chars.as_str())) => out.push('\\'),
+            _ => {}
+        }
+        has_atom = !matches!(ch, '(' | '|' | '^');
         out.push(ch);
     }
     out
@@ -1468,6 +1613,10 @@ fn apply_sed_sub(
         };
         if full.start() < last_end || full.end() > bytes.len() {
             return false;
+        }
+        // The engine also finds empty matches between the bytes of a character.
+        if !line.is_char_boundary(full.start()) {
+            return true;
         }
         occurrence += 1;
         let should_replace = match nth {
@@ -1812,7 +1961,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let files = if files.is_empty() { vec!["-".to_string()] } else { files };
     let mut inputs = Vec::new();
     for f in &files {
-        inputs.push(if f == "-" {
+        inputs.push(if is_stdin(f) {
             None
         } else {
             match read_text_file(f, cwd, ctx, "sed", stderr) {
@@ -2111,12 +2260,12 @@ pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
         return 2;
     }
 
-    if files[0] == "-" && files[1] == "-" {
+    if is_stdin(&files[0]) && is_stdin(&files[1]) {
         return 0;
     }
 
     let mut read_diff_input = |p: &str, stderr: &mut W| -> Result<DiffFileLines, i32> {
-        if p == "-" {
+        if is_stdin(p) {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
@@ -2262,6 +2411,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         ctx.stats.abort_flag.store(true, std::sync::atomic::Ordering::Release);
         let code = super::run_sed_sync(
@@ -2377,25 +2527,67 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Runs sed on `input` and returns `(exit code, stdout, stderr)`.
-    fn sed(args: &[&str], input: &str) -> (i32, String, String) {
+    type Stdin = std::io::Cursor<Vec<u8>>;
+    type Tool = fn(&[String], &std::path::Path, &super::ExecCtx, &mut Stdin, &mut Vec<u8>, &mut Vec<u8>) -> i32;
+
+    /// Runs a built-in on `input` and returns `(exit code, stdout, stderr)`.
+    fn run(tool: Tool, args: &[&str], input: &str) -> (i32, String, String) {
         let ctx = super::ExecCtx {
             stats: Default::default(),
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = super::run_sed_sync(
-            &args,
-            &std::env::temp_dir(),
-            &ctx,
-            &mut input.as_bytes(),
-            &mut out,
-            &mut err,
-        );
+        let code = tool(&args, &std::env::temp_dir(), &ctx, &mut Stdin::new(input.into()), &mut out, &mut err);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn sed(args: &[&str], input: &str) -> (i32, String, String) {
+        run(super::run_sed_sync, args, input)
+    }
+
+    #[test]
+    fn sort_and_uniq_keep_line_endings_out_of_the_comparison() {
+        let (sort, uniq): (Tool, Tool) = (super::run_sort_sync, super::run_uniq_sync);
+        for (tool, args, input, expected) in [
+            (sort, &[][..], "z\r\ny\r\nx", "x\r\ny\r\nz\r\n"),
+            (sort, &[], "b\r\na\nc", "a\nb\r\nc\n"),
+            (sort, &["-u"], "a\r\nb\na\n", "a\r\nb\n"),
+            (sort, &["-n"], "10\r\n9\r\n", "9\r\n10\r\n"),
+            (uniq, &[], "a\r\na\r\nb\nb", "a\r\nb\n"),
+            (uniq, &["-c"], "a\r\na", "      2 a\r\n"),
+        ] {
+            assert_eq!(run(tool, args, input), (0, expected.into(), String::new()), "{args:?} {input:?}");
+        }
+    }
+
+    // Every expected output is that of GNU sort 9.4.
+    #[test]
+    fn sort_by_version_matches_gnu_sort() {
+        let tags = "v1.10\nv1.9\nv1.9-rc1\nv1.09\nv1.9~a\nv1.9.1\n";
+        let files = "a-1.10.tar.gz\n.b\na-1.9.tar.gz\na-1.9\n..\n\n.\n";
+        for (args, input, expected) in [
+            (&["-V"][..], tags, "v1.9~a\nv1.09\nv1.9\nv1.9-rc1\nv1.9.1\nv1.10\n"),
+            (&["-rV"], tags, "v1.10\nv1.9.1\nv1.9-rc1\nv1.9\nv1.09\nv1.9~a\n"),
+            (&["-V", "-u"], tags, "v1.9~a\nv1.9\nv1.9-rc1\nv1.9.1\nv1.10\n"),
+            (&["--version-sort"], files, "\n.\n..\n.b\na-1.9\na-1.9.tar.gz\na-1.10.tar.gz\n"),
+            (&["-k2V"], "a 1.10\nb 1.9\nc  2\n", "b 1.9\na 1.10\nc  2\n"),
+            (&["-k2,2Vr", "-k1,1"], "b 1.9\na 1.9\nc 1.10\n", "c 1.10\na 1.9\nb 1.9\n"),
+            (&["-t:", "-k2V"], "a:x10\nb:x9\n", "b:x9\na:x10\n"),
+            (&["-u", "-k2r,3V"], "9. \n B:1.9:q\n", "9. \n B:1.9:q\n"),
+            (&["-k2V"], "a\nb \nc  1\n \n", " \na\nb \nc  1\n"),
+            (&["-V"], "v99999999999999999999999\nv100000000000000000000000\n",
+             "v99999999999999999999999\nv100000000000000000000000\n"),
+        ] {
+            let result = run(super::run_sort_sync, args, input);
+            assert_eq!(result, (0, expected.into(), String::new()), "{args:?}");
+        }
+        for args in [["-V", "-n"], ["-k", "1hV"]] {
+            assert_eq!(run(super::run_sort_sync, &args, "a\n").0, 2, "{args:?}");
+        }
     }
 
     // Every expectation below is the output of GNU sed 4.9.
@@ -2422,6 +2614,34 @@ mod tests {
             ("s/[[:digit:]]+/<&>/g", "a1b22\n", "a<1>b<22>\n"),
         ] {
             assert_eq!(sed(&["-E", script], input).1, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn sed_brackets_hold_plain_backslashes_and_no_set_operators() {
+        for (script, input, expected) in [
+            // The class used to swallow the next command.
+            (r"s/[\]/-/g;s/[d]/D/", "a\\d\n", "a-D\n"),
+            (r"s/[^/\]*$//;s/[C]/D/", "C:\\a/b\n", "D:\\a/\n"),
+            (r"/[\]/d;/[q]/d", "a\\b\nabc\nq\n", "abc\n"),
+            (r"s/[/\]/X/g", "a/b\\c\n", "aXbXc\n"),
+            (r"s/[\/]/X/g", "a/b\\c\n", "aXbXc\n"),
+            (r"s|[\|]|X|g", "a|b\\c\n", "aXbXc\n"),
+            (r"s/[\[\]]/X/", "[a\\]\n", "[aX\n"),
+            (r"s/[\[:digit:]]/X/g", "a\\1:\n", "aXX:\n"),
+            ("s/[&&~~]/X/g", "a&b~c\n", "aXbXc\n"),
+            ("s/[--/]/_/g", "2026-12/22.x\n", "2026_12_22_x\n"),
+            ("s/[[.-.][=a=]]/X/g", "a-b\n", "XXb\n"),
+        ] {
+            for args in [&[script][..], &["-E", script]] {
+                assert_eq!(sed(args, input), (0, expected.into(), String::new()), "{args:?}");
+            }
+        }
+        for script in ["s/[[:foo:]]/X/", "s/[a--b]/X/", "s/[+-[:digit:]]/X/", "s/[[.ab.]]/X/", "s/[[:]/X/"] {
+            for args in [&[script][..], &["-E", script]] {
+                let (code, out, err) = sed(args, "a\n");
+                assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+            }
         }
     }
 
@@ -2474,6 +2694,7 @@ mod tests {
             root: None,
             abort_event: None,
             allowed_read_files: Default::default(),
+            wrappers: 0,
         };
         for (script, input, expected) in [
             (r"s/\r$//", "a\r\nb\r\n", "a\nb\n"),

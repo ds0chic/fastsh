@@ -172,7 +172,7 @@ pub(super) struct BatchCounts {
 }
 
 impl BatchCounts {
-    pub(super) fn record(&mut self, result: &Result<RunOutput, String>) {
+    pub(super) fn record(&mut self, cmd: &str, result: &Result<RunOutput, String>) {
         match result {
             Ok(run) => {
                 if run.used_external {
@@ -180,7 +180,7 @@ impl BatchCounts {
                 } else {
                     self.builtin += 1;
                 }
-                self.failed += usize::from(run.failed());
+                self.failed += usize::from(run.command_failed(cmd));
             }
             Err(err) => {
                 self.failed += 1;
@@ -232,7 +232,7 @@ impl BatchOutput {
             bytes += frame.len();
             written = written.and_then(|()| out.write_all(frame.as_bytes()));
             frame.clear();
-            counts.record(result);
+            counts.record(&job.cmd, result);
             match result {
                 Ok(run) => {
                     let body = StreamBody::raw(run);

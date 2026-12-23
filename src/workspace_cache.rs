@@ -11,6 +11,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::ignore_stamps::{is_ignore_file, IgnoreStamps};
 use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
 use parking_lot::{Condvar, Mutex, RwLock};
 use windows_sys::Win32::Foundation::{
@@ -127,13 +128,20 @@ pub struct CachedFileEntry {
     pub is_symlink: bool,
 }
 
+/// The state of the disk just before a tree walk began.
+#[derive(Clone)]
+pub struct TreeGeneration {
+    watcher_epoch: u64,
+    ignores: IgnoreStamps,
+}
+
 pub struct TreeRecord {
     pub root: PathBuf,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
     pub applied_default_noise: bool,
     pub dirty: Arc<AtomicBool>,
-    pub watcher_epoch: u64,
+    generation: TreeGeneration,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -883,12 +891,7 @@ impl WorkspaceCache {
         let canon = canonical_key(path);
         let raw_k = lru_key(path);
         let canon_k = lru_key(&canon);
-        let name = canon
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if created_or_deleted || name == ".gitignore" || name == ".ignore" || canon.is_dir() {
+        if created_or_deleted || is_ignore_file(&canon) || canon.is_dir() {
             // `invalidate_tree` bumps `mutation_seq` BEFORE removing content entries.
             self.invalidate_tree(&canon);
             if canon_k != raw_k {
@@ -1046,7 +1049,7 @@ impl WorkspaceCache {
     }
 
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
-    pub fn begin_watched_walk(&self, root: &Path) -> Option<(Arc<DirWatcher>, u64)> {
+    pub fn begin_watched_walk(&self, root: &Path) -> Option<(Arc<DirWatcher>, TreeGeneration)> {
         if !self.is_enabled() {
             return None;
         }
@@ -1058,11 +1061,15 @@ impl WorkspaceCache {
         if !dw.active.load(Ordering::Acquire) {
             return None;
         }
-        let epoch = dw.tree_epoch.load(Ordering::Acquire);
-        Some((dw, epoch))
+        let generation = TreeGeneration {
+            watcher_epoch: dw.tree_epoch.load(Ordering::Acquire),
+            ignores: IgnoreStamps::take(&canon_root),
+        };
+        Some((dw, generation))
     }
 
-    /// Returns cached tree entries if the directory has an active non-dirty watcher at matching epoch.
+    /// Returns cached tree entries if the directory has an active non-dirty watcher at matching epoch,
+    /// and the ignore files that the watcher does not see are as they were.
     pub fn get_tree(
         &self,
         root: &Path,
@@ -1099,12 +1106,14 @@ impl WorkspaceCache {
             return None;
         };
 
-        let guard = self.trees.map.read();
-        if let Some(rec) = guard.get(&key) {
-            if !rec.dirty.load(Ordering::Acquire) && rec.watcher_epoch == watcher_epoch {
-                self.trees.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(rec.clone());
-            }
+        let rec = self.trees.map.read().get(&key).cloned();
+        if let Some(rec) = rec.filter(|rec| {
+            !rec.dirty.load(Ordering::Acquire)
+                && rec.generation.watcher_epoch == watcher_epoch
+                && rec.generation.ignores.are_current()
+        }) {
+            self.trees.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(rec);
         }
         self.trees.misses.fetch_add(1, Ordering::Relaxed);
         None
@@ -1192,7 +1201,7 @@ impl WorkspaceCache {
         mut entries: Vec<CachedFileEntry>,
         skipped_ignored: usize,
         applied_default_noise: bool,
-        walk_ticket: Option<(Arc<DirWatcher>, u64)>,
+        walk_ticket: Option<(Arc<DirWatcher>, TreeGeneration)>,
     ) {
         if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
             return;
@@ -1201,24 +1210,17 @@ impl WorkspaceCache {
         if !canon_root.is_dir() {
             return;
         }
-        let (dw, walk_epoch) = match walk_ticket {
-            Some((dw, epoch)) => {
-                if !dw.active.load(Ordering::Acquire)
-                    || dw.tree_epoch.load(Ordering::Acquire) != epoch
-                {
-                    return;
-                }
-                (dw, epoch)
-            }
-            None => {
-                let dw = self.ensure_watcher(&canon_root);
-                if !dw.active.load(Ordering::Acquire) {
-                    return;
-                }
-                let ep = dw.tree_epoch.load(Ordering::Acquire);
-                (dw, ep)
-            }
+        let Some((dw, mut generation)) = walk_ticket.or_else(|| self.begin_watched_walk(&canon_root))
+        else {
+            return;
         };
+        let changed = || {
+            !dw.active.load(Ordering::Acquire)
+                || dw.tree_epoch.load(Ordering::Acquire) != generation.watcher_epoch
+        };
+        if changed() {
+            return;
+        }
 
         for e in &mut entries {
             if !e.rel_path.is_empty() && e.rel_path != "." && !e.rel_path.starts_with("..") {
@@ -1226,8 +1228,11 @@ impl WorkspaceCache {
             }
         }
 
-        if dw.tree_epoch.load(Ordering::Acquire) != walk_epoch {
+        if changed() {
             return;
+        }
+        if no_ignore {
+            generation.ignores = IgnoreStamps::default();
         }
 
         let key = TreeKey {
@@ -1242,7 +1247,7 @@ impl WorkspaceCache {
             skipped_ignored,
             applied_default_noise,
             dirty: Arc::new(AtomicBool::new(false)),
-            watcher_epoch: walk_epoch,
+            generation,
         });
         let mut trees = self.trees.map.write();
         // Defense in depth: never replace a complete tree with an empty one
@@ -2475,13 +2480,7 @@ fn spawn_dir_watcher(
                     }
                 }
 
-                let rel_lower = rel.to_string_lossy().to_ascii_lowercase();
-                if action != FILE_ACTION_MODIFIED
-                    || rel_lower.ends_with(".gitignore")
-                    || rel_lower.ends_with(".ignore")
-                {
-                    structural_change = true;
-                }
+                structural_change |= action != FILE_ACTION_MODIFIED || is_ignore_file(&full_changed);
 
                 if next_entry == 0 {
                     break;
@@ -2606,6 +2605,35 @@ mod tests {
         assert!(cache.get_tree(&base, false, false, None).is_none());
 
         cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edited_ignore_files_outside_the_watched_root_drop_the_tree() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_ignores_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("src");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(base.join(".git/info")).unwrap();
+        fs::write(base.join(".git/info/exclude"), "a\n").unwrap();
+        fs::write(base.join(".gitignore"), "a\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let is_cached = |no_ignore| cache.get_tree(&root, false, no_ignore, None).is_some();
+        let store = |no_ignore| {
+            let ticket = cache.begin_watched_walk(&root).unwrap();
+            cache.put_tree(&root, false, no_ignore, None, vec![], 0, false, Some(ticket));
+        };
+        store(true);
+        for rules in [".gitignore", ".git/info/exclude", ".ignore"] {
+            store(false);
+            assert!(is_cached(false), "{rules}");
+            fs::write(base.join(rules), "other\n").unwrap();
+            assert!(!is_cached(false), "{rules}");
+            // A walk without ignore rules does not depend on them.
+            assert!(is_cached(true), "{rules}");
+        }
+        cache.clear_all();
         let _ = fs::remove_dir_all(&base);
     }
 
