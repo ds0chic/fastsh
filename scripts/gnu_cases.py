@@ -26,6 +26,7 @@ INVALID = "invalid"
 
 # Reasons that several cases share
 CRLF = "CRLF is read as a line end and printed as LF, `sed -i` keeps it in the file"
+GREP_CRLF = "`$` also matches before the CR of a CRLF"
 FINAL_NEWLINE = "the last line always ends with a newline, `sed -i` keeps the file as it was"
 BACKREFERENCE = Unsupported("backreferences in a regex")
 OPEN_INTERVAL = Unsupported("interval without a lower bound")
@@ -548,8 +549,21 @@ GREP = [
     ("cp data.txt z.txt && grep -l a data.txt z.txt", "a\n"),
     ("cp data.txt z.txt && grep -h -m1 a data.txt z.txt", "a\na\n"),
     ("mkdir d && cp data.txt d/x && grep -rn a d", "a\n"),
-    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --include='*.c' a d", "a\n",
-     Unsupported("option --include")),
+    # Names in the order in which GNU lists them, one file per directory
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --include='*.c' a d", "a\n"),
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --include=*.h a d", "a\n"),
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --include=\\*.h a d", "a\n"),
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --exclude '*.c' a d", "a\n"),
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --include='?.*' --exclude='y*' a d", "a\n"),
+    ("mkdir d && cp data.txt d/x.c && cp data.txt d/y.h && grep -r --exclude='*' --include='y*' a d", "a\n"),
+    ("mkdir -p d/e/f && cp data.txt d/e/f/x && cp data.txt d/y && grep -r --exclude-dir=e a d", "a\n"),
+    ("mkdir -p d/e/f && cp data.txt d/e/f/x && cp data.txt d/y && grep -r --exclude-dir=e/f/ a d/e", "a\n"),
+    ("mkdir -p d/e/f && cp data.txt d/e/f/x && grep -r --exclude-dir=d a d", "a\n"),
+    ("mkdir -p d/e/f && cp data.txt d/e/f/x && grep -r --exclude-dir=e/f a d/e/f", "a\n"),
+    ("cp data.txt x.c && grep -c --include='*.txt' a x.c data.txt /dev/null", "a\n"),
+    ("cp data.txt x.c && grep --exclude='*.c' a x.c", "a\n"),
+    ("cp data.txt x.c && grep --include='[x.c' a x.c", "a\n", Unsupported("open bracket in a file glob")),
+    ("cp data.txt x.c && grep --include='[[:alpha:]].c' a x.c", "a\n", Unsupported("class in a file glob")),
     ("mkdir d && cp data.txt d/x && grep a d", "a\n", Differs("d/x:a\n", "BUG: a directory is searched without -r")),
     ("grep a", "a\0b\nc\n",
      Differs('binary file matches (found "\\0" byte around offset 1)\n', "the message for a binary file is that of rg")),
@@ -663,9 +677,14 @@ GREP = [
     ("grep -E '(?:a)'", "a\n(?:a)\n", Differs("a\n(?:a)\n", PERL)),
     ("grep -P 'a(?=b)'", "ab\nac\n", Unsupported("option -P")),
     # Line ends
-    ("grep a", "a\r\nb\r\n", Differs("a\n", CRLF)),
-    ("grep 'a$'", "a\r\n", Differs("a\n", CRLF)),
-    ("grep -o 'a.*'", "ab\r\n", Differs("ab\n", CRLF)),
-    ("grep -c '^$'", "\r\n\n", Differs("2\n", CRLF)),
-    ("grep -v a", "a\r\nb\r\n", Differs("b\n", CRLF)),
+    ("grep a", "a\r\nb\r\n"),
+    ("grep -v a", "a\r\nb\r\n\r\nc\nd\r\r\n"),
+    ("grep -n -B1 -A1 b", "a\r\nb\r\n\r\nd\r\n"),
+    ("grep -o 'a.*'", "ab\r\nab\n"),
+    ("grep -o 'a.*$'", "ab\r\n"),
+    ("grep -on '[a-z ]*'", "ab c\r\n"),
+    ("grep -ow a", "b a\r\n"),
+    ("grep 'a$'", "a\r\n", Differs("a\r\n", GREP_CRLF)),
+    ("grep -o 'a$'", "a\r\n", Differs("a\n", GREP_CRLF)),
+    ("grep -c '^$'", "\r\n\n", Differs("2\n", GREP_CRLF)),
 ]

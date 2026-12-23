@@ -3497,6 +3497,7 @@ pub(crate) fn run_outline_sync(
                 max_depth: None,
                 globs: &[],
                 types: &[],
+                names: None,
             };
             let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx) {
                 Ok(o) => o,

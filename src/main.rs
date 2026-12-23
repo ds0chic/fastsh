@@ -9,6 +9,8 @@ mod diff;
 mod digest;
 mod encoding;
 mod hash_ops;
+#[cfg(any(windows, test))] // Unix keeps no file lists
+mod ignore_stamps;
 mod install;
 mod local_time;
 mod metrics;

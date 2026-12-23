@@ -23,7 +23,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
 
-use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::args::{FlagSpec, ParseOptions, ParsedArgs, ParsedValue, PosixArgParser};
 use crate::capture::LineBlocks;
 use crate::encoding::{
     fallback_encoding_from_env_map, for_each_decoded_line, for_each_decoded_slice_line,
@@ -31,7 +31,7 @@ use crate::encoding::{
     BlockDecoder, EncodingMode, FALLBACK_PROBE_BYTES,
 };
 use crate::workspace_cache::{
-    self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeLookup,
+    self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeGeneration, TreeLookup,
 };
 
 use super::exec::dispatch_subcommand;
@@ -67,12 +67,12 @@ impl WalkCacheState {
     }
 }
 
-// Keep the content generations from *before* the walk with the watcher
-// that owns this root. A tree epoch alone does not cover in-place writes.
+// Keep the generations from *before* the walk with the watcher that owns
+// this root. That of the tree does not cover in-place writes.
 struct WatchedWalk<'a> {
     root: &'a PathBuf,
     watcher: Arc<DirWatcher>,
-    tree_epoch: u64,
+    tree: TreeGeneration,
     content_epochs: (u64, u64),
     entries: Vec<CachedFileEntry>,
     bytes: Vec<CachedByteRecord>,
@@ -81,12 +81,12 @@ struct WatchedWalk<'a> {
 
 impl<'a> WatchedWalk<'a> {
     fn begin(cache: &workspace_cache::WorkspaceCache, root: &'a PathBuf) -> Option<Self> {
-        let (watcher, tree_epoch) = cache.begin_watched_walk(root)?;
+        let (watcher, tree) = cache.begin_watched_walk(root)?;
         Some(Self {
             root,
             content_epochs: watcher.snapshot_epochs(),
             watcher,
-            tree_epoch,
+            tree,
             entries: Vec::new(),
             bytes: Vec::new(),
             binaries: Vec::new(),
@@ -108,7 +108,7 @@ impl<'a> WatchedWalk<'a> {
             std::mem::take(&mut self.entries),
             skipped,
             applied_default_noise,
-            Some((self.watcher.clone(), self.tree_epoch)),
+            Some((self.watcher.clone(), self.tree.clone())),
         );
     }
 
@@ -281,6 +281,86 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     !has_include || include_matched
 }
 
+/// `grep --include`, `--exclude` and `--exclude-dir`, with the rules of GNU: the last glob
+/// that matches a file decides. A file that none matches is searched, unless the first glob
+/// was an `--include`.
+pub(crate) struct NameFilter {
+    /// `true` includes.
+    files: Vec<(bool, glob::Pattern)>,
+    dirs: Vec<(bool, glob::Pattern)>,
+}
+
+impl NameFilter {
+    fn from_args(parsed: &ParsedArgs) -> Result<Option<Self>, String> {
+        let mut filter = Self { files: Vec::new(), dirs: Vec::new() };
+        for (id, value) in parsed.occurrences() {
+            let ParsedValue::Str(glob) = value else { continue };
+            let (rules, include, glob) = match id {
+                "include" => (&mut filter.files, true, glob.as_str()),
+                "exclude" => (&mut filter.files, false, glob.as_str()),
+                "exclude_dir" => (&mut filter.dirs, false, glob.trim_end_matches('/')),
+                _ => continue,
+            };
+            let pattern = name_pattern(glob)
+                .map_err(|e| format!("unsupported --{} glob '{glob}': {e}", id.replace('_', "-")))?;
+            rules.push((include, pattern));
+        }
+        Ok((!filter.files.is_empty() || !filter.dirs.is_empty()).then_some(filter))
+    }
+
+    fn admits(&self, is_dir: bool, matches: impl Fn(&glob::Pattern) -> bool) -> bool {
+        let rules = if is_dir { &self.dirs } else { &self.files };
+        let last = rules.iter().rev().find(|(_, pattern)| matches(pattern));
+        match (last, rules.first()) {
+            (Some((include, _)), _) => *include,
+            (None, first) => first.is_none_or(|(include, _)| !include),
+        }
+    }
+
+    /// An operand is compared as it was typed, with and without its leading directories.
+    fn admits_operand(&self, operand: &str, is_dir: bool) -> bool {
+        let operand = crate::shell::display_separators(operand);
+        self.admits(is_dir, |pattern| {
+            let tails = operand.match_indices('/').map(|(at, _)| &operand[at + 1..]);
+            std::iter::once(&*operand)
+                .chain(tails.filter(|tail| !tail.is_empty() && !tail.starts_with('/')))
+                .any(|name| pattern.matches(name))
+        })
+    }
+
+    /// `path` holds the names of an entry and of the directories between it and the searched
+    /// operand, the entry's own name first.
+    fn admits_entry(&self, mut path: impl Iterator<Item = impl AsRef<str>>, is_dir: bool) -> bool {
+        path.next().is_none_or(|name| self.admits(is_dir, |pattern| pattern.matches(name.as_ref())))
+            && (self.dirs.is_empty() || path.all(|dir| self.admits(true, |pattern| pattern.matches(dir.as_ref()))))
+    }
+}
+
+/// A glob whose wildcards also match `/` and a leading dot, as in `fnmatch`.
+fn name_pattern(text: &str) -> Result<glob::Pattern, String> {
+    use super::exec::EvalTextPart::{Expanded, Quoted};
+    if text.contains("[:") && text.contains(":]") {
+        return Err("character classes are not supported".into());
+    }
+    let (mut parts, mut plain) = (Vec::new(), String::new());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            // Our shell leaves the backslash in `--include=\*.c`, bash does not. Names with
+            // these characters are rare, so this does not mean one of them.
+            ('\\', Some('*' | '?')) => {}
+            ('\\', Some(next)) => {
+                parts.push(Expanded(std::mem::take(&mut plain).into()));
+                parts.push(Quoted(next.to_string().into()));
+                chars.next();
+            }
+            _ => plain.push(c),
+        }
+    }
+    parts.push(Expanded(plain.into()));
+    glob::Pattern::new(&super::exec::glob_pattern(&parts)?).map_err(|e| e.to_string())
+}
+
 // ============================================================================
 // Unified `WorkspaceWalk`
 // ============================================================================
@@ -374,6 +454,8 @@ pub(crate) struct WalkConfig<'a> {
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
     pub types: &'a [String],
+    /// Only `grep` has one. It does not apply to `roots`.
+    pub names: Option<&'a NameFilter>,
 }
 
 impl WalkConfig<'_> {
@@ -634,6 +716,12 @@ impl WorkspaceWalk {
         // Unix validates file descriptors, not directory snapshots. Do not
         // recanonicalize roots or allocate watcher bookkeeping on that path.
         let cache_trees = cfg!(windows) && cache_active && (cfg.standard_filters || cfg.no_ignore);
+        // A tree for the cache has to be complete. `--exclude-dir` is there to stay out of
+        // large directories, so it uses such a tree but does not build one.
+        let prunes = cfg.names.is_some_and(|names| !names.dirs.is_empty());
+        let admits_name = |e: &CachedFileEntry| {
+            cfg.names.is_none_or(|names| names.admits_entry(e.rel_path.rsplit('/'), e.is_dir))
+        };
         let visible = |e: &CachedFileEntry| {
             if files_only && !e.is_file {
                 return false;
@@ -641,7 +729,8 @@ impl WorkspaceWalk {
             if !Self::permits_entry(ctx, cfg.cwd, &e.abs_path, e.is_symlink) {
                 return false;
             }
-            matches_types(&e.ext_lower, cfg.types)
+            admits_name(e)
+                && matches_types(&e.ext_lower, cfg.types)
                 && ov.is_none_or(|rules| {
                     Self::override_allows(rules, &e.abs_path, e.is_dir)
                 })
@@ -649,19 +738,23 @@ impl WorkspaceWalk {
 
         let mut lead_guard: Option<TreeBuildGuard> = None;
         if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
-            let hot_tree = match cache.get_or_lead_tree(
-                &cfg.roots[0],
-                cfg.hidden,
-                cfg.no_ignore,
-                cfg.max_depth,
-                Some(&ctx.stats.abort_flag),
-            ) {
-                TreeLookup::Hit(tree) => Some(tree),
-                TreeLookup::Lead(guard) => {
-                    lead_guard = Some(guard);
-                    None
+            let hot_tree = if prunes {
+                cache.get_tree(&cfg.roots[0], cfg.hidden, cfg.no_ignore, cfg.max_depth)
+            } else {
+                match cache.get_or_lead_tree(
+                    &cfg.roots[0],
+                    cfg.hidden,
+                    cfg.no_ignore,
+                    cfg.max_depth,
+                    Some(&ctx.stats.abort_flag),
+                ) {
+                    TreeLookup::Hit(tree) => Some(tree),
+                    TreeLookup::Lead(guard) => {
+                        lead_guard = Some(guard);
+                        None
+                    }
+                    TreeLookup::Bypass => None,
                 }
-                TreeLookup::Bypass => None,
             };
             if let Some(tree) = hot_tree {
                 let entries = &tree.entries;
@@ -740,7 +833,8 @@ impl WorkspaceWalk {
                         skipped_total += tree.skipped_ignored;
                     }
                     for e in tree.entries.iter() {
-                        if seen.insert(e.abs_path.clone()) {
+                        // Another root may admit a file that a name rule excludes below this one.
+                        if admits_name(e) && seen.insert(e.abs_path.clone()) {
                             merged.push((e, idx));
                         }
                     }
@@ -763,18 +857,18 @@ impl WorkspaceWalk {
         }
 
         let permit = WalkPermit::acquire();
-        let apply_default_noise = cfg.apply_default_noise(cfg.roots);
-        let walk_ticket = if cache_trees && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+        let walk_ticket = if cache_trees && !prunes && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             WatchedWalk::begin(cache, &cfg.roots[0])
         } else {
             None
         };
+        let is_filtered = ov.is_some() || cfg.names.is_some();
         // Canonical-dedupe roots for cache bookkeeping. Callers usually pass
         // canonicalized dir roots already, but duplicates (A A) and junction
         // spellings (L -> A) can still arrive. The first spelling wins and
         // keeps walk/output semantics; the deduped list only drives watcher
         // tickets and post-walk bucketing below.
-        let (deduped_roots, roots_prefix_related) = if cache_trees && cfg.roots.len() > 1 && ov.is_none() {
+        let (deduped_roots, roots_prefix_related) = if cache_trees && cfg.roots.len() > 1 && !is_filtered {
             let mut seen_keys = HashSet::new();
             let mut roots_out = Vec::with_capacity(cfg.roots.len());
             let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
@@ -820,10 +914,12 @@ impl WorkspaceWalk {
         } else {
             Vec::new()
         };
+        // It depends on ignore files, which the tickets watch.
+        let apply_default_noise = cfg.apply_default_noise(cfg.roots);
         let record_tree_multi =
             !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
         // Cache the unfiltered tree when this walk owns the cold-cache build, including globbed walks.
-        let record_tree = walk_ticket.is_some() && (ov.is_none() || lead_guard.is_some());
+        let record_tree = walk_ticket.is_some() && (!is_filtered || lead_guard.is_some());
         let defer_override = lead_guard.is_some();
         let record_any_tree = record_tree || record_tree_multi;
         let collect_small_bytes = cache_small_bytes && record_any_tree;
@@ -922,15 +1018,22 @@ impl WorkspaceWalk {
                     return WalkState::Continue;
                 }
                 let path = e.path();
+                let ft = e.file_type();
+                let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
+                let admitted = e.depth() == 0
+                    || cfg.names.is_none_or(|names| {
+                        names.admits_entry(std::iter::once(e.file_name().to_string_lossy()), is_d)
+                    });
+                if !admitted && !record_any_tree {
+                    return if is_d { WalkState::Skip } else { WalkState::Continue };
+                }
                 if let Some(seen_set) = dedup_ref {
                     let owned = path.to_path_buf();
                     if !seen_set.lock().insert(owned) {
                         return WalkState::Continue;
                     }
                 }
-                let ft = e.file_type();
                 let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
-                let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                 let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
                 if record_any_tree && ((is_d && e.depth() > 0) || is_l || (check_multi && is_f)) {
                     let is_reparse = is_l
@@ -995,7 +1098,7 @@ impl WorkspaceWalk {
                         is_symlink: is_l,
                     });
                 }
-                if files_only && !is_f {
+                if !admitted || (files_only && !is_f) {
                     return WalkState::Continue;
                 }
                 if !matches_types(ext_lower, cfg.types) {
@@ -1223,13 +1326,19 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
-// The two dialects share long options. -I changes meaning, -r is grep-only,
-// and -E selects an encoding in rg but extended regular expressions in grep.
-const fn search_flags(is_rg: bool) -> [FlagSpec; 39] {
+// The two dialects share most long options. -I changes meaning, -r and the
+// options for file names are grep-only, and -E selects an encoding in rg but
+// extended regular expressions in grep.
+const fn search_flags(is_rg: bool) -> [FlagSpec; 42] {
     let (recursive, extended, encoding) = if is_rg {
         (None, None, Some('E'))
     } else {
         (Some('r'), Some('E'), None)
+    };
+    let (include, exclude, exclude_dir) = if is_rg {
+        (None, None, None)
+    } else {
+        (Some("include"), Some("exclude"), Some("exclude-dir"))
     };
     [
         FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
@@ -1271,6 +1380,9 @@ const fn search_flags(is_rg: bool) -> [FlagSpec; 39] {
         FlagSpec::str("regexp", Some('e'), Some("regexp")),
         FlagSpec::str("encoding", encoding, Some("encoding")),
         FlagSpec::flag("no_messages", None, Some("no-messages")),
+        FlagSpec::str("include", None, include),
+        FlagSpec::str("exclude", None, exclude),
+        FlagSpec::str("exclude_dir", None, exclude_dir),
     ]
 }
 
@@ -1348,6 +1460,10 @@ impl MatchOutput {
 
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
+    /// Finds the spans of `grep -o` in a line that ends in CRLF, where GNU lets `.` match the CR.
+    cr_matcher: Option<&'a grep_regex::RegexMatcher>,
+    /// Lines keep the CR of their CRLF.
+    keep_cr: bool,
     prefix_name: Option<&'a str>,
     heading: bool,
     header_written: bool,
@@ -1452,6 +1568,17 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
+impl SearchSink<'_> {
+    /// A line as it is printed, without its line end.
+    fn printed<'b>(&self, line: &'b [u8]) -> &'b [u8] {
+        if self.keep_cr {
+            line.strip_suffix(b"\n").unwrap_or(line)
+        } else {
+            trim_crlf_bytes(line)
+        }
+    }
+}
+
 impl Sink for SearchSink<'_> {
     type Error = io::Error;
 
@@ -1473,10 +1600,14 @@ impl Sink for SearchSink<'_> {
         if self.count_only {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(mat.bytes());
+        let line_bytes = self.printed(mat.bytes());
         let lnum = mat.line_number().unwrap_or(0);
         if self.match_output != MatchOutput::Lines && !self.invert_match {
-            let matcher = self.matcher;
+            // Our `$` also matches before the CR, and GNU's does not. Then only `matcher` finds it.
+            let (matcher, line_bytes) = self
+                .cr_matcher
+                .filter(|matcher| line_bytes.ends_with(b"\r") && matcher.is_match(line_bytes).unwrap_or(false))
+                .map_or_else(|| (self.matcher, trim_crlf_bytes(line_bytes)), |matcher| (matcher, line_bytes));
             let prefix_name = self.prefix_name;
             let heading = self.heading;
             let mut header_written = self.header_written;
@@ -1541,7 +1672,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
+        let line_bytes = self.printed(ctx.bytes());
         let text = String::from_utf8_lossy(line_bytes);
         let text = limit_search_columns(&text, self.max_columns);
         let lnum = ctx.line_number().unwrap_or(0);
@@ -1793,6 +1924,8 @@ fn search_one_file(
     is_explicit: bool,
     watched: bool,
     matcher: &grep_regex::RegexMatcher,
+    cr_matcher: Option<&grep_regex::RegexMatcher>,
+    keep_cr: bool,
     active_searcher: &mut grep_searcher::Searcher,
     utf16_searcher: Option<&mut grep_searcher::Searcher>,
     invert_match: bool,
@@ -1815,6 +1948,8 @@ fn search_one_file(
     let prefix_opt = if show_prefix { Some(display) } else { None };
     let mut sink = SearchSink {
         matcher,
+        cr_matcher,
+        keep_cr,
         prefix_name: prefix_opt,
         heading,
         header_written: false,
@@ -2265,6 +2400,7 @@ pub(super) fn run_search_sync(
         .into_iter()
         .map(str::to_string)
         .collect();
+    let names = NameFilter::from_args(&parsed).map_err(|e| (2, format!("{cmd_name}: {e}")))?;
     let positional = parsed.into_positionals();
 
     let mut pos_iter = positional.into_iter();
@@ -2295,9 +2431,14 @@ pub(super) fn run_search_sync(
             .iter()
             .filter(|p| !is_null_device(p))
             .map(|p| {
-                ctx.resolve_path(cwd, p, PathAccess::Read)
-                    .map_err(|m| (path_error_code, m))
+                let path = ctx.resolve_path(cwd, p, PathAccess::Read).map_err(|m| (path_error_code, m))?;
+                // One that does not exist gets its error message in any case.
+                let admitted = names.as_ref().is_none_or(|names| {
+                    fs::metadata(&path).map_or(true, |meta| names.admits_operand(p, meta.is_dir()))
+                });
+                Ok(admitted.then_some(path))
             })
+            .filter_map(Result::transpose)
             .collect::<Result<Vec<_>, _>>()?
     }
     .into_iter()
@@ -2314,6 +2455,7 @@ pub(super) fn run_search_sync(
             max_depth,
             globs: &globs,
             types: &types,
+            names: names.as_ref(),
         };
         return run_rg_files(&walk_cfg, ctx);
     }
@@ -2363,6 +2505,7 @@ pub(super) fn run_search_sync(
             max_depth,
             &globs,
             &types,
+            names.as_ref(),
             use_stdin,
             stdin,
             ctx,
@@ -2378,9 +2521,16 @@ pub(super) fn run_search_sync(
     if word_regexp {
         builder.word(true);
     }
-    let matcher = builder
-        .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+    let build = |builder: &RegexMatcherBuilder| {
+        builder
+            .build_many(matcher_patterns)
+            .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))
+    };
+    let matcher = build(&builder)?;
+    let has_spans = match_output != MatchOutput::Lines && !invert_match;
+    let cr_matcher = (!is_rg && has_spans)
+        .then(|| build(builder.crlf(false)))
+        .transpose()?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -2419,6 +2569,8 @@ pub(super) fn run_search_sync(
         let mut sink = PipedSink {
             lines: SearchSink {
                 matcher: &matcher,
+                cr_matcher: cr_matcher.as_ref(),
+                keep_cr: !is_rg,
                 prefix_name: None,
                 heading: false,
                 header_written: false,
@@ -2505,6 +2657,7 @@ pub(super) fn run_search_sync(
         max_depth,
         globs: &globs,
         types: &types,
+        names: names.as_ref(),
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &globs).map_err(|e| (2, e))?;
@@ -2598,6 +2751,8 @@ pub(super) fn run_search_sync(
                     && (cfg!(windows)
                         || (!is_explicit && explicit_grep_enc.is_none() && fallback_enc.is_none())),
                 &matcher,
+                cr_matcher.as_ref(),
+                !is_rg,
                 active_searcher,
                 ws.utf16_searcher.as_mut(),
                 invert_match,
@@ -2663,7 +2818,8 @@ pub(super) fn run_search_sync(
 
     let mut collected = results.into_inner();
     if show_zero && roots.len() < path_args.len() {
-        for name in path_args.iter().filter(|name| is_null_device(name)) {
+        let admitted = |name: &str| names.as_ref().is_none_or(|names| names.admits_operand(name, false));
+        for name in path_args.iter().filter(|name| is_null_device(name) && admitted(name)) {
             collected.push((name.clone(), format_count_line(name, 0, show_prefix)));
         }
     }
@@ -2697,6 +2853,7 @@ fn run_rg_counts(
     max_depth: Option<usize>,
     globs: &[String],
     types: &[String],
+    names: Option<&NameFilter>,
     has_stdin: bool,
     stdin: Option<&mut dyn Read>,
     ctx: &ExecCtx,
@@ -2792,6 +2949,7 @@ fn run_rg_counts(
             max_depth,
             globs,
             types,
+            names,
         };
         let ov_base = WorkspaceWalk::override_base(roots, cwd);
         let ov = WorkspaceWalk::compile_overrides(ov_base, globs).map_err(|e| (2, e))?;
@@ -3137,6 +3295,7 @@ pub(super) fn run_fd_sync(
         max_depth,
         globs: &excludes,
         types: &[],
+        names: None,
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
