@@ -826,6 +826,10 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     if !meta.matches_body(url, &body) {
         return CacheLookup::Miss;
     }
+    // Stored before Markdown files were told from other plain text. A 304 would keep it so.
+    if meta.kind == "text" && [url, &meta.final_url].iter().any(|u| is_markdown_file(u, &body)) {
+        return CacheLookup::Miss;
+    }
 
     // A failed publication can leave a valid but older disk response. Never
     // borrow its validator: a 304 would also return its body to the caller.
@@ -2321,7 +2325,7 @@ async fn fetch_url_internal(
             };
         }
 
-        let kind = passthrough_kind(&mime, opts.raw);
+        let kind = passthrough_kind(&mime, opts.raw, [&opts.url, &final_url_str], &raw_text);
         let is_md = !opts.raw && kind == "md";
         let mut text = if is_md {
             canonicalize_md_links(&raw_text, &cur_url)
@@ -2487,7 +2491,24 @@ fn looks_like_html(text: &str) -> bool {
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
 }
 
-fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
+/// Raw file hosts serve Markdown as `text/plain`. Go by the file name: a `# ` line in
+/// other text is as likely a comment. An `llms.txt` must also start with its title.
+fn is_markdown_file(url: &str, body: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let name = url.path().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((stem, "md" | "markdown" | "mdown" | "mkd" | "mdx")) => !stem.is_empty(),
+        Some((stem, "txt")) => {
+            (stem == "llms" || stem.starts_with("llms-"))
+                && body.trim_start_matches('\u{FEFF}').trim_start().starts_with("# ")
+        }
+        _ => false,
+    }
+}
+
+fn passthrough_kind(mime: &str, raw: bool, urls: [&str; 2], body: &str) -> &'static str {
     if raw {
         return "raw";
     }
@@ -2497,6 +2518,8 @@ fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
         "json"
     } else if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
         "xml"
+    } else if urls.iter().any(|url| is_markdown_file(url, body)) {
+        "md"
     } else {
         "text"
     }
@@ -3427,7 +3450,7 @@ fn format_fetched_body_checked_extras<'a>(
                 return Err((1, format!("fetch: section '{sec}' not found")));
             }
         } else {
-            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown)".to_string()));
+            return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown); use --find, --query or --lines".to_string()));
         }
     }
     if let Some(ref q) = opts.query {
@@ -4835,6 +4858,97 @@ mod tests {
         let kept = strip_doc_links_for_display(&canonical, Some(&base), false, true);
         assert!(kept.contains("https://doc.rust-lang.org/std/vec/struct.Vec.html"));
         assert!(kept.contains("play.rust-lang.org"));
+    }
+
+    #[tokio::test]
+    async fn markdown_files_served_as_plain_text_have_sections() {
+        let readme = "# Tool\n\nSee [guide](docs/guide.md).\n\n## Install\n\nRun it.\n\n## Usage\n\nCall it.\n";
+        let script = "# Install\nimport os\n\n# See [guide](docs/guide.md)\nprint(os.name)\n";
+        let log = "# run 1\nstep ok\n## Install\nstep ok\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let body = match path.split('?').next().unwrap_or(path) {
+                    "/README.md" | "/llms.txt" => readme,
+                    "/build.log" | "/notes.txt" => log,
+                    _ => script,
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let get = |path: &str, section: Option<&str>| {
+            fetch_url(FetchOptions {
+                url: format!("{base}{path}"),
+                raw: false,
+                fresh: false,
+                keep_links: false,
+                max_chars: None,
+                lines: None,
+                find: None,
+                section: section.map(str::to_owned),
+                query: None,
+                timeout_ms: Some(5_000),
+                out_file: None,
+            })
+        };
+
+        for path in ["/README.md?ref=main", "/llms.txt"] {
+            // Fresh, then from the cache.
+            for _ in 0..2 {
+                let res = get(path, Some("Install")).await;
+                assert_eq!((res.exit_code, res.stdout.as_str()), (0, "## Install\n\nRun it.\n"), "{path}: {}", res.stderr);
+            }
+            assert_eq!(get(path, None).await.source_ref.unwrap().kind, "md");
+        }
+        for (path, body) in [("/setup.py", script), ("/setup.sh", script), ("/build.log", log), ("/notes.txt", log)] {
+            let res = get(path, Some("Install")).await;
+            assert_eq!(res.exit_code, 1, "{path}: {}", res.stdout);
+            assert!(res.stderr.contains("requires Markdown"), "{path}: {}", res.stderr);
+            let all = get(path, None).await;
+            assert_eq!((all.stdout.as_str(), all.source_ref.unwrap().kind.as_str()), (body, "text"), "{path}");
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn markdown_files_cached_as_text_are_fetched_again() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_oldkind_{}", std::process::id()));
+        let rt = test_cache(tmp.clone());
+        for (url, final_url, kept) in [
+            ("https://cache.test/README.md", "https://cache.test/README.md", false),
+            ("https://cache.test/readme", "https://cache.test/README.md", false),
+            ("https://cache.test/a.py", "https://cache.test/a.py", true),
+        ] {
+            write_cache(
+                &rt, url, final_url, false, 200, 1, "text", Some("v1".into()), None, false,
+                Arc::new("# A\n".into()),
+            );
+            rt.mem_cache.lock().clear();
+            assert_eq!(matches!(read_cache_status(&rt, url, false), CacheLookup::Fresh(_)), kept, "{url}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn only_file_names_mark_plain_text_as_markdown() {
+        let title = "\u{FEFF}\n# Docs\n";
+        for url in ["https://h/a/README.md", "https://h/x.MARKDOWN?raw=1#top", "https://h/llms.txt", "https://h/llms-full.txt"] {
+            assert!(is_markdown_file(url, title), "{url}");
+        }
+        for url in ["https://example.md", "https://example.md/", "https://h/.md", "https://h/robots.txt", "https://h/a.py", "https://h/README"] {
+            assert!(!is_markdown_file(url, title), "{url}");
+        }
+        assert!(!is_markdown_file("https://h/llms.txt", "User-agent: *\n# Docs\n"));
     }
 
     #[tokio::test]

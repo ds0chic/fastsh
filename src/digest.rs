@@ -3152,6 +3152,9 @@ fn smart_digest_with_policy_and_structure(
     let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
     let (sample_range, sample_sec) =
         pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
+    // `fetch` refuses `--section` for anything else, whatever the text looks like.
+    let has_sections = kind_hint == Some("md");
+    let sample_sec = sample_sec.filter(|_| has_sections);
     let jump = format_jump_line(
         jump_hint,
         budget_bytes,
@@ -3281,6 +3284,7 @@ fn smart_digest_with_policy_and_structure(
             let lead_end_line = lead.lines().count().max(1);
             let (z1_range, z1_sec) =
                 pick_jump_target(chunks, map_start_idx, lead_end_line, total_lines, line_offset);
+            let z1_sec = z1_sec.filter(|_| has_sections);
             let z1_jump = format_jump_line(jump_hint, budget_bytes, z1_range, z1_sec, false);
 
             let map_budget = budget_bytes.saturating_sub(lead.len() + z1_jump.len() + 48);
