@@ -2974,18 +2974,11 @@ fn compact_landmarks(chunks: &[Chunk], kind: DocKind, line_offset: usize, max_by
 
 fn pick_jump_target(
     chunks: &[Chunk],
-    start_idx: usize,
     lead_end_line: usize,
     total_lines: usize,
     line_offset: usize,
 ) -> (Option<(usize, usize)>, Option<&str>) {
-    let search_from = if start_idx > 0 {
-        start_idx
-    } else if chunks.len() > 1 {
-        1
-    } else {
-        0
-    };
+    let search_from = usize::from(chunks.len() > 1);
     let subtree_end = |idx: usize| -> usize {
         let lvl = chunks[idx].level;
         for next in &chunks[idx + 1..] {
@@ -3004,6 +2997,7 @@ fn pick_jump_target(
                 && !c.is_boilerplate
                 && c.level > 0
                 && c.start_line > 1
+                && subtree_end(*idx) > lead_end_line
                 && subtree_end(*idx).saturating_sub(c.start_line) >= 3
         })
         .or_else(|| {
@@ -3011,7 +3005,13 @@ fn pick_jump_target(
                 .iter()
                 .enumerate()
                 .skip(search_from)
-                .find(|(_, c)| !c.heading.is_empty() && !c.is_boilerplate && c.level > 0 && c.start_line > 1)
+                .find(|(idx, c)| {
+                    !c.heading.is_empty()
+                        && !c.is_boilerplate
+                        && c.level > 0
+                        && c.start_line > 1
+                        && subtree_end(*idx) > lead_end_line
+                })
         });
 
     if let Some((idx, c)) = picked {
@@ -3027,6 +3027,13 @@ fn pick_jump_target(
     let start = (lead_end_line + 1).min(total_lines).max(1);
     let end = (start + 79).min(total_lines);
     (Some((start + line_offset, end + line_offset)), None)
+}
+
+/// Where in `text` its start `lead` ends, without a fence closed only in `lead`.
+fn lead_end(text: &str, lead: &str) -> usize {
+    let start = text.len() - text.trim_start().len();
+    let same = text[start..].bytes().zip(lead.bytes()).take_while(|(a, b)| a == b).count();
+    output::floor_char_boundary(text, start + same)
 }
 
 /// Content-aware budget-adaptive digest (Zoom 0..3) strictly bounded by `budget_bytes`.
@@ -3151,7 +3158,7 @@ fn smart_digest_with_policy_and_structure(
 
     let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
     let (sample_range, sample_sec) =
-        pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
+        pick_jump_target(chunks, approx_lead_end, total_lines, line_offset);
     // `fetch` refuses `--section` for anything else, whatever the text looks like.
     let has_sections = kind_hint == Some("md");
     let sample_sec = sample_sec.filter(|_| has_sections);
@@ -3272,18 +3279,26 @@ fn smart_digest_with_policy_and_structure(
             log_policy,
         ),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
-            let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
-            let mut lead_source_end = text.len();
-            let mut map_start_idx = 0usize;
-            if let Some(second) = chunks.get(1) {
-                lead_source_end = second.byte_start;
-                map_start_idx = 1;
-            }
-            let lead_raw = text[..lead_source_end].trim();
-            let lead = truncate_utf8_fence_safe(lead_raw, lead_budget);
-            let lead_end_line = lead.lines().count().max(1);
+            // The lead gets what the map leaves, from a third to 70 % of the budget.
+            let min_lead = ((budget_bytes * 36) / 100).min(5_500);
+            let boilerplate = chunks.iter().skip(1).find(|c| c.is_boilerplate);
+            let body = text[..boilerplate.map_or(text.len(), |c| c.byte_start)].trim_start();
+            let first_unshown = |lead: &str| {
+                let end = lead_end(text, lead);
+                let cut = |c: &Chunk| {
+                    c.byte_end > end && !text[end.max(c.byte_start)..c.byte_end].trim().is_empty()
+                };
+                (end, chunks.iter().position(cut).unwrap_or(chunks.len()))
+            };
+            let max_map = budget_bytes.saturating_sub(min_lead + jump.len() + 48);
+            let (_, from) = first_unshown(&truncate_utf8_fence_safe(body, min_lead));
+            let map_len = format_gist_map(chunks, from, kind, line_offset, max_map).0.len();
+            let lead_budget = (min_lead + max_map.saturating_sub(map_len)).min(budget_bytes * 70 / 100);
+            let lead = truncate_utf8_fence_safe(body, lead_budget);
+            let (lead_source_end, map_start_idx) = first_unshown(&lead);
+            let lead_end_line = text[..lead_source_end].lines().count().max(1);
             let (z1_range, z1_sec) =
-                pick_jump_target(chunks, map_start_idx, lead_end_line, total_lines, line_offset);
+                pick_jump_target(chunks, lead_end_line, total_lines, line_offset);
             let z1_sec = z1_sec.filter(|_| has_sections);
             let z1_jump = format_jump_line(jump_hint, budget_bytes, z1_range, z1_sec, false);
 
@@ -3970,5 +3985,47 @@ mod tests {
             out.contains("Target Section") && out.contains("needle_alpha_token"),
             "sparse BM25 missed target chunk: {out}"
         );
+    }
+
+    fn web_hint() -> JumpHint {
+        JumpHint::Web { url: "https://h/README.md".into(), compact_only: false }
+    }
+
+    #[test]
+    fn long_readme_digest_uses_its_budget_and_maps_only_the_rest() {
+        let mut doc = String::from("\n# Tool\n\n![badge](b.svg)\n\n## Overview\n\nWhat it does.\n\n```sh\ntool --first-step\n```\n\n");
+        for i in 0..40 {
+            doc.push_str(&format!("## Topic {i}\n\n{}\n\n", format!("Line about topic {i}.\n").repeat(30)));
+        }
+        for budget in [2_400, 8_800, 16_384] {
+            let out = smart_digest(&doc, budget, Some("md"), 0, &web_hint());
+            assert!(out.len() <= budget && out.len() > budget / 2, "{} of {budget}", out.len());
+            assert!(out.contains("tool --first-step"), "{out}");
+            let (lead, map) = out.split_once("--- map (").unwrap();
+            // The map starts with the section that the lead cuts.
+            let cut = (0..40).rev().find(|i| lead.contains(&format!("## Topic {i}\n"))).unwrap();
+            assert!(map.lines().nth(1).unwrap().contains(&format!("## Topic {cut} ")), "{out}");
+            assert!(map.contains("## Topic 39"), "{out}");
+            let start = doc.lines().position(|l| l == format!("## Topic {cut}")).unwrap() + 1;
+            assert!(map.contains(&format!("--lines {start}-")), "{out}");
+        }
+
+        // A map that needs the room keeps it.
+        let mut api = String::from("# Api\n\nIntro.\n\n");
+        for i in 0..60 {
+            api.push_str(&format!("## {i}th call\n\n{}\n\n", "word ".repeat(120)));
+        }
+        let out = smart_digest(&api, 8_800, Some("md"), 0, &web_hint());
+        assert!((0..60).all(|i| out.contains(&format!("## {i}th call"))), "{out}");
+    }
+
+    #[test]
+    fn only_markdown_pages_are_offered_sections() {
+        let doc = format!("# One\n\n{0}\n## Two\n\n{0}", "Plain words here.\n".repeat(200));
+        for budget in [250, 1_000, 2_400] {
+            let jump = |kind| smart_digest(&doc, budget, Some(kind), 0, &web_hint());
+            assert!(jump("md").contains("--section \"Two\""), "{}", jump("md"));
+            assert!(!jump("text").contains("--section"), "{}", jump("text"));
+        }
     }
 }
