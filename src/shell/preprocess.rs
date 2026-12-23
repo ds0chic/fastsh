@@ -685,7 +685,7 @@ pub(super) const PARSER_ESCAPES: [char; 16] =
 /// - before `*`, `?`, `[`, `{`, `!` or `#` when no file name precedes it: at the start
 ///   of a word or option value, or after `/`. So `\*.rs`, `--include=\*.rs` and `\{\}`
 ///   are escapes, while `src\*.rs` is a glob in `src`.
-/// - in the rest of a word that began with such an escape (`\*foo\*`)
+/// - in the rest of a word after such an escape (`\*foo\*`, `app/\[id\]/page.tsx`)
 /// - in `\\` before an expansion or a double quote (`dir\\$name`)
 pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     if rest.starts_with(PARSER_ESCAPES) {
@@ -697,6 +697,7 @@ pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     const SPECIAL: [char; 6] = ['*', '?', '[', '{', '!', '#'];
     let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
     value.strip_prefix('\\').is_some_and(|text| text.starts_with(SPECIAL))
+        || value.match_indices("/\\").any(|(at, sep)| value[at + sep.len()..].starts_with(SPECIAL))
         || (rest.starts_with(SPECIAL) && (value.is_empty() || value.ends_with('/')))
         || rest.strip_prefix('\\').is_some_and(|text| text.starts_with(['$', '`', '"']))
 }
@@ -5210,12 +5211,14 @@ mod tests {
             ("", "*.rs"), ("", "?"), ("", "[ab]"), ("--include=", "*.rs"), ("dir=x/", "*"), ("./", "*.rs"),
             ("", "!target"), ("", "#x"), ("", r"{\}"), (r"\{", "}"),
             (r"\*foo", "*"), (r"\*", ".rs"), (r"--glob=\*", ".rs"), ("dir", r"\$name"), ("dir", r"\`pwd`"), ("dir", r#"\"a b""#),
+            (r"app/\[slug", "]/page.tsx"), (r"a/\*", "*/b"), (r"app/\(g\)/\[id", "]/p"),
         ] {
             assert!(drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
         }
         for (word, rest) in [
             ("src", "*.rs"), (r"src\sub", "*.rs"), ("*", "*.rs"), ("src", "[id]"), ("--include=src", "*.rs"), ("C:", "*"),
             ("..", "*"), (r#""$dir""#, "*.rs"), ("src", "main.rs"), ("src", "{a,b}.rs"), ("", "Users"), ("", r"\server\share"), ("a", r"\b"),
+            (r"src\[id", "]"), (r"a/src\*", ".rs"),
         ] {
             assert!(!drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
         }
