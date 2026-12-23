@@ -22,7 +22,8 @@ fn keyword_at(input: &str, keyword: &str) -> bool {
 }
 
 /// Unquoted top-level commands and pipeline stages, borrowed from the input.
-/// No argument lists are built for stages the caller skips.
+/// No argument lists are built for stages the caller skips. Pass the input through
+/// `shell::without_here_texts` first: the lines of a heredoc would count as commands.
 pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
     // Bare shell groups span stages. Parentheses attached to a word, such
     // as $(...) substitutions, remain opaque within a single argument.
@@ -165,7 +166,7 @@ fn sole_pipeline_end(cmd: &str) -> Option<&str> {
 /// Whether exit code 1 of `cmd` can mean "nothing found", "files differ" or "test is false"
 /// instead of an error. These commands report errors with a higher code or on stderr.
 pub(crate) fn exit_one_is_an_answer(cmd: &str) -> bool {
-    sole_pipeline_end(cmd)
+    sole_pipeline_end(&crate::shell::without_here_texts(cmd))
         .and_then(head)
         .is_some_and(|h| matches!(h.verb.as_str(), "rg" | "grep" | "diff" | "test"))
 }
@@ -396,6 +397,9 @@ mod tests {
             stages("echo a\\|b &>log || rg a#b >|out\n# skip ; x\ncat f").collect::<Vec<_>>(),
             ["echo a\\|b &>log", "rg a#b >|out", "cat f"]
         );
+        let cmd = "git commit -m \"$(cat <<'EOF'\nfix: a \"b\nls\nEOF\n)\" && cat <<A >f\nrm x\nA\nwc f";
+        let heads: Vec<_> = stages(&crate::shell::without_here_texts(cmd)).filter_map(head).map(|h| h.verb).collect();
+        assert_eq!(heads, ["git", "cat", "wc"]);
     }
 
     #[test]
@@ -406,6 +410,8 @@ mod tests {
             "cat f | grep x", "cat f |& grep x", "git log |\n  grep x", "grep x f 2>&1 | grep y",
             "diff <(sort a) <(sort b)", "grep x $(cat list; echo f) 2>/dev/null",
             "# find it; now\n\nrg x src # done && dusted\n",
+            "grep x <<EOF\necho; ls\nEOF", "cat <<'A' |\nit's\nA\n  grep x\n", "grep x - <<< 'a; b'",
+            "grep x \\\n  f", "grep -f <(cat <<-EOF\n\tx; y\n\tEOF\n) f",
         ] {
             assert!(exit_one_is_an_answer(cmd), "{cmd}");
         }
@@ -415,7 +421,8 @@ mod tests {
             "false\ngrep x f", "cd d && rg x", "set -o pipefail; false | grep x f", "sleep 1 & grep x f",
             "grep x f &", "! grep x f", "! cat f | grep x", "(grep x f)", "(false; grep x f)",
             "{ grep x f; }", "if false; then :; else grep x f; fi", "case a in a) grep x f;; esac",
-            "for f in a; do grep x $f; done",
+            "for f in a; do grep x $f; done", "grep x <<EOF\na\nEOF\necho", "cat <<EOF\ngrep x f\nEOF",
+            "grep x <<EOF; true\na\nEOF",
         ] {
             assert!(!exit_one_is_an_answer(cmd), "{cmd}");
         }

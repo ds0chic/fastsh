@@ -37,6 +37,7 @@ pub(crate) use fs_ops::{
 };
 #[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
+pub(crate) use heredoc::without_here_texts;
 pub(crate) use text_ops::{ere_to_rust, regex_names_cr, RegexClassState};
 
 /// Line-writing helper for generic `std::io::Write` sinks used by the

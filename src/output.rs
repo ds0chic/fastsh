@@ -1242,7 +1242,8 @@ fn first_subcommand_skipping<'a>(
 pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     use crate::command_analysis::{head, stages};
     // A group can end in bare redirects or closing keywords, not a command.
-    let Some(command) = stages(cmd).filter_map(head).last() else {
+    let cmd = crate::shell::without_here_texts(cmd);
+    let Some(command) = stages(&cmd).filter_map(head).last() else {
         return OutputCodec::Auto;
     };
     let verb = command.verb;

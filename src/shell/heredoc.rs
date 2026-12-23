@@ -190,6 +190,12 @@ fn lift_list(
     let mut parens = 0usize;
     let mut pending: Vec<(HereDelimiter, usize)> = Vec::new();
     let mut word_start = None;
+/// `cmd` without its here texts, to look at but not to run. A command that would not
+/// parse comes back as it is.
+pub(crate) fn without_here_texts(cmd: &str) -> Cow<'_, str> {
+    lift_heredocs(cmd, &RewriteTable::default()).unwrap_or(Cow::Borrowed(cmd))
+}
+
     while i < bytes.len() {
         let word = word_start;
         word_start = (!is_shell_op_byte(bytes[i])).then(|| word.unwrap_or(i));
