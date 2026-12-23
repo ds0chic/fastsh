@@ -54,6 +54,7 @@ use super::fs_ops::{
 };
 #[cfg(unix)]
 use super::fs_ops::reader_gone;
+use super::heredoc::{here_word, lift_heredocs, HerePart};
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
@@ -2799,6 +2800,49 @@ impl ShellCommand for SetVarCommand {
     }
 }
 
+/// Expands a here text. As with a program that bash starts, `${x:=v}` in the
+/// text does not outlive the command.
+async fn eval_here_text(
+    parts: Vec<HerePart>,
+    state: &mut ShellState,
+    stdin: &ShellPipeReader,
+    stderr: &ShellPipeWriter,
+    table: &RewriteTable,
+    root: Option<&Path>,
+) -> Result<String, String> {
+    let mut changes = Vec::new();
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            HerePart::Text(text) => out.push_str(&text),
+            HerePart::Var(name) => {
+                if let Some(val) = state.get_var(&canon_var_name(&name)) {
+                    out.push_str(&val.to_string_lossy());
+                }
+            }
+            HerePart::Home => {
+                let home = dirs_home_for_state(state)
+                    .ok_or_else(|| "failed resolving home directory for tilde expansion".to_string())?;
+                out.push_str(&home.to_string_lossy());
+            }
+            HerePart::Param { body, quoted } => {
+                let val = eval_param_body(
+                    &body, quoted, state, &mut changes, stdin.clone(), stderr.clone(), table, root, 0,
+                )
+                .await?;
+                out.push_str(&val.to_string_lossy());
+            }
+            HerePart::Command(snippet) => out.push_str(
+                &eval_param_sub_snippet(
+                    snippet, state, &mut changes, stdin.clone(), stderr.clone(), table, root, 0,
+                )
+                .await?,
+            ),
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_redirect_specs_async(
     specs: Vec<MultiRedirSpec>,
@@ -2831,6 +2875,28 @@ async fn apply_redirect_specs_async(
                 let word = spec
                     .target
                     .ok_or_else(|| "redirect path was empty".to_string())?;
+                if let Some(idx) = here_word(&word) {
+                    let Some(RewriteEntry::Here(parts)) = table.get(idx) else {
+                        return Err("internal here text missing".to_string());
+                    };
+                    let text = eval_here_text(
+                        parts,
+                        eval_state,
+                        orig_stdin,
+                        orig_stderr,
+                        table,
+                        ctx.root.as_deref(),
+                    )
+                    .await?;
+                    let (reader, mut writer) = pipe();
+                    // Not awaited: the write ends when the text is through or
+                    // when the command that reads it is gone.
+                    tokio::task::spawn_blocking(move || {
+                        let _ = writer.write_all(text.as_bytes());
+                    });
+                    *run_stdin = reader;
+                    continue;
+                }
                 let targets = eval_word_parts_bash(
                     word.into_parts(),
                     false,
@@ -2956,7 +3022,6 @@ async fn dispatch_evaluated_command(
     ctx: ExecCtx,
     deadline: Option<Instant>,
     mut changes: Vec<EnvChange>,
-    allow_multiredir: bool,
 ) -> ExecuteResult {
     if sub_ctx.args.is_empty() {
         return ExecuteResult::Continue(0, changes, Vec::new());
@@ -2981,8 +3046,8 @@ async fn dispatch_evaluated_command(
             | PARAM_EXEC_INTERNAL
             | FG_DONE_INTERNAL
             | SUBSHELL_DONE_INTERNAL
-    ) || (cmd_str == MULTI_REDIR_INTERNAL && !allow_multiredir)
-    {
+            | MULTI_REDIR_INTERNAL
+    ) {
         return async_err_continue(
             sub_ctx.stdout,
             sub_ctx.stderr,
@@ -3181,7 +3246,7 @@ impl ShellCommand for WordExecCommand {
             )
             .boxed_local();
         }
-        let Some(RewriteEntry::ExecCmd { command, redirect }) = entry else {
+        let Some(RewriteEntry::ExecCmd { mut command, redirect }) = entry else {
             return async move {
                 async_err_continue(
                     context.stdout,
@@ -3194,12 +3259,16 @@ impl ShellCommand for WordExecCommand {
             }
             .boxed_local();
         };
-        let allow_multiredir = command
-            .args
-            .first()
-            .and_then(literal_word_text)
-            .as_deref()
-            == Some(MULTI_REDIR_INTERNAL);
+        // Open several redirects here too, so that they do not see the variables
+        // in front of the command.
+        let mut multi_specs = None;
+        if command.args.first().and_then(literal_word_text).as_deref() == Some(MULTI_REDIR_INTERNAL) {
+            let idx = command.args.get(1).and_then(literal_word_text).and_then(|s| s.parse().ok());
+            if let Some(RewriteEntry::MultiRedir(specs)) = idx.and_then(|idx| self.table.get(idx)) {
+                command.args.drain(..2);
+                multi_specs = Some(specs);
+            }
+        }
         let ctx = self.ctx.clone();
         let deadline = self.deadline;
         let table = self.table.clone();
@@ -3207,11 +3276,9 @@ impl ShellCommand for WordExecCommand {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
             let mut evaluated_args = Vec::new();
-            let command_start = if allow_multiredir { 2 } else { 0 };
             for w in command.args {
-                let prefix = evaluated_args.get(command_start..).unwrap_or_default();
-                let url_operand = ctx.root.is_some() && is_fetch_url_operand(prefix, &w);
-                let assignment = is_export_assignment(prefix, &w);
+                let url_operand = ctx.root.is_some() && is_fetch_url_operand(&evaluated_args, &w);
+                let assignment = is_export_assignment(&evaluated_args, &w);
                 match eval_word_parts_bash(
                     w.into_parts(),
                     assignment,
@@ -3239,17 +3306,15 @@ impl ShellCommand for WordExecCommand {
             let mut run_stdout = context.stdout.clone();
             let mut run_stderr = context.stderr.clone();
 
-            if let Some(redir) = redirect {
-                let spec_opt = match single_redirect_to_spec(redir) {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
-                            .await;
-                    }
-                };
-                if let Some(spec) = spec_opt {
-                    if let Err(msg) = apply_redirect_specs_async(
-                        vec![spec],
+            let specs = match (multi_specs, redirect) {
+                (Some(specs), _) => Ok(specs),
+                (None, Some(redir)) => single_redirect_to_spec(redir).map(|s| s.into_iter().collect()),
+                (None, None) => Ok(Vec::new()),
+            };
+            let applied = match specs {
+                Ok(specs) => {
+                    apply_redirect_specs_async(
+                        specs,
                         &mut eval_state,
                         &mut changes,
                         &context.stdin,
@@ -3262,11 +3327,11 @@ impl ShellCommand for WordExecCommand {
                         &table,
                     )
                     .await
-                    {
-                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
-                            .await;
-                    }
                 }
+                Err(msg) => Err(msg),
+            };
+            if let Err(msg) = applied {
+                return async_err_continue(context.stdout, context.stderr, msg, 1, changes).await;
             }
 
             let mut cmd_state = eval_state.clone();
@@ -3308,7 +3373,6 @@ impl ShellCommand for WordExecCommand {
                 ctx,
                 deadline,
                 changes,
-                allow_multiredir,
             )
             .await
         })
@@ -3384,7 +3448,6 @@ impl ShellCommand for MultiRedirExecCommand {
                 ctx,
                 deadline,
                 changes,
-                false,
             )
             .await
         })
@@ -5787,11 +5850,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let heredoc_cmd = super::preprocess::lower_quoted_heredocs(cmd);
-    super::preprocess::check_remaining_heredocs(&heredoc_cmd).map_err(anyhow::Error::msg)?;
-    let here_str_cmd = super::preprocess::lower_here_strings(&heredoc_cmd);
-    let normalized_cmd = preprocess_command(&here_str_cmd);
     let mut rewrite_table = RewriteTable::default();
+    let lifted_cmd = lift_heredocs(cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
+    let normalized_cmd = preprocess_command(&lifted_cmd);
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
     let param_cmd =
@@ -5801,7 +5862,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let mut list =
         parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
 
-    let mut ast_info = AstWalkInfo::default();
+    let mut ast_info = AstWalkInfo {
+        has_dynamic_command: rewrite_table.here_runs_commands(),
+        ..Default::default()
+    };
     if let Some(extra) = extra_env {
         ast_info.extra_env_upper = extra
             .keys()
