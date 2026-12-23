@@ -4548,6 +4548,7 @@ mod tests {
         let ctx = ExecCtx {
             stats: Arc::new(crate::shell::ExecStats::default()),
             root: None, abort_event: None, allowed_read_files: Arc::new(Vec::new()),
+            wrappers: 0,
         };
         let code = run_jq_sync(&args, Path::new("."), &ctx, &mut input.as_bytes(), &mut out, &mut err);
         if code == 0 {
