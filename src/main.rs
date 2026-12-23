@@ -523,7 +523,7 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                if out.exit_code != 0 {
+                if out.command_failed(&args.cmd) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
                     Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -639,8 +639,8 @@ impl FastshMcp {
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().all(|r| match r {
-                Ok(o) => o.exit_code != 0,
+            && jobs.iter().zip(&batch_out.results).all(|(job, r)| match r {
+                Ok(o) => o.command_failed(&job.cmd),
                 Err(_) => true,
             });
         if all_failed {
@@ -2138,6 +2138,48 @@ mod tests {
 
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].client, "codex");
+    }
+
+    #[tokio::test]
+    async fn mcp_search_miss_is_an_answer_but_a_failure_stays_an_error() {
+        let run = |cmd: &str| ("run", serde_json::json!({"cmd": cmd}));
+        let batch = |cmds: [&str; 2]| ("run_batch", serde_json::json!({"cmds": cmds}));
+        // (call, isError, failed jobs in the ledger, end of the reply)
+        let cases = [
+            (run("grep -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
+            (run("rg -F no-such-text Cargo.toml"), false, 0, " · exit 1]"),
+            (run("cat Cargo.toml | grep -F no-such-text"), false, 0, " · exit 1]"),
+            (run("diff Cargo.toml README.md"), false, 0, " · exit 1]"),
+            (run("test -f no-such-file"), false, 0, " · exit 1]"),
+            (run("[ -f no-such-file ]"), false, 0, " · exit 1]"),
+            (run("grep fastsh no-such-file"), true, 1, " · exit 2]"),
+            (run("false && grep fastsh Cargo.toml"), true, 1, " · exit 1]"),
+            (run("grep -F no-such-text Cargo.toml && echo yes"), true, 1, " · exit 1]"),
+            (run("false"), true, 1, " · exit 1]"),
+            (batch(["rg -F no-such-text Cargo.toml", "test -f no-such-file"]), false, 0, " 2 built-in]"),
+            (batch(["rg -F no-such-text Cargo.toml", "false"]), false, 1, " · 1 failed]"),
+            (batch(["false", "false && test -f no-such-file"]), true, 2, " · 2 failed]"),
+        ];
+        let mut msgs = vec![
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codex","version":"1.0"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        ];
+        for (i, ((tool, args), ..)) in cases.iter().enumerate() {
+            msgs.push(serde_json::json!({
+                "jsonrpc": "2.0", "id": i + 10, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }).to_string());
+        }
+        let msgs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, recorded) = run_mcp_client_attribution_test("search_miss", &msgs).await;
+        for (i, ((_, args), is_error, _, end)) in cases.iter().enumerate() {
+            let resp = resps.iter().find(|r| r["id"] == i + 10).unwrap();
+            assert_eq!(resp["result"]["isError"] == true, *is_error, "{args}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.trim_end().ends_with(end), "{args}: {text}");
+        }
+        let failed: u32 = recorded.iter().map(|e| e.failed).sum();
+        assert_eq!(failed, cases.iter().map(|c| c.2).sum::<u32>());
     }
 
     #[test]
