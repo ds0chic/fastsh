@@ -165,6 +165,11 @@ fn grep_value_flag(rg: bool, ch: char) -> bool {
     matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'M' | 'd') || (rg && ch == 'E')
 }
 
+/// Whether the word after this flag is its value.
+fn takes_value(spec: &FlagSpec) -> bool {
+    !matches!(spec.arg_type, ArgType::Flag | ArgType::OptStr)
+}
+
 // Find an attached pattern/program after a short flag, distinguishing it
 // from a value consumed by an earlier option in the same short-flag group.
 fn has_attached_program(word: &str, program_flag: char, takes_value: impl Fn(char) -> bool) -> bool {
@@ -419,11 +424,10 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                 } else if word == "--file" {
                     *next_arg = GrepNextArg::OtherArg;
                     *need_pat = false;
-                } else if matches!(
-                    word,
-                    "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
-                        | "--before-context" | "--context" | "--max-count" | "--max-depth" | "--max-columns"
-                ) {
+                } else if (if *rg { RG_FLAGS } else { GREP_FLAGS })
+                    .iter()
+                    .any(|spec| spec.long == Some(&word[2..]) && takes_value(spec))
+                {
                     *next_arg = GrepNextArg::OtherArg;
                 }
                 return;
@@ -573,7 +577,6 @@ fn has_explicit_program_mode(tail: &str, role: CmdRole) -> Option<bool> {
     let bytes = cmd.as_bytes();
     // The first operand can end with an unquoted Windows directory slash.
     let mut pos = scan_word_preview(cmd, 0, true)?.len();
-    let takes_value = |spec: &FlagSpec| !matches!(spec.arg_type, ArgType::Flag | ArgType::OptStr);
     let mut option_value = false;
     let mut redirect_target = false;
     while let Some(&b) = bytes.get(pos) {
@@ -6022,4 +6025,28 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
         args.push(literal_argv_word(w)?);
     }
     Some((args.remove(0), args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rewriting itself only happens on Windows.
+    #[test]
+    fn values_of_search_flags_are_not_taken_for_the_pattern() {
+        for (words, pattern) in [
+            (&["grep", "-rn", "--include", "*.rs", "s:x", "."][..], 4),
+            (&["grep", "--exclude", "*.rs", "--exclude-dir", "target", "s:x", "."], 5),
+            (&["grep", "--include=*.rs", "s:x", "."], 2),
+            (&["grep", "--color", "s:x", "."], 2),
+            (&["grep", "--after-context", "1", "s:x", "."], 3),
+            (&["rg", "--glob", "*.rs", "--max-columns", "9", "s:x", "."], 5),
+        ] {
+            let mut state = LexState::default();
+            for (i, word) in words.iter().enumerate() {
+                assert_eq!(path_rewrite(&state, word) == PathRewrite::Literal, i == pattern, "{words:?}: {word}");
+                advance_lex_state(&mut state, word);
+            }
+        }
+    }
 }

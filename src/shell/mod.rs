@@ -266,6 +266,8 @@ mod tests {
             (r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" c:\work\data.txt"#,
              r#"rg -M 64 --max-columns 128 -E utf-8 "s:\d+" C:/work/data.txt"#),
             (r#"grep -E "s:\d+" c:\work\data.txt"#, r#"grep -E "s:\d+" C:/work/data.txt"#),
+            (r#"grep -r --include "*.rs" --exclude-dir target "s:\d+" c:\work"#,
+             r#"grep -r --include "*.rs" --exclude-dir target "s:\d+" C:/work"#),
             (r#"rg -- "s:\d+" c:\work\data.txt > c:\out.txt"#,
              r#"rg -- "s:\d+" C:/work/data.txt > C:/out.txt"#),
             (r#"rg -f c:\work\pat.txt c:\work\data.txt"#, "rg -f C:/work/pat.txt C:/work/data.txt"),
@@ -3668,6 +3670,60 @@ mod tests {
             let result = run_command(cmd, Some(&cwd), None).await.unwrap();
             assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
             assert_eq!(result.stdout, expected, "{cmd}");
+        }
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_include_and_exclude_follow_gnu() {
+        let base = std::env::temp_dir().join(format!("fastsh_include_{}", std::process::id()));
+        for file in ["a.c", "a.h", ".b.c", "sub/a.c", "sub/x.txt", "sub/deep/a.c", "node_modules/n.c"] {
+            let file = base.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "hit\n").unwrap();
+        }
+        let base = canonicalize_clean(&base).unwrap();
+        let cwd = base.to_string_lossy();
+        // On Windows the second round uses the file lists that these commands leave behind.
+        for warm_up in [None, Some("rg -u --hidden -l hit . && rg -u --hidden -l hit . sub")] {
+            if let Some(cmd) = warm_up {
+                assert_eq!(run_command(cmd, Some(&cwd), None).await.unwrap().exit_code, 0);
+            }
+            for (args, expected) in [
+                ("-r --include='*.c' --exclude-dir=node_modules hit .", ".b.c a.c sub/a.c sub/deep/a.c"),
+                // The last glob that matches decides, else the kind of the first one.
+                ("-r --include='a.*' --exclude='*.c' hit .", "a.h"),
+                ("-r --exclude='*.c' --include='a.*' hit .", "a.c a.h sub/a.c sub/deep/a.c sub/x.txt"),
+                ("-r --include '*.h' --include '*.txt' hit .", "a.h sub/x.txt"),
+                (r"-r --include=\*.txt hit .", "sub/x.txt"),
+                ("-r --include=*.h hit .", "a.h"),
+                ("-r --exclude='*.c' --exclude-dir='s*' hit .", "a.h"),
+                ("-r --exclude-dir=node_modules/ --exclude-dir=sub --exclude='.*' hit .", "a.c a.h"),
+                ("-r --exclude-dir=sub/deep --include=a.c hit .", "a.c sub/a.c sub/deep/a.c"),
+                // Operands are compared with their directories, and those below them are not.
+                ("--exclude='sub/*' hit a.c sub/x.txt", "a.c"),
+                ("--include=a.c hit a.c a.h sub/a.c /dev/null", "a.c sub/a.c"),
+                ("-r --exclude-dir=sub hit sub/deep", "sub/deep/a.c"),
+                ("-r --exclude-dir=sub --include=a.c hit . sub/deep", "a.c sub/deep/a.c"),
+                ("-r --exclude-dir=sub --include=a.c hit . sub/a.c", "a.c sub/a.c"),
+                ("-r --exclude-dir=sub hit sub", ""),
+                ("--exclude=a.c hit a.c", ""),
+            ] {
+                let cmd = format!("grep -l {args}");
+                let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.stdout.lines().collect::<Vec<_>>().join(" "), expected, "{cmd} {warm_up:?}");
+                assert_eq!((out.exit_code, &*out.stderr), (i32::from(expected.is_empty()), ""), "{cmd}");
+            }
+        }
+        for (cmd, stdout, code) in [
+            ("grep -c --include='*.c' hit a.c a.h /dev/null", "a.c:1\n", 0),
+            ("echo hit | grep --include='*.c' hit", "hit\n", 0),
+            ("grep -r --include='[x.c' hit .", "", 2),
+            ("grep -r --include='[[:alpha:]].c' hit .", "", 2),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!((&*out.stdout, out.exit_code), (stdout, code), "{cmd}: {}", out.stderr);
         }
         workspace_cache::global().unwatch_root(&base);
         fs::remove_dir_all(&base).unwrap();
