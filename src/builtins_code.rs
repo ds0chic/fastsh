@@ -743,6 +743,8 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
     let sort_keys = parsed.has("sort_keys");
     let files = parsed.into_positionals().into_iter().skip(1).collect::<Vec<_>>();
     // As in jq, a bad record is reported and does not take the results of the others with it.
+    // Unlike in jq, whose exit code is that of the last record, a good one after it does not
+    // hide the error.
     let mut code = 0;
 
     let roots = if null_input {

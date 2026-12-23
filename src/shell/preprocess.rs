@@ -685,7 +685,7 @@ pub(super) const PARSER_ESCAPES: [char; 16] =
 /// - before `*`, `?`, `[`, `{`, `!` or `#` when no file name precedes it: at the start
 ///   of a word or option value, or after `/`. So `\*.rs`, `--include=\*.rs` and `\{\}`
 ///   are escapes, while `src\*.rs` is a glob in `src`.
-/// - in the rest of a word that began with such an escape (`\*foo\*`)
+/// - in the rest of a word after such an escape (`\*foo\*`, `app/\[id\]/page.tsx`)
 /// - in `\\` before an expansion or a double quote (`dir\\$name`)
 pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     if rest.starts_with(PARSER_ESCAPES) {
@@ -697,6 +697,7 @@ pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
     const SPECIAL: [char; 6] = ['*', '?', '[', '{', '!', '#'];
     let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
     value.strip_prefix('\\').is_some_and(|text| text.starts_with(SPECIAL))
+        || value.match_indices("/\\").any(|(at, sep)| value[at + sep.len()..].starts_with(SPECIAL))
         || (rest.starts_with(SPECIAL) && (value.is_empty() || value.ends_with('/')))
         || rest.strip_prefix('\\').is_some_and(|text| text.starts_with(['$', '`', '"']))
 }
@@ -1617,24 +1618,14 @@ fn mr_parse_redirect(
     Some((redir, tend))
 }
 
-struct MrSegScan {
-    redirs: Vec<RawMultiRedir>,
-    comment_start: Option<usize>,
-}
-
-fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
+fn mr_scan_segment(seg: &str) -> Option<Vec<RawMultiRedir>> {
     let bytes = seg.as_bytes();
     let mut redirs = Vec::new();
-    let mut comment_start = None;
     let mut i = 0usize;
     let mut token_start: Option<usize> = None;
     let mut token_digits = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'#' && token_start.is_none() {
-            comment_start = Some(i);
-            break;
-        }
         if b == b'(' {
             if token_start.is_none() {
                 token_start = Some(i);
@@ -1723,10 +1714,7 @@ fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
         }
         i += mr_next_len(seg, i);
     }
-    Some(MrSegScan {
-        redirs,
-        comment_start,
-    })
+    Some(redirs)
 }
 
 enum MrHeadKind {
@@ -1878,52 +1866,48 @@ fn plain_word(word: &parser::Word) -> Option<&str> {
 }
 
 fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String> {
-    let Some(scan) = mr_scan_segment(seg) else {
+    let Some(redirs) = mr_scan_segment(seg) else {
         return Ok(seg.to_string());
     };
-    let has_here = scan
-        .redirs
+    let has_here = redirs
         .iter()
         .any(|r| r.raw_target.as_deref().is_some_and(|raw| here_marker(raw).is_some()));
-    let code_end = scan.comment_start.unwrap_or(seg.len());
-    let parser_takes_it = match scan.redirs.as_slice() {
+    let parser_takes_it = match redirs.as_slice() {
         [] => true,
         [only] => {
             !has_here
                 && !seg[only.start..].starts_with("0<")
                 // `echo a>f`; `echo $((2))>f` must not become `echo 2>f`.
                 && !seg[..only.start].ends_with(|c: char| !c.is_whitespace())
-                && seg[only.end..code_end].trim().is_empty()
+                && seg[only.end..].trim().is_empty()
         }
         redirs => redirs.len() > MAX_MULTI_REDIRECTS,
     };
     if parser_takes_it {
         return Ok(seg.to_string());
     }
-    if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
+    if let Some(err) = redirs.iter().find_map(|r| r.unsupported.clone()) {
         return Err(err);
     }
-    let comment = &seg[code_end..];
-    let code_part = &seg[..code_end];
-    let lead_ws = &code_part[..code_part.len() - code_part.trim_start().len()];
-    let mut code_len = code_part.trim_end().len();
-    if code_len < code_part.len()
-        && code_part[..code_len].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+    let lead_ws = &seg[..seg.len() - seg.trim_start().len()];
+    let mut code_len = seg.trim_end().len();
+    if code_len < seg.len()
+        && seg[..code_len].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
     {
         // `\ ` is part of the last word.
-        code_len += mr_next_len(code_part, code_len);
+        code_len += mr_next_len(seg, code_len);
     }
-    let (code_part, trail_ws) = code_part.split_at(code_len);
+    let (code_part, trail_ws) = seg.split_at(code_len);
 
     let mut body = String::with_capacity(code_part.len());
     let mut last = 0usize;
-    for r in &scan.redirs {
+    for r in &redirs {
         body.push_str(&code_part[last..r.start]);
         body.push(' ');
         last = r.end;
     }
     body.push_str(&code_part[last..]);
-    let (prefix_end, head_kind) = mr_prefix_walk(&body, scan.redirs[0].start);
+    let (prefix_end, head_kind) = mr_prefix_walk(&body, redirs[0].start);
     if has_here
         && (matches!(head_kind, MrHeadKind::None)
             || matches!(body[prefix_end..].split_whitespace().next(), Some("{" | "}")))
@@ -1937,29 +1921,26 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         MrHeadKind::Subshell => {
             let open = mr_skip_ws(&body, prefix_end);
             // The parser reports words after the group and redirects before it.
-            if open >= scan.redirs[0].start
+            if open >= redirs[0].start
                 || mr_matching_paren(&body, open).is_none_or(|close| !body[close + 1..].trim().is_empty())
             {
                 return Ok(seg.to_string());
             }
-            let mut wrapped = body.trim().to_string();
-            for r in scan.redirs.iter().rev() {
+            // A `!` in front belongs to the whole pipeline.
+            let mut wrapped = body[open..].trim_end().to_string();
+            for r in redirs.iter().rev() {
                 wrapped = format!("({wrapped}) {}", r.canonical);
             }
             let mut out = String::with_capacity(seg.len() + 32);
             out.push_str(lead_ws);
+            out.push_str(body[..open].trim_start());
             out.push_str(&wrapped);
-            if !comment.is_empty() {
-                out.push(' ');
-                out.push_str(comment);
-            } else {
-                out.push_str(trail_ws);
-            }
+            out.push_str(trail_ws);
             Ok(out)
         }
         MrHeadKind::Command => {
-            let mut specs = Vec::with_capacity(scan.redirs.len());
-            for r in &scan.redirs {
+            let mut specs = Vec::with_capacity(redirs.len());
+            for r in &redirs {
                 let target = match &r.raw_target {
                     Some(raw) => Some(parse_redirect_target_word(raw)?),
                     None => None,
@@ -1983,12 +1964,7 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
             out.push_str(&idx.to_string());
             out.push(' ');
             out.push_str(rest);
-            if !comment.is_empty() {
-                out.push(' ');
-                out.push_str(comment);
-            } else {
-                out.push_str(trail_ws);
-            }
+            out.push_str(trail_ws);
             Ok(out)
         }
     }
@@ -2087,14 +2063,6 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
                 out.push('|');
                 i += 1;
             }
-            continue;
-        }
-        if b == b'#' && before.is_some_and(is_shell_op_byte) {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += mr_next_len(input, i);
-            }
-            seg.push_str(&input[start..i]);
             continue;
         }
         let ch_len = mr_next_len(input, i);
@@ -3323,14 +3291,6 @@ fn preprocess_arithmetic_depth(cmd: &str, depth: usize) -> Result<String, String
             i += 1 + next_ch.len_utf8();
             continue;
         }
-        if !in_dq && b == b'#' && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                let ch = cmd[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
         if in_dq && bytes[i..].starts_with(b"$(") && !bytes[i..].starts_with(b"$((") {
             if let Some(end) = find_cmd_subst_close_depth(cmd, i + 1, depth) {
                 out.push_str("$(");
@@ -3661,14 +3621,6 @@ fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, 
             out.push('\\');
             out.push(next_ch);
             i += 1 + next_ch.len_utf8();
-            continue;
-        }
-        if !in_dq && b == b'#' && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                let ch = cmd[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
             continue;
         }
         if in_dq && bytes[i..].starts_with(b"$(") && !bytes[i..].starts_with(b"$((") {
@@ -4859,7 +4811,7 @@ fn parts_contain_expansion(parts: &[WordPart]) -> bool {
 
 fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
     parts.iter().any(|p| match p {
-        WordPart::Command(sub) => list_needs_bash_rewrite(sub) || list_has_lowercase_shell_var(sub),
+        WordPart::Command(sub) => list_needs_bash_rewrite(sub, false) || list_has_lowercase_shell_var(sub),
         WordPart::Quoted(inner) => parts_have_nested_bash_rewrite(inner),
         WordPart::Brace(words) => words
             .iter()
@@ -4883,7 +4835,7 @@ fn word_needs_bash_eval(w: &parser::Word) -> bool {
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
         WordPart::Command(sub) => {
             is_param_subst_list(sub).is_some()
-                || list_needs_bash_rewrite(sub)
+                || list_needs_bash_rewrite(sub, false)
                 || list_has_lowercase_shell_var(sub)
         }
         WordPart::Brace(words) => words.iter().any(word_needs_bash_eval),
@@ -4919,30 +4871,40 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
     false
 }
 
-fn list_needs_bash_rewrite(list: &SequentialList) -> bool {
-    list.items.iter().any(|item| seq_needs_bash_rewrite(&item.sequence))
+/// Whether `rewrite_words_list` changes a command substitution. If not, deno runs it
+/// as it is on Windows. `piped` is the same as there.
+fn list_needs_bash_rewrite(list: &SequentialList, piped: bool) -> bool {
+    list.items.iter().any(|item| seq_needs_bash_rewrite(&item.sequence, piped))
 }
 
-fn seq_needs_bash_rewrite(seq: &Sequence) -> bool {
+fn seq_needs_bash_rewrite(seq: &Sequence, piped: bool) -> bool {
     match seq {
         Sequence::ShellVar(ev) => word_needs_assign_eval(&ev.value),
-        Sequence::Pipeline(p) => pipeline_needs_bash_rewrite(&p.inner),
+        // See `contain_pipeline`.
+        Sequence::Pipeline(Pipeline { inner: PipelineInner::PipeSequence(_), .. }) if piped => true,
+        Sequence::Pipeline(p) => pipeline_needs_bash_rewrite(&p.inner, piped),
         Sequence::BooleanList(b) => {
-            seq_needs_bash_rewrite(&b.current) || seq_needs_bash_rewrite(&b.next)
+            seq_needs_bash_rewrite(&b.current, piped) || seq_needs_bash_rewrite(&b.next, piped)
         }
     }
 }
 
-fn pipeline_needs_bash_rewrite(inner: &PipelineInner) -> bool {
+fn pipeline_needs_bash_rewrite(inner: &PipelineInner, piped: bool) -> bool {
     match inner {
-        PipelineInner::Command(c) => cmd_needs_bash_rewrite(c),
+        PipelineInner::Command(c) => cmd_needs_bash_rewrite(c, piped),
         PipelineInner::PipeSequence(ps) => {
-            cmd_needs_bash_rewrite(&ps.current) || pipeline_needs_bash_rewrite(&ps.next)
+            cmd_needs_bash_rewrite(&ps.current, true) || pipeline_needs_bash_rewrite(&ps.next, piped)
         }
     }
 }
 
-fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
+/// Redirects do not see the variables in front of their command.
+fn redirects_after_variables(simple: &parser::SimpleCommand) -> bool {
+    !simple.env_vars.is_empty()
+        && simple.args.first().and_then(literal_word_text).as_deref() == Some(MULTI_REDIR_INTERNAL)
+}
+
+fn cmd_needs_bash_rewrite(cmd: &parser::Command, piped: bool) -> bool {
     if cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval) {
         return true;
     }
@@ -4950,8 +4912,9 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
         CommandInner::Simple(s) => {
             s.args.iter().any(word_needs_bash_eval)
                 || s.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
+                || redirects_after_variables(s)
         }
-        CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub),
+        CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub, piped || cmd.redirect.is_some()),
     }
 }
 
@@ -5078,10 +5041,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
                 .any(|w| word_needs_own_expansion(w, under_root))
                 || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
                 || redir_needs
-                // Redirects do not see the variables in front of their command.
-                || (!simple.env_vars.is_empty()
-                    && simple.args.first().and_then(literal_word_text).as_deref()
-                        == Some(MULTI_REDIR_INTERNAL));
+                || redirects_after_variables(simple);
             if cmd_needs {
                 let saved_redir = if redir_needs {
                     cmd.redirect.take()
@@ -5259,12 +5219,14 @@ mod tests {
             ("", "*.rs"), ("", "?"), ("", "[ab]"), ("--include=", "*.rs"), ("dir=x/", "*"), ("./", "*.rs"),
             ("", "!target"), ("", "#x"), ("", r"{\}"), (r"\{", "}"),
             (r"\*foo", "*"), (r"\*", ".rs"), (r"--glob=\*", ".rs"), ("dir", r"\$name"), ("dir", r"\`pwd`"), ("dir", r#"\"a b""#),
+            (r"app/\[slug", "]/page.tsx"), (r"a/\*", "*/b"), (r"app/\(g\)/\[id", "]/p"),
         ] {
             assert!(drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
         }
         for (word, rest) in [
             ("src", "*.rs"), (r"src\sub", "*.rs"), ("*", "*.rs"), ("src", "[id]"), ("--include=src", "*.rs"), ("C:", "*"),
             ("..", "*"), (r#""$dir""#, "*.rs"), ("src", "main.rs"), ("src", "{a,b}.rs"), ("", "Users"), ("", r"\server\share"), ("a", r"\b"),
+            (r"src\[id", "]"), (r"a/src\*", ".rs"),
         ] {
             assert!(!drops_backslash(word, rest, true) && drops_backslash(word, rest, false), "{word} {rest}");
         }
@@ -5306,7 +5268,11 @@ mod tests {
             ("echo z >f; cat 0<f", "z\n", 0),
             ("printf '%s|' 2>&1 bc 'x y' \"$((1+1))\"", "bc|x y|2|", 0),
             ("V=1 >f echo $V x; cat f", "x\n", 0),
+            ("V=0; echo $(V=1 echo x >f$V 2>&1); ls", "\nf0\n", 0),
             ("! >f echo x; echo $?; cat f", "1\nx\n", 0),
+            ("! (echo a)>f | cat && echo then || echo else", "else\n", 0),
+            ("! (false)>f | false; echo $?", "0\n", 0),
+            ("! (echo a) >f 2>&1 | cat; echo $?; cat f", "1\na\n", 0),
             (">f ! echo x 2>e; echo $?", "127\n", 0),
             ("(echo a >f b; echo c); cat f", "c\na b\n", 0),
             ("(echo a | cat >f -) && cat f", "a\n", 0),
@@ -5328,6 +5294,51 @@ mod tests {
             ("echo }; echo { ; echo a [[ if", "}\n{\na [[ if\n", 0),
         ])
         .await;
+    }
+
+    /// The scanners for `)` and quotes know no comments.
+    #[tokio::test]
+    async fn a_comment_is_not_code_anywhere() {
+        check_table("comments", &[
+            ("echo x >f.txt\n(\n  # Steps: 1) build; rm f.txt\n  echo b\n)\nls", "b\nf.txt\n", 0),
+            ("out=$(\n  # 1) list; touch pwned\n  echo a\n); echo \"$out\"; ls", "a\n", 0),
+            ("cat <<EOF\n$( # 1) list; touch pwned\necho a) # text\nEOF\nls", "a # text\n", 0),
+            ("(echo a && ls # :) ; touch pwned\n)\nls", "a\n", 0),
+            ("(\n  # don't stop\n  echo ok\n)\nprintf '%s\\n' 'a) first; b) second'", "ok\na) first; b) second\n", 0),
+            ("x=\"$( # it's a list\necho a)\"; echo $x 'x) y; z'", "a x) y; z\n", 0),
+            ("(\necho a\n# 2) do it\necho b\n)>o\ncat o", "a\nb\n", 0),
+            ("(echo a && # c)\necho b)>o; cat o", "a\nb\n", 0),
+            ("x=`(echo a # 1) b; touch pwned\necho b)`; echo \"$x\"; ls", "a\nb\n", 0),
+            ("echo \"`echo \\`echo b # x\\` c # d`\" e", "b c e\n", 0),
+            ("echo ${x:-$(echo a # 1) b; touch pwned\n)}; ls", "a\n", 0),
+            ("echo $(( $( (echo 1 # a); touch pwned; (c\n) ) + 1 )); ls", "2\n", 0),
+            ("echo $(( $(echo 1 # it's <<X\n) + 1 )); echo 'a; b'", "2\na; b\n", 0),
+            ("echo a;#b)\necho c|# <<X d\ncat;echo e&&#f\necho g;(#h\necho i);", "a\nc\ne\ng\ni\n", 0),
+            ("echo a \\\n# c \\\necho b # $(touch pwned) `touch pwned` <<EOF\nls", "a\nb\n", 0),
+            ("echo a#b '#' \"#\" \\# \\ #c x${x#a}# $(echo a)#b $((1+2))#", "a#b # # #  #c x# a#b 3#\n", 0),
+            ("echo a # c\r\necho b", "a\nb\n", 0),
+        ])
+        .await;
+    }
+
+    /// What `rewrite_shell_words_into` leaves alone on Windows goes to deno unchanged.
+    #[test]
+    fn substitutions_that_deno_cannot_run_are_ours() {
+        for (cmd, ours) in [
+            ("$( (a | b) | c)", true),
+            ("$( (a | b) >&2)", true),
+            ("$( ( (x && a | b; c); d) | e)", true),
+            ("x{y,$( (a | b) | c)}", true),
+            ("$(V=1 a >f 2>&1)", true),
+            ("$( (a; b) | c | d)", false),
+        ] {
+            let lowered = lower_command(&format!("echo {cmd}"), &RewriteTable::default()).unwrap();
+            let list = parse_lowered(&lowered).unwrap();
+            let Sequence::Pipeline(Pipeline { inner: PipelineInner::Command(command), .. }) = &list.items[0].sequence else {
+                panic!("{cmd}");
+            };
+            assert_eq!(cmd_needs_bash_rewrite(command, false), ours, "{cmd}");
+        }
     }
 
     /// The parser would run a part of these as a command of its own.
