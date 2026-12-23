@@ -32,6 +32,7 @@ pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("reverse", Some('r'), Some("reverse")),
     FlagSpec::flag("numeric", Some('n'), Some("numeric-sort")),
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
+    FlagSpec::flag("version", Some('V'), Some("version-sort")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
     FlagSpec::flag("ignore_case", Some('f'), Some("ignore-case")),
     FlagSpec::flag("ignore_blanks", Some('b'), Some("ignore-leading-blanks")),
@@ -112,6 +113,75 @@ fn parse_human_sort_num(s: &str) -> f64 {
     base * mul
 }
 
+/// The order of GNU `sort -V` (`filevercmp` of gnulib): names that start with a dot come
+/// first, and file suffixes such as `.tar.gz` only count if the rest is equal.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let rank = |s: &str| match s {
+        "" => 0,
+        "." => 1,
+        ".." => 2,
+        _ if s.starts_with('.') => 3,
+        _ => 4,
+    };
+    let (a_rank, b_rank) = (rank(a), rank(b));
+    if a_rank != b_rank || a_rank < 3 {
+        return a_rank.cmp(&b_rank);
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    compare_version_parts(&a[..version_stem_len(a)], &b[..version_stem_len(b)])
+        .then_with(|| compare_version_parts(a, b))
+}
+
+/// Length of `s` without the longest suffix of the form `(\.[A-Za-z~][A-Za-z0-9~]*)*`,
+/// which never is all of `s`.
+fn version_stem_len(s: &[u8]) -> usize {
+    let mut stem = s.len();
+    let mut end = s.len();
+    while let Some(dot) = s[..end].iter().rposition(|c| !c.is_ascii_alphanumeric() && *c != b'~') {
+        let starts_suffix = s[dot + 1..end].first().is_some_and(|c| !c.is_ascii_digit());
+        if dot == 0 || s[dot] != b'.' || !starts_suffix {
+            break;
+        }
+        stem = dot;
+        end = dot;
+    }
+    stem
+}
+
+/// Compares runs of digits by value and all else by character: `~`, then the end of the
+/// text, then letters, then other characters.
+fn compare_version_parts(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    let order = |s: &[u8]| match s.first() {
+        Some(b'~') => -1,
+        None => 0,
+        Some(c) if c.is_ascii_digit() => 1,
+        Some(c) if c.is_ascii_alphabetic() => i32::from(*c),
+        Some(c) => i32::from(*c) + 256,
+    };
+    let starts_with_digit = |s: &[u8]| s.first().is_some_and(u8::is_ascii_digit);
+    fn split_number(s: &[u8]) -> (&[u8], &[u8]) {
+        let zeros = s.iter().take_while(|c| **c == b'0').count();
+        let digits = s[zeros..].iter().take_while(|c| c.is_ascii_digit()).count();
+        s[zeros..].split_at(digits)
+    }
+    while !a.is_empty() || !b.is_empty() {
+        while !(a.is_empty() || starts_with_digit(a)) || !(b.is_empty() || starts_with_digit(b)) {
+            let ord = order(a).cmp(&order(b));
+            if ord.is_ne() {
+                return ord;
+            }
+            (a, b) = (&a[1..], &b[1..]);
+        }
+        let ((a_number, a_rest), (b_number, b_rest)) = (split_number(a), split_number(b));
+        let ord = a_number.len().cmp(&b_number.len()).then_with(|| a_number.cmp(b_number));
+        if ord.is_ne() {
+            return ord;
+        }
+        (a, b) = (a_rest, b_rest);
+    }
+    std::cmp::Ordering::Equal
+}
+
 #[derive(Clone, Copy)]
 struct SortKeySpec {
     start_col: Option<usize>,
@@ -121,6 +191,7 @@ struct SortKeySpec {
     numeric: bool,
     reverse: bool,
     human: bool,
+    version: bool,
     ignore_case: bool,
     ignore_blanks: bool,
 }
@@ -186,6 +257,14 @@ fn find_field_bounds(line: &str, field_sep: Option<char>, target_1based: usize) 
 }
 
 fn sort_key_span(line: &str, spec: SortKeySpec, field_sep: Option<char>) -> (usize, usize) {
+    let find_field_bounds = |line: &str, field_sep, col| {
+        let (mut start, end) = find_field_bounds(line, field_sep, col)?;
+        if spec.version && field_sep.is_none() {
+            // As in GNU, the blanks before a field belong to it.
+            start = line[..start].trim_end_matches([' ', '\t']).len();
+        }
+        Some((start, end))
+    };
     let (mut start, mut end) = match spec.start_col {
         None => (0, line.len()),
         Some(sc) => {
@@ -291,35 +370,33 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         (None, None, "")
     };
 
-    let mut numeric = false;
-    let mut reverse = false;
-    let mut human = false;
-    let mut ignore_case = false;
-    let mut ignore_blanks = false;
-    let mut any_mod = false;
-
+    let position = SortKeySpec {
+        start_col: Some(start_col),
+        start_char,
+        end_col,
+        end_char,
+        ..globals
+    };
+    if start_mods.is_empty() && end_mods.is_empty() {
+        return Ok(position);
+    }
+    let mut key = SortKeySpec {
+        numeric: false,
+        reverse: false,
+        human: false,
+        version: false,
+        ignore_case: false,
+        ignore_blanks: false,
+        ..position
+    };
     for ch in start_mods.chars().chain(end_mods.chars()) {
         match ch {
-            'n' => {
-                numeric = true;
-                any_mod = true;
-            }
-            'r' => {
-                reverse = true;
-                any_mod = true;
-            }
-            'h' => {
-                human = true;
-                any_mod = true;
-            }
-            'f' => {
-                ignore_case = true;
-                any_mod = true;
-            }
-            'b' => {
-                ignore_blanks = true;
-                any_mod = true;
-            }
+            'n' => key.numeric = true,
+            'r' => key.reverse = true,
+            'h' => key.human = true,
+            'V' => key.version = true,
+            'f' => key.ignore_case = true,
+            'b' => key.ignore_blanks = true,
             other => {
                 return Err(format!(
                     "sort: unsupported key modifier '-{other}' in '{spec}'"
@@ -327,26 +404,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
             }
         }
     }
-
-    if !any_mod {
-        numeric = globals.numeric;
-        reverse = globals.reverse;
-        human = globals.human;
-        ignore_case = globals.ignore_case;
-        ignore_blanks = globals.ignore_blanks;
-    }
-
-    Ok(SortKeySpec {
-        start_col: Some(start_col),
-        start_char,
-        end_col,
-        end_char,
-        numeric,
-        reverse,
-        human,
-        ignore_case,
-        ignore_blanks,
-    })
+    Ok(key)
 }
 
 fn compare_key_val(
@@ -360,6 +418,10 @@ fn compare_key_val(
     let sb = &b_line[kb.start..kb.end];
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
+    } else if spec.version && spec.ignore_case {
+        compare_versions(&sa.to_ascii_uppercase(), &sb.to_ascii_uppercase())
+    } else if spec.version {
+        compare_versions(sa, sb)
     } else if spec.ignore_case {
         super::fs_ops::cmp_ascii_ci(sa, sb)
     } else {
@@ -395,6 +457,7 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
         numeric: parsed.has("numeric"),
         reverse: parsed.has("reverse"),
         human: parsed.has("human"),
+        version: parsed.has("version"),
         ignore_case: parsed.has("ignore_case"),
         ignore_blanks: parsed.has("ignore_blanks"),
     };
@@ -416,6 +479,10 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let has_explicit_keys = !key_specs.is_empty();
     if !has_explicit_keys {
         key_specs.push(global_spec);
+    }
+    if key_specs.iter().any(|spec| spec.version && (spec.numeric || spec.human)) {
+        let _ = stderr.write_line("sort: -V cannot be combined with -n or -h");
+        return 2;
     }
 
     let files = parsed.into_positionals();
@@ -453,6 +520,10 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 return ord;
             }
         }
+        if unique {
+            // The first of equal lines in the input is the one to keep.
+            return std::cmp::Ordering::Equal;
+        }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
             super::fs_ops::cmp_ascii_ci(&a.line, &b.line)
         } else {
@@ -472,7 +543,9 @@ pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
                 .zip(&a.keys)
                 .zip(&b.keys)
                 .all(|((&spec, &ka), &kb)| {
-                    if spec.human || spec.numeric {
+                    if spec.version {
+                        compare_key_val(&a.line, &b.line, ka, kb, spec).is_eq()
+                    } else if spec.human || spec.numeric {
                         ka.num == kb.num
                     } else if spec.ignore_case {
                         a.line[ka.start..ka.end].eq_ignore_ascii_case(&b.line[kb.start..kb.end])
@@ -2473,6 +2546,30 @@ mod tests {
             (uniq, &["-c"], "a\r\na", "      2 a\r\n"),
         ] {
             assert_eq!(run(tool, args, input), (0, expected.into(), String::new()), "{args:?} {input:?}");
+        }
+    }
+
+    // Every expected output is that of GNU sort 9.4.
+    #[test]
+    fn sort_by_version_matches_gnu_sort() {
+        let tags = "v1.10\nv1.9\nv1.9-rc1\nv1.09\nv1.9~a\nv1.9.1\n";
+        let files = "a-1.10.tar.gz\n.b\na-1.9.tar.gz\na-1.9\n..\n\n.\n";
+        for (args, input, expected) in [
+            (&["-V"][..], tags, "v1.9~a\nv1.09\nv1.9\nv1.9-rc1\nv1.9.1\nv1.10\n"),
+            (&["-rV"], tags, "v1.10\nv1.9.1\nv1.9-rc1\nv1.9\nv1.09\nv1.9~a\n"),
+            (&["-V", "-u"], tags, "v1.9~a\nv1.9\nv1.9-rc1\nv1.9.1\nv1.10\n"),
+            (&["--version-sort"], files, "\n.\n..\n.b\na-1.9\na-1.9.tar.gz\na-1.10.tar.gz\n"),
+            (&["-k2V"], "a 1.10\nb 1.9\nc  2\n", "b 1.9\na 1.10\nc  2\n"),
+            (&["-k2,2Vr", "-k1,1"], "b 1.9\na 1.9\nc 1.10\n", "c 1.10\na 1.9\nb 1.9\n"),
+            (&["-t:", "-k2V"], "a:x10\nb:x9\n", "b:x9\na:x10\n"),
+            (&["-V"], "v99999999999999999999999\nv100000000000000000000000\n",
+             "v99999999999999999999999\nv100000000000000000000000\n"),
+        ] {
+            let result = run(super::run_sort_sync, args, input);
+            assert_eq!(result, (0, expected.into(), String::new()), "{args:?}");
+        }
+        for args in [["-V", "-n"], ["-k", "1hV"]] {
+            assert_eq!(run(super::run_sort_sync, &args, "a\n").0, 2, "{args:?}");
         }
     }
 
