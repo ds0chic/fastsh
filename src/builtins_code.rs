@@ -528,7 +528,7 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let raw_bytes = if t == "-" {
+            let raw_bytes = if crate::shell::fence::is_stdin(&t) {
                 let mut b = Vec::new();
                 if let Err(e) = crate::capture::read_piped_input(stdin, &mut b) {
                     let _ = stderr.write_line(&format!("jq: {e}"));

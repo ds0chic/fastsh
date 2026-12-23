@@ -13,6 +13,7 @@ use grep_searcher::Encoding as GrepEncoding;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::atomic_fs::SafeAtomicFile;
+use crate::shell::fence::{is_stdin, std_stream, StdStream};
 use crate::shell::{arg_strings, ExecCtx, PathAccess, ShellPipeWriterAdapter, ShellWriteLine};
 
 /// Adapters bridging `deno_task_shell` pipe handles (which expose inherent `read`/`write_all`)
@@ -1906,6 +1907,7 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
     let discard_unmappable = parsed.has("discard");
     let list_mode = parsed.has("list");
     let output_path: Option<String> = parsed.last_str("output").map(str::to_string);
+    let stream = output_path.as_deref().and_then(std_stream);
     let files: Vec<String> = parsed.into_positionals();
 
     if list_mode {
@@ -1934,7 +1936,8 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
         }
     };
 
-    let out_resolved = if let Some(ref out_arg) = output_path {
+    let to_stream = matches!(stream, Some(StdStream::Out | StdStream::Err));
+    let out_resolved = if let Some(out_arg) = output_path.as_ref().filter(|_| !to_stream) {
         if out_arg.is_empty() {
             let _ = stderr.write_line("iconv: -o requires a non-empty file path");
             return 1;
@@ -1968,7 +1971,7 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
             return transcode(Box::new(PipeReaderAdapter(stdin.clone())));
         }
         for f in &files {
-            if f == "-" {
+            if is_stdin(f) {
                 transcode(Box::new(PipeReaderAdapter(stdin.clone())))?;
             } else {
                 let resolved = ctx.resolve_path(cwd, f, PathAccess::Read)?;
@@ -2010,14 +2013,13 @@ pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
         }
         0
     } else {
-        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
-        if let Err(e) = run_inputs(&mut buffered) {
-            let _ = buffered.flush();
+        let target = if stream == Some(StdStream::Err) { &mut *stderr } else { stdout };
+        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, target);
+        let done = run_inputs(&mut buffered);
+        let flushed = buffered.flush().map_err(|e| format!("iconv: write error: {e}"));
+        drop(buffered);
+        if let Err(e) = done.and(flushed) {
             let _ = stderr.write_line(&e);
-            return 1;
-        }
-        if let Err(e) = buffered.flush() {
-            let _ = stderr.write_line(&format!("iconv: write error: {e}"));
             return 1;
         }
         0

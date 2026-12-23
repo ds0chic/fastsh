@@ -27,6 +27,44 @@ pub(crate) fn is_null_device(raw: &str) -> bool {
                 || raw.eq_ignore_ascii_case("//?/NUL")))
 }
 
+/// What `/dev/stdin` and the names like it stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StdStream {
+    In,
+    Out,
+    Err,
+    /// A descriptor that commands never have.
+    Unknown,
+}
+
+/// On every OS these names mean the streams of the command. Opening the device
+/// would reach those of the whole process, and in the server the protocol.
+pub(crate) fn std_stream(raw: &str) -> Option<StdStream> {
+    let fd = match raw {
+        "/dev/stdin" => "0",
+        "/dev/stdout" => "1",
+        "/dev/stderr" => "2",
+        _ => raw.strip_prefix("/dev/fd/").or_else(|| raw.strip_prefix("/proc/self/fd/"))?,
+    };
+    match fd {
+        "0" => Some(StdStream::In),
+        "1" => Some(StdStream::Out),
+        "2" => Some(StdStream::Err),
+        _ if !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()) => Some(StdStream::Unknown),
+        _ => None,
+    }
+}
+
+/// An input operand that means the command's stdin.
+pub(crate) fn is_stdin(raw: &str) -> bool {
+    raw == "-" || std_stream(raw) == Some(StdStream::In)
+}
+
+/// `raw` names a stream where it cannot be used, such as `cp a /dev/stdout`.
+pub(crate) fn stream_misuse_err(raw: &str) -> String {
+    format!("{raw}: a stream of the command cannot be used here")
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
@@ -59,7 +97,22 @@ impl ExecCtx {
             .then_some(canon)
     }
 
+    /// The path of an operand that is read or changed. Built-ins that know what
+    /// to do with the command's streams must look for them first.
     pub fn resolve_path(
+        &self,
+        cwd: &Path,
+        raw: &str,
+        access: PathAccess,
+    ) -> Result<PathBuf, String> {
+        if std_stream(raw).is_some() {
+            return Err(stream_misuse_err(raw));
+        }
+        self.resolve_name(cwd, raw, access)
+    }
+
+    /// Like `resolve_path`, for built-ins that never open the operand.
+    pub fn resolve_name(
         &self,
         cwd: &Path,
         raw: &str,
@@ -691,6 +744,27 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_names_are_exact() {
+        for (name, stream) in [
+            ("/dev/stdin", StdStream::In),
+            ("/dev/fd/0", StdStream::In),
+            ("/proc/self/fd/0", StdStream::In),
+            ("/dev/stdout", StdStream::Out),
+            ("/proc/self/fd/1", StdStream::Out),
+            ("/dev/stderr", StdStream::Err),
+            ("/dev/fd/2", StdStream::Err),
+            ("/dev/fd/3", StdStream::Unknown),
+            ("/proc/self/fd/10", StdStream::Unknown),
+        ] {
+            assert_eq!(std_stream(name), Some(stream), "{name}");
+            assert_eq!(is_stdin(name), stream == StdStream::In, "{name}");
+        }
+        for name in ["-", "stdin", "dev/stdin", "/dev/stdinx", "/dev/fd", "/dev/fd/", "/dev/fd/0/a", "/dev/fd/x"] {
+            assert_eq!(std_stream(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn superscript_ports_are_windows_devices() {

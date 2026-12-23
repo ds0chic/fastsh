@@ -470,6 +470,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stream_names_mean_the_streams_of_the_command() {
+        let dir = std::env::temp_dir().join(format!("fastsh_stream_names_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "one\n").unwrap();
+        let cases = [
+            // Output.
+            ("echo a > /dev/stdout", 0, "a\n", ""),
+            ("echo a >> /dev/fd/1", 0, "a\n", ""),
+            ("echo a > /dev/stderr", 0, "", "a\n"),
+            ("echo a > '/proc/self/fd/2'", 0, "", "a\n"),
+            ("echo a &> /dev/stderr", 0, "", "a\n"),
+            ("echo a > /dev/stderr | cat", 0, "", "a\n"),
+            ("(echo a; echo b) > /dev/stdout", 0, "a\nb\n", ""),
+            ("(echo a; echo b) > /dev/fd/2", 0, "", "a\nb\n"),
+            ("(cat nope) 2> /dev/stdout | wc -l", 0, "1\n", ""),
+            ("cat nope 2> /dev/stdout | wc -l", 0, "1\n", ""),
+            ("echo a > f2 > /dev/stdout; cat f2", 0, "a\n", ""),
+            ("x=$(echo a > /dev/stdout); echo \"[$x]\"", 0, "[a]\n", ""),
+            ("echo a | tee /dev/stdout", 0, "a\na\n", ""),
+            ("echo a | tee /dev/stderr | wc -l", 0, "1\n", "a\n"),
+            ("echo a | tee /dev/fd/2 > /dev/null", 0, "", "a\n"),
+            ("uniq f.txt /dev/stdout", 0, "one\n", ""),
+            ("uniq f.txt /dev/stderr", 0, "", "one\n"),
+            ("iconv -o /dev/stdout f.txt", 0, "one\n", ""),
+            ("iconv -o /dev/stderr f.txt", 0, "", "one\n"),
+            // Input.
+            ("echo a | cat /dev/stdin f.txt", 0, "a\none\n", ""),
+            ("echo a | cat -n /dev/stdin", 0, "     1\ta\n", ""),
+            ("echo a | cat < /dev/stdin", 0, "a\n", ""),
+            ("echo a | (cat) < /dev/fd/0", 0, "a\n", ""),
+            ("cat < f.txt < /dev/stdin", 0, "one\n", ""),
+            ("echo a | head -1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | tail -1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | sort /dev/stdin", 0, "a\n", ""),
+            ("echo a | uniq /proc/self/fd/0", 0, "a\n", ""),
+            ("echo a | cut -c1 /dev/stdin", 0, "a\n", ""),
+            ("echo a | sed -n p /dev/stdin", 0, "a\n", ""),
+            ("echo a | awk '{print}' /dev/stdin", 0, "a\n", ""),
+            ("echo '{print $1}' | awk -f - f.txt", 0, "one\n", ""),
+            ("echo '{print $1}' | awk -f /dev/stdin f.txt", 0, "one\n", ""),
+            ("echo 1 | jq . /dev/stdin", 0, "1\n", ""),
+            ("echo one | diff f.txt /dev/stdin", 0, "", ""),
+            ("echo a | grep a /dev/stdin", 0, "a\n", ""),
+            ("echo a | rg a -", 0, "a\n", ""),
+            ("echo a | rg --counts a -", 0, "a\t1\n", ""),
+            ("echo a | iconv /dev/stdin", 0, "a\n", ""),
+            ("echo a | compact /dev/stdin", 0, "a\n", ""),
+            ("echo a | env cat /dev/stdin", 0, "a\n", ""),
+            // No input at all.
+            ("cat /dev/stdin", 0, "", ""),
+            ("cat -", 0, "", ""),
+            ("cat < /dev/stdin", 0, "", ""),
+            ("grep a /dev/stdin", 1, "", ""),
+            ("wc -l < /dev/fd/0", 0, "0\n", ""),
+        ];
+        for root in [None, Some(dir.as_path())] {
+            for (command, code, stdout, stderr) in cases {
+                let run = run_command_with_root(command, dir.to_str(), Some(20_000), root);
+                let out = run.await.unwrap();
+                assert_eq!(
+                    (out.exit_code, out.stdout.as_str(), out.stderr.as_str()),
+                    (code, stdout, stderr),
+                    "{command} (root: {})",
+                    root.is_some()
+                );
+            }
+            // A stream in the wrong place is an error, never the one of the process.
+            for command in [
+                "echo a > /dev/stdin",
+                "echo a > /dev/fd/3",
+                "(echo a) > /dev/fd/3",
+                "cat < /dev/stdout",
+                "cat /dev/fd/1",
+                "cat /dev/fd/7",
+                "echo a | tee /dev/stdin > /dev/null",
+                "cp f.txt /dev/stdout",
+                "mv f.txt /dev/stdout",
+                "rm /dev/stdin",
+                "touch /dev/stdout",
+                "sed -i s/a/b/ /dev/stdin",
+                "echo a | slice /dev/stdin:1",
+                "echo a | grep a - f.txt",
+                "fetch -o /dev/stdout http://127.0.0.1:1/",
+            ] {
+                let run = run_command_with_root(command, dir.to_str(), Some(20_000), root);
+                let out = run.await.unwrap();
+                assert_ne!(out.exit_code, 0, "{command}");
+                assert!(out.stdout.is_empty(), "{command}: {}", out.stdout);
+                assert!(out.stderr.contains("stream of the command") || out.stderr.contains("search stdin"), "{command}: {}", out.stderr);
+            }
+        }
+        let out = run_command("F=/dev/stdout; (echo a) > $F; echo b > $F", dir.to_str(), None);
+        assert_eq!(out.await.unwrap().stdout, "a\nb\n");
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn nested_wrappers_stop_before_the_stack_ends() {
         let dir = std::env::temp_dir().join(format!("fastsh_wrappers_{}", std::process::id()));

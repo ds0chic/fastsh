@@ -43,8 +43,8 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root,
     check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached, ExecCtx,
-    PathAccess,
+    normalize_windows_path, raw_implies_dir_target, resolve_arg_path, resolve_cwd_cached,
+    std_stream, stream_misuse_err, ExecCtx, PathAccess, StdStream,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -2855,22 +2855,29 @@ async fn apply_redirect_specs_async(
                     return Err("redirect path was empty".to_string());
                 }
                 match spec.op {
-                    MultiRedirOp::Input => {
-                        *run_stdin = open_input_redirect_async(
+                    MultiRedirOp::Input => match std_stream(&raw_path) {
+                        Some(StdStream::In) => {}
+                        Some(_) => return Err(stream_misuse_err(&raw_path)),
+                        None => *run_stdin = open_input_redirect_async(
                             eval_state.cwd().clone(),
                             raw_path,
                             ctx.root.clone(),
                         )
-                        .await?;
-                    }
+                        .await?,
+                    },
                     MultiRedirOp::Output { fd, append } => {
-                        let (pipe_w, path_opt) = open_output_redirect_async(
-                            eval_state.cwd().clone(),
-                            raw_path,
-                            append,
-                            ctx.root.clone(),
-                        )
-                        .await?;
+                        let (pipe_w, path_opt) = match std_stream(&raw_path) {
+                            Some(StdStream::Out) => (run_stdout.clone(), None),
+                            Some(StdStream::Err) => (run_stderr.clone(), None),
+                            Some(_) => return Err(stream_misuse_err(&raw_path)),
+                            None => open_output_redirect_async(
+                                eval_state.cwd().clone(),
+                                raw_path,
+                                append,
+                                ctx.root.clone(),
+                            )
+                            .await?,
+                        };
                         if let Some(entry) = path_opt {
                             redirect_guard.0.push(entry);
                         }
@@ -3891,12 +3898,12 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
         "-z" => Ok(arg.is_empty()),
         "-L" | "-h" => {
             // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Unlink)?;
             let meta = std::fs::symlink_metadata(&resolved).ok();
             Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
         }
         "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let resolved = ctx.resolve_name(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
                 "-e" => meta.is_some(),

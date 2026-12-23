@@ -21,7 +21,7 @@ use crate::workspace_cache;
 use super::fence::{
     blocked_root_err, canonicalize_clean, canonicalize_with_missing_tail, check_path_within_clean_root,
     check_path_within_root,
-    is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
+    is_null_device, is_reparse_or_symlink, is_stdin, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
@@ -406,7 +406,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     };
     let mut lines = Vec::new();
     for f in targets {
-        let text = if f == "-" {
+        let text = if is_stdin(&f) {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
@@ -605,7 +605,7 @@ where
         if is_null_device(f) {
             continue;
         }
-        if f == "-" {
+        if is_stdin(f) {
             planned.push(Target::Stdin);
             continue;
         }
@@ -801,7 +801,7 @@ pub(super) fn run_ls_sync(
     let mut dirs = Vec::new();
 
     for t in &targets {
-        let resolved = match ctx.resolve_path(cwd, t, PathAccess::Read) {
+        let resolved = match ctx.resolve_name(cwd, t, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -1240,7 +1240,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
             continue;
         }
         if lines_remaining == Some(0) {
-            if path_str != "-" {
+            if !is_stdin(&path_str) {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
                     Ok(p) => p,
                     Err(msg) => {
@@ -1257,7 +1257,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
             continue;
         }
         if !number_all && !number_nonblank && !squeeze_blank && lines_remaining.is_none() {
-            if path_str == "-" {
+            if is_stdin(&path_str) {
                 if let Err(e) = io::copy(&mut *stdin, &mut *stdout) {
                     // A reader that has seen enough (`| head`) is not worth a message.
                     if e.kind() != io::ErrorKind::BrokenPipe {
@@ -1307,7 +1307,7 @@ pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
 
         let cached_bytes;
-        let reader: Box<dyn BufRead + '_> = if path_str == "-" {
+        let reader: Box<dyn BufRead + '_> = if is_stdin(&path_str) {
             Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         } else {
             let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -1715,7 +1715,7 @@ pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
         }
         let mut wrote_header = false;
         let null = is_null_device(path_str);
-        let full = if null || path_str == "-" {
+        let full = if null || is_stdin(path_str) {
             None
         } else {
             match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
@@ -2035,7 +2035,7 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let mut total = WcCounts::default();
     let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
     let mut exit_code = 0;
-    let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
+    let parallel = files.len() > 1 && !files.iter().any(|f| is_stdin(f));
     if parallel {
         let n = std::thread::available_parallelism()
             .map(|p| p.get())
@@ -2099,7 +2099,7 @@ pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let counts = if f == "-" {
+            let counts = if is_stdin(f) {
                 match count_wc_reader(
                     stdin,
                     f,

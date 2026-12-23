@@ -14,8 +14,8 @@ use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
 use super::fence::{
-    check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
-    ExecCtx, PathAccess,
+    check_path_within_root_access, is_stdin, raw_implies_dir_target, std_stream,
+    validate_safe_write_path_components, ExecCtx, PathAccess, StdStream,
 };
 use super::fs_ops::{
     arg_strings, read_text_file, read_text_inputs, text_lines, FileStamp, filter_io, PipeReadAdapter, TextBlocks,
@@ -580,7 +580,11 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
     }
 
     let input_files = &files[..files.len().min(1)];
-    let output = files.get(1).filter(|s| s.as_str() != "-");
+    let stream = files.get(1).and_then(|s| std_stream(s));
+    let to_stderr = stream == Some(StdStream::Err);
+    let output = files
+        .get(1)
+        .filter(|s| s.as_str() != "-" && !to_stderr && stream != Some(StdStream::Out));
     let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
     if aborted() {
         return 124;
@@ -609,7 +613,7 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
             }
         };
         if let (Some(target), Some(src)) = (stamp, input_files.first().filter(|s| {
-            s.as_str() != "-" && !super::fence::is_null_device(s)
+            !is_stdin(s) && !super::fence::is_null_device(s)
         })) {
             let source = match ctx.resolve_path(cwd, src, PathAccess::Read) {
                 Ok(path) => path,
@@ -739,7 +743,7 @@ pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
             return if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
         }
     } else if output.is_none() && !out.is_empty() {
-        let _ = stdout.write_all(out.as_bytes());
+        let _ = if to_stderr { stderr.write_all(out.as_bytes()) } else { stdout.write_all(out.as_bytes()) };
     }
     0
 }
@@ -1812,7 +1816,7 @@ pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let files = if files.is_empty() { vec!["-".to_string()] } else { files };
     let mut inputs = Vec::new();
     for f in &files {
-        inputs.push(if f == "-" {
+        inputs.push(if is_stdin(f) {
             None
         } else {
             match read_text_file(f, cwd, ctx, "sed", stderr) {
@@ -2111,12 +2115,12 @@ pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
         return 2;
     }
 
-    if files[0] == "-" && files[1] == "-" {
+    if is_stdin(&files[0]) && is_stdin(&files[1]) {
         return 0;
     }
 
     let mut read_diff_input = |p: &str, stderr: &mut W| -> Result<DiffFileLines, i32> {
-        if p == "-" {
+        if is_stdin(p) {
             let mut buf = Vec::new();
             if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));

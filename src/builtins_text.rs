@@ -24,6 +24,7 @@ use crate::shell::{
     ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
+use crate::shell::fence::{is_stdin, std_stream, StdStream};
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
@@ -717,6 +718,17 @@ pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
+        match std_stream(&f) {
+            Some(StdStream::Out) => {
+                let _ = stdout.write_all(&data);
+                continue;
+            }
+            Some(StdStream::Err) => {
+                let _ = stderr.write_all(&data);
+                continue;
+            }
+            _ => {}
+        }
         if raw_implies_dir_target(&f) {
             let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
             code = 1;
@@ -1381,7 +1393,7 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
             }
             continue;
         }
-        let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+        let full = match ctx.resolve_name(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -1768,7 +1780,7 @@ pub(crate) fn run_path_util_sync(
             };
             (0, format!("{d}\n"), String::new())
         }
-        PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
+        PathUtilKind::Realpath => match ctx.resolve_name(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
                 // Rooted reads already return the approved canonical path, including
                 // explicitly permitted batch artifacts. Don't resolve a different path.
@@ -6500,14 +6512,19 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if crate::shell::fence::is_null_device(&pf) {
                 continue;
             }
-            let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return 1;
+            let read = if is_stdin(&pf) {
+                let mut program = Vec::new();
+                crate::capture::read_piped_input(stdin, &mut program).map(|_| Arc::new(program))
+            } else {
+                match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
+                    Ok(full) => workspace_cache::global().read_file_verified(&full),
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
                 }
             };
-            let bytes = match workspace_cache::global().read_file_verified(&full) {
+            let bytes = match read {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
@@ -6590,7 +6607,7 @@ pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
             if vm.exit_code.is_some() || vm.aborted() {
                 break;
             }
-            let data_arc: Arc<Vec<u8>> = if f == "-" {
+            let data_arc: Arc<Vec<u8>> = if is_stdin(&f) {
                 piped = stdin_blocks.take();
                 Arc::new(Vec::new())
             } else if crate::shell::fence::is_null_device(&f) {

@@ -540,7 +540,7 @@ fn run_check_mode(
 
     for list_src in &inputs {
         let mut raw_list = Vec::new();
-        let read_res: Result<(), String> = if list_src == "-" {
+        let read_res: Result<(), String> = if crate::shell::fence::is_stdin(list_src) {
             if let Some(st) = stdin.take() {
                 crate::capture::read_piped_input(&mut PipeReader(st), &mut raw_list)
                     .map(|_| ())
@@ -757,7 +757,7 @@ pub(crate) fn run_hash_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, out, err);
         }
-        let digest_res = if raw == "-" {
+        let digest_res = if crate::shell::fence::is_stdin(raw) {
             if let Some(st) = stdin.take() {
                 hash_reader(&alg, algo, PipeReader(st), Some(&ctx.stats.abort_flag))
             } else {
