@@ -29,6 +29,7 @@ Native Unix builds: see [docs/UNIX.md](docs/UNIX.md) for macOS and Linux x86_64/
 
 - `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`16,384 B` default for Claude Code/Desktop, Codex and Cursor; `8,800 B` for all other clients, including unknown clients)
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap)
+- A lone `rg`, `grep`, `diff`, `test` or `[` (also at the end of a pipeline) that exits 1 without a message found nothing: the footer shows `exit 1`, but it is no tool error.
 - `session(action: start|read|write|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs; session output uses the same client defaults as `run`
 
 ## Built-Ins & Env Vars

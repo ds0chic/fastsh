@@ -136,6 +136,40 @@ pub(crate) fn stages(mut input: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The last stage when `cmd` is nothing but one command or one plain pipeline, so that the
+/// exit code can only be that stage's own. Lists, groups and `!` have no such stage.
+fn sole_pipeline_end(cmd: &str) -> Option<&str> {
+    // What stands between two stages, without comments and white space.
+    let link = |gap: &str| -> String {
+        gap.lines().map(|line| line.split('#').next().unwrap_or(line).trim()).collect()
+    };
+    let mut last: Option<&str> = None;
+    let mut end = 0;
+    for stage in stages(cmd) {
+        // `stages` borrows from `cmd`.
+        let start = stage.as_ptr() as usize - cmd.as_ptr() as usize;
+        let before = link(&cmd[end..start]);
+        let follows = match last {
+            None => before.is_empty() && !stage.starts_with('!'),
+            Some(_) => matches!(before.as_str(), "|" | "|&"),
+        };
+        if !follows {
+            return None;
+        }
+        last = Some(stage);
+        end = start + stage.len();
+    }
+    last.filter(|_| link(&cmd[end..]).is_empty())
+}
+
+/// Whether exit code 1 of `cmd` can mean "nothing found", "files differ" or "test is false"
+/// instead of an error. These commands report errors with a higher code or on stderr.
+pub(crate) fn exit_one_is_an_answer(cmd: &str) -> bool {
+    sole_pipeline_end(cmd)
+        .and_then(head)
+        .is_some_and(|h| matches!(h.verb.as_str(), "rg" | "grep" | "diff" | "test"))
+}
+
 pub(crate) struct Words<'a>(&'a str);
 
 impl<'a> Words<'a> {
@@ -362,6 +396,29 @@ mod tests {
             stages("echo a\\|b &>log || rg a#b >|out\n# skip ; x\ncat f").collect::<Vec<_>>(),
             ["echo a\\|b &>log", "rg a#b >|out", "cat f"]
         );
+    }
+
+    #[test]
+    fn exit_one_is_an_answer_only_for_a_search_that_decides_the_exit_code() {
+        for cmd in [
+            "rg x src", "grep -q 'a && b; c | d' f", "diff a b", "test -f x", "[ -f x ]", "[[ -f x ]]",
+            r"C:\tools\rg.exe x", "timeout 30 rg x src", "env LC_ALL=C grep x f", "LC_ALL=C grep x f",
+            "cat f | grep x", "cat f |& grep x", "git log |\n  grep x", "grep x f 2>&1 | grep y",
+            "diff <(sort a) <(sort b)", "grep x $(cat list; echo f) 2>/dev/null",
+            "# find it; now\n\nrg x src # done && dusted\n",
+        ] {
+            assert!(exit_one_is_an_answer(cmd), "{cmd}");
+        }
+        for cmd in [
+            "", "cargo check", "echo grep x", "grep x f | sort", "sh -c 'grep x f'",
+            "false && grep x f", "grep x f && echo y", "grep x f || false", "false; grep x f",
+            "false\ngrep x f", "cd d && rg x", "set -o pipefail; false | grep x f", "sleep 1 & grep x f",
+            "grep x f &", "! grep x f", "! cat f | grep x", "(grep x f)", "(false; grep x f)",
+            "{ grep x f; }", "if false; then :; else grep x f; fi", "case a in a) grep x f;; esac",
+            "for f in a; do grep x $f; done",
+        ] {
+            assert!(!exit_one_is_an_answer(cmd), "{cmd}");
+        }
     }
 
     #[test]

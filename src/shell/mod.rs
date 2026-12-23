@@ -178,6 +178,16 @@ impl RunOutput {
     pub(crate) fn failed(&self) -> bool {
         self.exit_code != 0 || self.timed_out
     }
+
+    /// `failed` for reports about `cmd`: a silent exit 1 of a search, `diff` or `test` is its
+    /// answer, not an error. Dependent jobs and `fail_fast` go by the exit code (`failed`).
+    pub(crate) fn command_failed(&self, cmd: &str) -> bool {
+        self.failed()
+            && !(self.exit_code == 1
+                && !self.timed_out
+                && self.stderr.trim().is_empty()
+                && crate::command_analysis::exit_one_is_an_answer(cmd))
+    }
 }
 
 /// Single job in a `run_batch` fan-out or DAG.

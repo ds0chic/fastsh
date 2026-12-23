@@ -125,7 +125,7 @@ pub fn format_budgeted_batch_measured_opt(
     let mut counts = BatchCounts::default();
     let mut items = Vec::with_capacity(jobs.len());
     for (i, (job, result)) in jobs.iter().zip(&batch.results).enumerate() {
-        counts.record(result);
+        counts.record(&job.cmd, result);
         items.push(JobText::new(i, job, result, compact));
     }
     let mut footer = String::with_capacity(80);
