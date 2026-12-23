@@ -23,6 +23,9 @@ use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTU
 #[cfg(test)]
 #[path = "runner_win/bash_choice.rs"]
 mod bash_choice;
+#[cfg(test)]
+#[path = "runner_win/git_msys.rs"]
+mod git_msys;
 
 const FLAG_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_LIMIT: Duration = Duration::from_millis(150);

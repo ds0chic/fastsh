@@ -56,6 +56,8 @@ use windows_sys::Win32::System::Threading::{
     WT_EXECUTEONLYONCE,
 };
 
+use git_msys::MAX_WIN32_CMDLINE_UTF16;
+
 use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 
 #[link(name = "kernel32")]
@@ -76,7 +78,6 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2696,6 +2697,73 @@ mod tests {
             assert_eq!(resolve_all_executables(bash, &base, &only), all);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn arguments_reach_installed_msys_programs_unchanged() {
+        let git = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("Git");
+        let bin = git.join("usr").join("bin");
+        if !bin.join("msys-2.0.dll").is_file() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "Git for Windows is missing");
+            eprintln!("skipped: Git for Windows is not installed");
+            return;
+        }
+        // Wildcards that leaked to the runtime would match these files.
+        let cwd = std::env::temp_dir().join(format!("fastsh_rw_msys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("a.md"), "ab\n").unwrap();
+        std::fs::write(cwd.join("b.md"), "ab\n").unwrap();
+
+        let run = |program: &Path, args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let out = run_external::<std::io::Empty>(
+                program, &args, &cwd, &cached_process_env(), None,
+                Some(Instant::now() + Duration::from_secs(60)), &AtomicBool::new(false), None,
+            ).unwrap();
+            assert_eq!(out.exit_code, 0, "{}: {}", program.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let mut values: Vec<String> = [
+            "", " ", "'", "~", "*", "*.md", "?.md", "[ab].md", "{a,b}.md", "~/x y", "@a.md", "@a.md x",
+            "$HOME `id`", r#"say "hi" it's"#, "a\tb", "a\nb", "a\r\nb", r"s/\(a\)/\1/", r"\bfoo bar\b",
+            r"\w+\s*", r"C:\My Docs\*.txt", r#"C:\a "b" c\"#, "C:/a b", "x: y", "中文 é 😀",
+        ].map(String::from).into();
+        for prefix in ["a", "a ", "C:", "C: "] {
+            for n in 1..=4 {
+                for suffix in ["", "b", "\"", "'", " ", "*", "n x"] {
+                    values.push(format!("{prefix}{}{suffix}", r"\".repeat(n)));
+                }
+            }
+        }
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let launcher = git.join("bin").join("bash.exe");
+        let shell = ["-c", r#"printf '<%s>' "$@""#, "name"];
+        let perl = ["-e", r#"print "<$_>" for @ARGV"#];
+        for (program, args) in [
+            (&bin.join("printf.exe"), &["<%s>"][..]),
+            (&bin.join("perl.exe"), &perl),
+            (&bin.join("bash.exe"), &shell),
+            (&launcher, &shell),
+        ] {
+            // One value at a time names the culprit, all together shows that they stay apart.
+            for value in values.iter().take(25) {
+                let got = run(program, &[args, &[*value]].concat());
+                assert_eq!(got, format!("<{value}>"), "{}", program.display());
+            }
+            let expected: String = values.iter().map(|v| format!("<{v}>")).collect();
+            assert_eq!(run(program, &[args, &values].concat()), expected, "{}", program.display());
+        }
+        assert_eq!(run(&bin.join("sed.exe"), &["-e", r"s/\(a\)b/[\1]/", "a.md"]), "[a]\n");
+
+        for (program, msys) in [
+            (bin.join("tar.exe"), true), (bin.join("sed.exe"), true), (bin.join("ssh.exe"), true),
+            (launcher, true), (git.join("bin").join("git.exe"), false), (git.join("cmd").join("git.exe"), false),
+            (resolve_comspec(&cached_process_env()), false),
+        ] {
+            assert_eq!(git_msys::applies(&program), msys, "{}", program.display());
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
