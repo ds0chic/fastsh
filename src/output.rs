@@ -577,6 +577,20 @@ pub(crate) fn is_hard_error_line(trimmed: &str) -> bool {
 }
 
 fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
+    is_error_report_lower(trimmed, lower) || lower.contains(" error ") || lower.contains(": error ")
+}
+
+/// Whether an error line reports a failure, not only mentions one as documentation,
+/// source code and change logs do.
+pub(crate) fn is_error_report(trimmed: &str) -> bool {
+    const LEVELS: [&str; 6] = ["ERROR", "FATAL", "FAILED", "FAILURE", "FAIL", "PANIC"];
+    is_error_report_lower(trimmed, &trimmed.to_ascii_lowercase())
+        || trimmed
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| LEVELS.contains(&word))
+}
+
+fn is_error_report_lower(trimmed: &str, lower: &str) -> bool {
     lower.starts_with("error:")
         || lower.starts_with("error[")
         || lower.starts_with("fatal:")
@@ -615,9 +629,7 @@ fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("例外:")
         || lower.contains(" [error]")
         || lower.contains(" [fatal]")
-        || lower.contains(" error ")
         || lower.contains(": error:")
-        || lower.contains(": error ")
         || lower.contains(": fatal error")
         || lower.contains("]: error")
 }
