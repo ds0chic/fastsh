@@ -134,7 +134,7 @@ enum Value {
     Null,
     Bool(bool),
     Number(Number),
-    /// A number that neither 64 bits nor a double can hold, as it was written.
+    /// A number with more digits than 64 bits or a double hold, as it was written.
     /// It prints and compares exactly; arithmetic rounds it to a double, as in jq 1.7.
     BigNumber(Box<str>),
     String(String),
@@ -266,11 +266,21 @@ impl<'de> Deserialize<'de> for Value {
     }
 }
 
-/// Whether a number token loses digits as `i64`, `u64` or `f64`.
+/// Whether a number token would print as another decimal once it is an integer or a double.
 fn is_big_number(token: &str) -> bool {
     let mantissa = token.split(['e', 'E']).next().unwrap_or(token);
-    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
-    digits > 17 && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).skip_while(|b| *b == b'0').count();
+    if digits <= 15 || token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok() {
+        return false;
+    }
+    // Most programs write the shortest digits that name a double, which are at most 17.
+    digits > 17
+        || !token
+            .parse()
+            .ok()
+            .and_then(Number::from_f64)
+            .map(|n| n.to_string())
+            .is_some_and(|short| short == token || jq_decimal(&short) == jq_decimal(token))
 }
 
 fn has_big_number(json: &str) -> bool {
@@ -290,7 +300,7 @@ fn has_big_number(json: &str) -> bool {
                 while bytes.get(i).is_some_and(|b| b.is_ascii_digit() || b"+-.eE".contains(b)) {
                     i += 1;
                 }
-                if i - start > 17 && is_big_number(&json[start..i]) {
+                if i - start > 15 && is_big_number(&json[start..i]) {
                     return true;
                 }
             }
@@ -413,44 +423,73 @@ thread_local! {
 
 const JQ_UNSUPPORTED_REGEX: &str = "a regular expression that the built-in engine cannot read as jq does";
 
-/// Whether the pattern has syntax that both this engine and jq's Oniguruma accept, but
-/// read differently: set operations and nested sets, possessive quantifiers, some escapes
-/// and some groups.
-fn jq_regex_differs(pattern: &str) -> bool {
+/// The members of POSIX classes, which are Unicode in jq and ASCII in this engine.
+const JQ_POSIX_CLASSES: &[(&str, &str)] = &[
+    ("alnum", r"\p{Alphabetic}\p{Nd}"),
+    ("alpha", r"\p{Alphabetic}"),
+    ("ascii", r"\x00-\x7F"),
+    ("blank", r"\p{Zs}\t"),
+    ("cntrl", r"\p{Cc}"),
+    ("digit", r"\d"),
+    ("graph", r"[^\s\p{Cc}\p{Cn}]"),
+    ("lower", r"\p{Lowercase}"),
+    ("print", r"[^\p{Cc}\p{Cn}\p{Zl}\p{Zp}]"),
+    ("punct", r"\p{P}\p{S}"),
+    ("space", r"\s"),
+    ("upper", r"\p{Uppercase}"),
+    ("word", r"\p{Alphabetic}\p{M}\p{Nd}\p{Pc}"),
+    ("xdigit", "0-9A-Fa-f"),
+];
+
+/// The pattern for this engine. `None` if it has syntax that jq's Oniguruma accepts too
+/// but reads differently: set operations and nested sets, possessive quantifiers, some
+/// escapes and some groups.
+fn jq_regex_pattern(pattern: &str) -> Option<String> {
     let bytes = pattern.as_bytes();
-    let (mut i, mut in_set, mut quantified) = (0, false, false);
+    let mut out = String::with_capacity(pattern.len());
+    let (mut i, mut copied, mut in_set, mut quantified) = (0, 0, false, false);
     while i < bytes.len() {
         let rest = &bytes[i..];
         let after_quantifier = std::mem::take(&mut quantified);
         match bytes[i] {
             b'\\' => {
                 match rest.get(1) {
-                    Some(b'<' | b'>' | b'v' | b'u' | b'U') => return true,
-                    Some(b'p' | b'P') if rest.get(2) != Some(&b'{') => return true,
-                    Some(b'b') if rest.get(2) == Some(&b'{') => return true,
+                    Some(b'<' | b'>' | b'v' | b'u' | b'U') => return None,
+                    Some(b'p' | b'P') if rest.get(2) != Some(&b'{') => return None,
+                    Some(b'b') if rest.get(2) == Some(&b'{') => return None,
                     _ => {}
                 }
                 i += 1;
             }
-            b'[' if in_set => match rest.starts_with(b"[:").then(|| pattern[i..].find(":]")).flatten() {
-                Some(end) => i += end + 1,
-                None => return true,
-            },
+            b'[' if in_set => {
+                let (name, after) = pattern[i..].strip_prefix("[:")?.split_once(":]")?;
+                let (caret, name) = name.strip_prefix('^').map_or(("", name), |name| ("^", name));
+                // jq refuses a class as the end of a range.
+                if after.starts_with('-') && !after.starts_with("-]") {
+                    return None;
+                }
+                let (_, members) = JQ_POSIX_CLASSES.iter().find(|(class, _)| *class == name)?;
+                out.push_str(&pattern[copied..i]);
+                out.push_str(&format!("[{caret}{members}]"));
+                copied = pattern.len() - after.len();
+                i = copied;
+                continue;
+            }
             b'[' => {
                 in_set = true;
                 i += usize::from(rest.get(1) == Some(&b'^'));
                 i += usize::from(bytes.get(i + 1) == Some(&b']'));
             }
             b']' => in_set = false,
-            b'&' | b'-' | b'~' if in_set && rest.get(1) == Some(&bytes[i]) => return true,
+            b'&' | b'-' | b'~' if in_set && rest.get(1) == Some(&bytes[i]) => return None,
             _ if in_set => {}
-            b'+' if after_quantifier => return true,
+            b'+' if after_quantifier => return None,
             b'*' | b'+' | b'?' | b'}' => quantified = true,
             b'(' if rest.get(1) == Some(&b'?') => {
                 // `(?P<name>` and flags such as `(?U)`.
                 let mut flags = rest[2..].iter().take_while(|b| b.is_ascii_alphabetic() || **b == b'-');
                 if flags.any(|b| !b"imsx-".contains(b)) {
-                    return true;
+                    return None;
                 }
                 i += 1;
             }
@@ -458,7 +497,8 @@ fn jq_regex_differs(pattern: &str) -> bool {
         }
         i += 1;
     }
-    false
+    out.push_str(&pattern[copied..]);
+    Some(out)
 }
 
 /// jq's `$` also matches before a final line break, which this engine cannot express.
@@ -486,19 +526,13 @@ fn jq_dollar_is_last(pattern: &str) -> Option<bool> {
 
 /// `None` if the built-in engine cannot stand in for jq's.
 fn jq_regex_test(pattern: &str, haystack: &str) -> Option<bool> {
-    // `[[:alpha:]]` is ASCII here and Unicode in jq.
-    if pattern.contains("[:") && !haystack.is_ascii() {
-        return None;
-    }
     JQ_REGEX_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if !cache.contains_key(pattern) {
             if cache.len() >= MAX_JQ_REGEX_CACHE {
                 cache.clear();
             }
-            let compiled = (!jq_regex_differs(pattern))
-                .then(|| RegexMatcherBuilder::new().build(pattern).ok())
-                .flatten();
+            let compiled = jq_regex_pattern(pattern).and_then(|p| RegexMatcherBuilder::new().build(&p).ok());
             cache.insert(pattern.to_string(), compiled);
         }
         let regex = cache.get(pattern)?.as_ref()?;
@@ -708,6 +742,8 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
     let exit_status = parsed.has("exit_status");
     let sort_keys = parsed.has("sort_keys");
     let files = parsed.into_positionals().into_iter().skip(1).collect::<Vec<_>>();
+    // As in jq, a bad record is reported and does not take the results of the others with it.
+    let mut code = 0;
 
     let roots = if null_input {
         vec![Value::Null]
@@ -720,7 +756,7 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
 
         let mut inputs: Vec<Value> = Vec::new();
         let mut raw_slurp_buf = String::new();
-        for t in targets {
+        'files: for t in targets {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
@@ -764,6 +800,7 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
                 }
             } else {
                 let first = inputs.len();
+                let mut bad = None;
                 let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
                 for item in de {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -772,8 +809,8 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
                     match item {
                         Ok(v) => inputs.push(v),
                         Err(e) => {
-                            let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
-                            return 4;
+                            bad = Some(e);
+                            break;
                         }
                     }
                 }
@@ -783,11 +820,19 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
                         match item.and_then(parse_exact) {
                             Ok(v) => inputs.push(v),
                             Err(e) => {
-                                let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
-                                return 4;
+                                bad = Some(e);
+                                break;
                             }
                         }
                     }
+                }
+                if let Some(e) = bad {
+                    let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
+                    code = 4;
+                    if slurp {
+                        return code;
+                    }
+                    break 'files;
                 }
             }
         }
@@ -801,19 +846,18 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
         }
     };
     let mut results = Vec::new();
-    for root in roots {
+    let several = roots.len() > 1;
+    for (n, root) in roots.iter().enumerate() {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
         }
-        match eval_jq_with_vars(&ast, &root, &vars, &ctx.stats.abort_flag) {
-            Ok(mut vals) => results.append(&mut vals),
-            Err(e) => {
-                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                    return 124;
-                }
-                let _ = stderr.write_line(&e);
-                return 5;
+        if let Err(e) = eval_jq_into(&ast, root, &vars, &ctx.stats.abort_flag, &mut results) {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
             }
+            let place = if several { format!(" (input {})", n + 1) } else { String::new() };
+            let _ = stderr.write_line(&format!("{e}{place}"));
+            code = if code == 0 { 5 } else { code };
         }
     }
 
@@ -848,7 +892,9 @@ pub(crate) fn run_prepared_jq<R: std::io::Read + ?Sized, W: std::io::Write + ?Si
     if !out.is_empty() {
         let _ = stdout.write_all(&out);
     }
-    if exit_status && (!last_truthy || results.is_empty()) {
+    if code != 0 {
+        code
+    } else if exit_status && (!last_truthy || results.is_empty()) {
         1
     } else {
         0
@@ -2356,6 +2402,35 @@ fn eval_jq_with_vars(
     eval_jq_depth(expr, input, 0, vars, abort)
 }
 
+/// Like `eval_jq_with_vars`, but `out` keeps what a filter gives before it fails:
+/// `.[] | f` prints the results for the elements before the bad one.
+fn eval_jq_into(
+    expr: &JqExpr,
+    input: &Value,
+    vars: &HashMap<String, Value>,
+    abort: &AtomicBool,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    match expr {
+        JqExpr::Pipe(l, r) => {
+            let mut mid = Vec::new();
+            let ended = eval_jq_into(l, input, vars, abort, &mut mid);
+            for m in &mid {
+                eval_jq_into(r, m, vars, abort, out)?;
+            }
+            ended
+        }
+        JqExpr::Comma(l, r) => {
+            eval_jq_into(l, input, vars, abort, out)?;
+            eval_jq_into(r, input, vars, abort, out)
+        }
+        _ => {
+            out.append(&mut eval_jq_with_vars(expr, input, vars, abort)?);
+            Ok(())
+        }
+    }
+}
+
 /// An index or slice bound; `round` applies to a fraction.
 fn jq_index_number(n: &Number, round: fn(f64) -> f64) -> Option<isize> {
     let whole = |f: f64| {
@@ -2404,7 +2479,7 @@ fn jq_index_into(
 ) -> Result<(), String> {
     match (target, key) {
         (Value::Array(arr), Value::Number(n)) => {
-            let Some(idx) = jq_index_number(n, f64::floor) else {
+            let Some(idx) = jq_index_number(n, f64::trunc) else {
                 if opt {
                     return Ok(());
                 }
@@ -3010,6 +3085,7 @@ fn eval_jq_depth(
                         (Value::Array(a), Value::Number(n)) => {
                             n.as_f64().is_some_and(|idx| idx > -1.0 && idx.trunc() < a.len() as f64)
                         }
+                        (Value::Null, _) => false,
                         _ => {
                             return Err(format!(
                                 "jq: cannot check whether {} has a {} key",
@@ -4582,6 +4658,11 @@ mod tests {
             (".[1.2:2.7],.[1.7],.[-2:]", "[1,2,3,4]", "[2,3] 2 [3,4]"),
             ("flatten(1.5)", "[1,[2,[3]]]", "[1,2,3]"),
             ("has(1.5),has(2),has(-1)", "[1,2]", "true false false"),
+            (r#"has("a"),has(0)"#, "null", "false false"),
+            (".[-0.5],.[-1.5]", "[1,2,3]", "1 3"),
+            (".[],.[0]+0", "[99999999999999.99,34038.699194035918,123456789012345.67,5.3163e-25]",
+                "99999999999999.99 34038.699194035918 123456789012345.67 5.3163e-25 99999999999999.98"),
+            (".[0]==34038.699194035918,.[0]==34038.699194035915", "[34038.699194035918]", "true false"),
             (r#""ab"*2.5"#, "null", r#""abab""#),
             // Digits beyond 64 bits and doubles survive unless they are computed with.
             (".", id, id),
@@ -4609,19 +4690,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn jq_reports_a_bad_record_and_prints_the_results_of_the_others() {
+        for (command, code, stdout, stderr) in [
+            (r#"printf '{"n":"xa"}\n{"i":2}\n{"n":"xb"}\n' | jq -c 'select(.n|startswith("x"))'"#, 5,
+                "{\"n\":\"xa\"}\n{\"n\":\"xb\"}\n",
+                "jq: startswith requires string inputs, got null and string (input 2)\n"),
+            // Within a record the rest is lost, as in jq.
+            (r#"printf '[1,"a",3]\n[4]' | jq '.[]|(-., 0)'"#, 5, "-1\n0\n-4\n0\n", "jq: string cannot be negated (input 1)\n"),
+            (r#"printf '[1,"a",3]' | jq -e '.[]|-.'"#, 5, "-1\n", "jq: string cannot be negated\n"),
+            (r#"printf '[1,"a"]' | jq '[.[]|-.]'"#, 5, "", "jq: string cannot be negated\n"),
+            ("printf '1\\n{oops\\n2' | jq .", 4, "1\n", "jq: JSON parse error: key must be a string at line 2 column 2\n"),
+            ("printf '18446744073709551617\\n{oops\\n2' | jq .", 4, "18446744073709551617\n",
+                "jq: JSON parse error: key must be a string at line 2 column 2\n"),
+            ("printf '1\\n{oops\\n2' | jq -s .", 4, "", "jq: JSON parse error: key must be a string at line 2 column 2\n"),
+        ] {
+            let result = crate::shell::run_command(command, None, None).await.unwrap();
+            assert_eq!((result.exit_code, result.stdout.as_str(), result.stderr.as_str()), (code, stdout, stderr), "{command}");
+        }
+    }
+
     #[test]
     fn jq_regex_answers_like_jq_or_not_at_all() {
         for (pattern, text, expected) in [
             ("a.c", "xabcx", true), ("^b", "a\nb", false), ("(?m)^b", "a\nb", true), ("(?i)ABC", "abc", true),
             ("[]a]", "]", true), ("[^]a]", "]", false), ("a$", "a\n", true), ("(a$|b)", "a\n", true), ("^$", "\n", true),
-            ("[$]", "a\n", false), ("a\\$", "a\n", false), ("[[:alpha:]]+", "ab", true), ("\\d{2}\\.", "12.", true),
+            ("[$]", "a\n", false), ("a\\$", "a\n", false), ("[[:alpha:]]+", "ab", true), ("[[:alpha:]]", "中", true),
+            ("[[:space:]]", "中文 标题", true), ("[[:digit:]x]", "中文", false), ("^[[:^punct:]]+$", "中。", false),
+            ("[^[:upper:]0-9]", "É1", false), ("(?i)[[:upper:]]", "é", true), ("^[[:graph:]]+$", "中文 a", false),
+            ("[[:alpha:]&]", "&", true), ("[]ab]", "\u{e9}", false), ("\\d{2}\\.", "12.", true),
         ] {
             assert_eq!(jq_regex_test(pattern, text), Some(expected), "{pattern:?} on {text:?}");
         }
         // Read differently, or not at all, by the built-in engine: a real jq has to answer.
         for pattern in [
             "foo(?=bar)", "(a)\\1", "(", "[a&&b]", "[[a]b]", "[a--b]", "a++", "a{2}+", "\\<a", "\\pL", "\\u0041",
-            "\\v", "\\Z", "(?P<x>a)", "(?U)a*", "a\\b{start}",
+            "\\v", "\\Z", "(?P<x>a)", "(?U)a*", "a\\b{start}", "[[:foo:]]", "[[:alpha:]-z]", "[a-[:alpha:]]", "[[:alpha]",
         ] {
             let filter = format!("test({})", serde_json::to_string(pattern).unwrap());
             assert!(matches!(JqPlan::prepare(&[filter]), JqPlan::Unsupported(..)), "{pattern}");
@@ -4632,7 +4736,6 @@ mod tests {
         for filter in [r#"test(["a","i"])"#, "test(1)", "map(select(.x|test(null)))"] {
             assert!(matches!(JqPlan::prepare(&[filter.to_string()]), JqPlan::Unsupported(..)), "{filter}");
         }
-        assert_eq!(jq_regex_test("[[:alpha:]]", "é"), None);
         assert_eq!(jq_regex_test("a$\\n", "a\n"), None);
     }
 
