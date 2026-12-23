@@ -2550,24 +2550,35 @@ fn append_spill_note(mut rendered: String, budget: usize, path: &str) -> String 
     rendered
 }
 
-/// How many lines of `text[omitted]` report an error, and the first of them.
+/// Looking for errors takes far longer than cutting the output, so it stops after this.
+const MAX_ERROR_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many lines of `text[omitted]` report an error, the first of them, and where the
+/// lines begin that were not checked.
 fn omitted_errors_note(text: &str, omitted: std::ops::Range<usize>, max_line: usize) -> Option<String> {
     // The rest of a line that is shown in part is not a line.
     let start = match text[..omitted.start].ends_with('\n') {
         true => omitted.start,
         false => omitted.start + text[omitted.clone()].find('\n')? + 1,
     };
+    let limit = floor_char_boundary(text, start + MAX_ERROR_SCAN_BYTES);
+    let end = if limit < omitted.end { start + text[start..limit].rfind('\n').map_or(0, |n| n + 1) } else { omitted.end };
+    let line_number = |at: usize| layout::line_breaks(&text[..at]) + 1;
+    let unchecked = if end < omitted.end { format!("lines from L{} on not checked for errors", line_number(end)) } else { String::new() };
     let mut lower = String::new();
-    let mut errors = text[start..omitted.end].lines().enumerate().filter(|(_, line)| {
+    let mut errors = text[start..end].lines().enumerate().filter(|(_, line)| {
         let line = line.trim();
         analyze_signal_line_with_buf(line, &mut lower).level == SignalLevel::Error && is_error_report(line)
     });
-    let (idx, line) = errors.next()?;
+    let Some((idx, line)) = errors.next() else {
+        return (!unchecked.is_empty()).then(|| format!("\n[{unchecked}]"));
+    };
     let line = line.trim();
     let shown = &line[..floor_char_boundary(line, max_line)];
     let more = if shown.len() < line.len() { "…" } else { "" };
-    let number = layout::line_breaks(&text[..start]) + idx + 1;
-    Some(format!("\n[{} error line(s) not shown, the first at L{number}: {shown}{more}]", errors.count() + 1))
+    let number = line_number(start) + idx;
+    let (plus, unchecked) = if unchecked.is_empty() { ("", unchecked) } else { ("+", format!("; {unchecked}")) };
+    Some(format!("\n[{}{plus} error line(s) not shown, the first at L{number}: {shown}{more}{unchecked}]", errors.count() + 1))
 }
 
 /// Start and end of an output too long to look at its structure, within `budget`.
@@ -2575,7 +2586,7 @@ fn sample_huge_output(text: &str, footer: &str, budget: usize) -> String {
     let footer = if budget > footer.len() + 24 { footer } else { "" };
     let room = budget.saturating_sub(footer.len());
     let max_line = (room / 8).min(240);
-    let reserve = max_line + 80;
+    let reserve = max_line + if text.len() > MAX_ERROR_SCAN_BYTES { 130 } else { 80 };
     if let Some((sample, omitted)) = head_tail_sample(text, room.saturating_sub(reserve), "") {
         if let Some(note) = omitted_errors_note(text, omitted, max_line) {
             return format!("{}{note}{footer}", sample.trim_end_matches('\n'));
@@ -2889,6 +2900,28 @@ mod tests {
                     Some(_) => assert!(text.contains(" not shown, the first at L201: ERROR: disk 200 "), "{text}"),
                     None => assert!(!text.contains("not shown"), "{text}"),
                 }
+            }
+            render(&stdout, 100);
+        }
+        // Only so much is searched, and the note says where that ended.
+        let long = plain.repeat(5);
+        assert!(long.len() > MAX_ERROR_SCAN_BYTES + 100_000);
+        for (at, note) in [
+            (None, "\n[lines from L"),
+            (Some(150_000), "\n[1+ error line(s) not shown, the first at L150001: ERROR: disk; lines from L"),
+            (Some(290_000), "\n[lines from L"),
+        ] {
+            let stdout: String = long
+                .lines()
+                .enumerate()
+                .map(|(i, line)| if Some(i) == at { "ERROR: disk\n".to_string() } else { format!("{line}\n") })
+                .collect();
+            for budget in [600, 16384] {
+                let text = render(&stdout, budget);
+                let (_, rest) = text.split_once(note).unwrap_or_else(|| panic!("{note}: {text}"));
+                let (line, rest) = rest.split_once(" on not checked for errors]").unwrap();
+                assert!((150_002..290_001).contains(&line.parse::<usize>().unwrap()), "{text}");
+                assert!(rest.contains("full output saved to"), "{text}");
             }
             render(&stdout, 100);
         }
