@@ -60,12 +60,10 @@ use super::heredoc::{here_word, lift_heredocs, HerePart};
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
-    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, param_glob_strip,
-    parse_param_spec,
-    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
-    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
+    is_valid_var_assign_prefix, literal_simple_command, literal_word_text, lower_command,
+    param_glob_strip, parse_lowered, parse_param_spec, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
-    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
+    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable, SubshellOutput,
     ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
@@ -1903,14 +1901,9 @@ fn eval_param_sub_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command(&snippet);
-        let p_mr = preprocess_multiple_redirects(&p1, table)?;
-        let p2 = preprocess_param_expansions(&p_mr)?;
-        let p3 = preprocess_arithmetic(&p2)?;
-        let dummy = format!("__w \"{p3}\"");
+        let dummy = format!("__w \"{}\"", lower_command(&snippet, table)?);
         validate_shell_complexity(&dummy)?;
-        let mut parsed =
-            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+        let mut parsed = parse_lowered(&dummy)?;
         uppercase_var_names(&mut parsed);
         // Run the same checks on nested parameter snippets as on the outer
         // command. Windows also checks output paths outside a restricted
@@ -2848,13 +2841,13 @@ async fn eval_here_text(
     Ok(out)
 }
 
+/// As in bash, a substitution in a target or here text has the streams that the
+/// redirects before it opened.
 #[allow(clippy::too_many_arguments)]
 async fn apply_redirect_specs_async(
     specs: Vec<MultiRedirSpec>,
     eval_state: &mut ShellState,
     changes: &mut Vec<EnvChange>,
-    orig_stdin: &ShellPipeReader,
-    orig_stderr: &ShellPipeWriter,
     run_stdin: &mut ShellPipeReader,
     run_stdout: &mut ShellPipeWriter,
     run_stderr: &mut ShellPipeWriter,
@@ -2887,8 +2880,8 @@ async fn apply_redirect_specs_async(
                     let text = eval_here_text(
                         parts,
                         eval_state,
-                        orig_stdin,
-                        orig_stderr,
+                        run_stdin,
+                        run_stderr,
                         table,
                         ctx.root.as_deref(),
                     )
@@ -2908,8 +2901,8 @@ async fn apply_redirect_specs_async(
                     false,
                     eval_state,
                     changes,
-                    orig_stdin.clone(),
-                    orig_stderr.clone(),
+                    run_stdin.clone(),
+                    run_stderr.clone(),
                     table,
                     ctx.root.as_deref(),
                     0,
@@ -3128,8 +3121,10 @@ fn is_export_assignment(prefix: &[OsString], word: &parser::Word) -> bool {
 }
 
 tokio::task_local! {
-    // Takes the exit status of the subshell that `execute_redirected_subshell` runs.
+    // Takes the exit status of the subshell that `execute_subshell_entry` runs.
     static SUBSHELL_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<i32>>>;
+    // The output of a `SubshellOutput::Container` for the part that writes it.
+    static CONTAINER_STDOUT: std::cell::Cell<Option<ShellPipeWriter>>;
 }
 
 struct SubshellDoneCommand;
@@ -3148,15 +3143,17 @@ impl ShellCommand for SubshellDoneCommand {
     }
 }
 
-/// Runs `( list ) > file` with a file that we open, not deno.
+/// Runs `( list ) > file` with a file that we open, not deno, or a part of a
+/// pipeline that `contain_pipeline` took out.
 ///
 /// `execute_with_pipes` kills the caller's whole tree if its list fails, and it
 /// waits for background jobs, which a subshell leaves to its parent. So run
 /// `( list ) && done || done`: `done` reports the status and always succeeds.
-async fn execute_redirected_subshell(
+async fn execute_subshell_entry(
     list: SequentialList,
-    redirect: parser::Redirect,
+    redirect: Option<parser::Redirect>,
     has_async: bool,
+    output: SubshellOutput,
     context: ShellCommandContext,
     ctx: ExecCtx,
     table: RewriteTable,
@@ -3166,14 +3163,17 @@ async fn execute_redirected_subshell(
     let mut stdin = context.stdin.clone();
     let mut stdout = context.stdout.clone();
     let mut stderr = context.stderr.clone();
-    let opened = match single_redirect_to_spec(redirect) {
+    if output == SubshellOutput::Contained {
+        if let Ok(Some(container)) = CONTAINER_STDOUT.try_with(|cell| cell.take()) {
+            stdout = container;
+        }
+    }
+    let opened = match redirect.map_or(Ok(None), single_redirect_to_spec) {
         Ok(spec) => {
             apply_redirect_specs_async(
                 spec.into_iter().collect(),
                 &mut state,
                 &mut Vec::new(),
-                &context.stdin,
-                &context.stderr,
                 &mut stdin,
                 &mut stdout,
                 &mut stderr,
@@ -3217,9 +3217,13 @@ async fn execute_redirected_subshell(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     // A task of its own keeps nested subshells from using up the stack.
-    let jobs = tokio::task::spawn_local(SUBSHELL_DONE.scope(
-        std::cell::Cell::new(Some(tx)),
-        execute_with_pipes(list, state, stdin, stdout, stderr),
+    let container = (output == SubshellOutput::Container).then(|| stdout.clone());
+    let jobs = tokio::task::spawn_local(CONTAINER_STDOUT.scope(
+        std::cell::Cell::new(container),
+        SUBSHELL_DONE.scope(
+            std::cell::Cell::new(Some(tx)),
+            execute_with_pipes(list, state, stdin, stdout, stderr),
+        ),
     ));
     match rx.await {
         Ok(code) if has_async => ExecuteResult::Continue(code, Vec::new(), vec![jobs]),
@@ -3247,11 +3251,12 @@ impl ShellCommand for WordExecCommand {
             .and_then(|a| a.to_str())
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
-        if let Some(RewriteEntry::Subshell { list, redirect, has_async }) = entry {
-            return execute_redirected_subshell(
+        if let Some(RewriteEntry::Subshell { list, redirect, has_async, output }) = entry {
+            return execute_subshell_entry(
                 list,
                 redirect,
                 has_async,
+                output,
                 context,
                 self.ctx.clone(),
                 self.table.clone(),
@@ -3329,8 +3334,6 @@ impl ShellCommand for WordExecCommand {
                         specs,
                         &mut eval_state,
                         &mut changes,
-                        &context.stdin,
-                        &context.stderr,
                         &mut run_stdin,
                         &mut run_stdout,
                         &mut run_stderr,
@@ -3434,8 +3437,6 @@ impl ShellCommand for MultiRedirExecCommand {
                 specs,
                 &mut eval_state,
                 &mut changes,
-                &context.stdin,
-                &context.stderr,
                 &mut run_stdin,
                 &mut run_stdout,
                 &mut run_stderr,
@@ -5049,7 +5050,7 @@ impl ExternalWinCommand {
 // Command Execution & Dispatch
 // ============================================================================
 
-fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+pub(super) fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
@@ -5834,15 +5835,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let mut rewrite_table = RewriteTable::default();
     let lifted_cmd = lift_heredocs(cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(&lifted_cmd);
-    let multi_cmd =
-        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let param_cmd =
-        preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
-    let arith_cmd =
-        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    let lowered_cmd = lower_command(&lifted_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
+    let mut list = parse_lowered(&lowered_cmd).map_err(anyhow::Error::msg)?;
 
     let mut ast_info = AstWalkInfo {
         has_dynamic_command: rewrite_table.here_runs_commands(),
@@ -5987,6 +5981,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     custom_commands,
                     kill_signal.clone(),
                 );
+                state.apply_change(&EnvChange::SetShellVar("?".into(), "0".into()));
                 // Seed once after request overrides and Windows key normalization.
                 // Bare and braced expansions share this non-exported shell variable;
                 // an explicit empty HOME wins and a later `unset HOME` stays unset.

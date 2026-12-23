@@ -3,12 +3,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use deno_task_shell::parser::{
-    self, CommandInner, IoFile, PipelineInner, Sequence, SequentialList, WordPart,
+    self, CommandInner, IoFile, Pipeline, PipelineInner, Sequence, SequentialList, WordPart,
 };
 
 use crate::args::{ArgType, FlagSpec, ParseOptions, PosixArgParser};
 
-use super::exec::{is_builtin_name, is_control_flow_builtin, sequential_list_has_async};
+use super::exec::{format_shell_parse_error, is_builtin_name, is_control_flow_builtin, sequential_list_has_async};
 use super::fence::{
     canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
     is_null_device, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
@@ -465,7 +465,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
     }
 }
 
-fn native_word_prefix(bytes: &[u8]) -> bool {
+pub(super) fn native_word_prefix(bytes: &[u8]) -> bool {
     matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
         || match_unc_start(bytes, 0, false)
 }
@@ -674,6 +674,10 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
     i
 }
 
+/// The parser takes a `\` before these itself, or `preprocess_command` rewrites it.
+pub(super) const PARSER_ESCAPES: [char; 16] =
+    ['$', '`', '"', '\'', '~', '(', ')', ';', '&', '|', '<', '>', ' ', '\t', '\r', '\n'];
+
 /// Whether an unquoted `\` in front of `rest` only quotes the next character, which
 /// `deno_task_shell` does not know for these characters. `word` is what the word
 /// holds before the `\`. On Unix this is bash's rule. On Windows `\` also separates
@@ -683,9 +687,8 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
 ///   are escapes, while `src\*.rs` is a glob in `src`.
 /// - in the rest of a word that began with such an escape (`\*foo\*`)
 /// - in `\\` before an expansion or a double quote (`dir\\$name`)
-fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
-    // The parser takes these escapes itself, or `preprocess_command` rewrites them.
-    if rest.starts_with(['$', '`', '"', '\'', '~', '(', ')', ';', '&', '|', '<', '>', ' ', '\t', '\r', '\n']) {
+pub(super) fn drops_backslash(word: &str, rest: &str, windows: bool) -> bool {
+    if rest.starts_with(PARSER_ESCAPES) {
         return false;
     }
     if !windows {
@@ -1171,8 +1174,24 @@ pub(super) fn unescape_backtick_body(raw: &str, in_dq: bool) -> String {
 // preservation for `cd`/`export`/`exit`/`${x:=v}`, shared `--root` AST walk).
 // Subshell groups `(...) >a 2>b` are already subshells and wrap cleanly as
 // nested single-redirect subshells `(((...)) 2>b) >a`. Commands with 0 or 1
-// redirect stay byte-for-byte unchanged, except those that read a here text
-// (see `heredoc.rs`): bash takes that redirect anywhere on the line.
+// redirect stay as they are, except those that read a here text (see
+// `heredoc.rs`) or have a word after the redirect or right in front of it. The
+// parser ends a command after its redirect and would run a word that follows as
+// the next command.
+//
+// It does that wherever a separator is missing, also in `echo a (b)`. So every
+// real `;` is written as `LIST_END`, and `parse_lowered` refuses a list item that
+// ends without one.
+
+/// A `;` that the parser reports as the end of a line (`ends_line`).
+const LIST_END: &str = ";\t\n";
+
+/// Keywords that start or end a compound command in bash. The parser refuses the
+/// second half itself, but not behind a redirect that was in front of them.
+const UNSUPPORTED_KEYWORDS: [&str; 17] = [
+    "{", "}", "[[", "function", "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "select",
+];
 
 const MAX_MULTI_REDIRECTS: usize = 8;
 
@@ -1249,7 +1268,7 @@ fn mr_skip_dq(s: &str, start: usize) -> usize {
             continue;
         }
         if matches!(b, b'$' | b'`') {
-            if let Some(end) = mr_atom_end(s, i) {
+            if let Some(end) = mr_atom_end(s, i, true) {
                 i = end;
                 continue;
             }
@@ -1259,7 +1278,7 @@ fn mr_skip_dq(s: &str, start: usize) -> usize {
     s.len()
 }
 
-fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
+fn mr_atom_end(s: &str, i: usize, in_dq: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     match bytes[i] {
         b'\'' => Some(mr_skip_sq(s, i)),
@@ -1269,7 +1288,7 @@ fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
             if bytes[i..].starts_with(b"$((") {
                 Some(find_arith_close(s, i).unwrap_or(s.len()))
             } else if bytes[i..].starts_with(b"${") {
-                Some(find_param_close(s, i, false).unwrap_or(s.len()))
+                Some(find_param_close(s, i, in_dq).unwrap_or(s.len()))
             } else if bytes[i..].starts_with(b"$(") {
                 Some(find_cmd_subst_close(s, i + 1).unwrap_or(s.len()))
             } else {
@@ -1285,7 +1304,7 @@ fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
     let mut i = open + 1;
     let mut depth = 1usize;
     while i < bytes.len() {
-        if let Some(end) = mr_atom_end(s, i) {
+        if let Some(end) = mr_atom_end(s, i, false) {
             i = end;
             continue;
         }
@@ -1317,7 +1336,7 @@ fn mr_word_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
     let mut i = start;
     while i < bytes.len() {
-        if let Some(end) = mr_atom_end(s, i) {
+        if let Some(end) = mr_atom_end(s, i, false) {
             i = end;
             continue;
         }
@@ -1371,8 +1390,13 @@ fn mr_try_transform_subst(
         return Ok(Some(e));
     }
     if bytes[i..].starts_with(b"$((") {
-        let e = find_arith_close(s, i).unwrap_or(s.len());
-        out.push_str(&s[i..e]);
+        let Some(e) = find_arith_close(s, i) else {
+            out.push_str(&s[i..]);
+            return Ok(Some(s.len()));
+        };
+        out.push_str("$((");
+        out.push_str(&mr_transform_substs_only(&s[i + 3..e - 2], table)?);
+        out.push_str("))");
         return Ok(Some(e));
     }
     if bytes[i..].starts_with(b"${") {
@@ -1462,7 +1486,7 @@ fn mr_unsupported(start: usize, end: usize, seg: &str) -> RawMultiRedir {
         op: MultiRedirOp::Input,
         raw_target: None,
         unsupported: Some(format!(
-            "shell parse error: unsupported redirection `{}` with multiple redirects; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file",
+            "shell parse error: unsupported redirection `{}`; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file",
             &seg[start..end]
         )),
     }
@@ -1504,6 +1528,10 @@ fn mr_parse_redirect(
                 let mut e = after;
                 while e < bytes.len() && bytes[e].is_ascii_digit() {
                     e += 1;
+                }
+                let word_end = mr_word_end(seg, e);
+                if word_end > e {
+                    return Some((mr_unsupported(span_start, word_end, seg), word_end));
                 }
                 let to: Option<u32> = seg[after..e].parse().ok();
                 if !is_output {
@@ -1615,7 +1643,7 @@ fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
             i = mr_matching_paren(seg, i).map_or(bytes.len(), |c| c + 1);
             continue;
         }
-        if let Some(end) = mr_atom_end(seg, i) {
+        if let Some(end) = mr_atom_end(seg, i, false) {
             if token_start.is_none() {
                 token_start = Some(i);
             }
@@ -1707,7 +1735,8 @@ enum MrHeadKind {
     Command,
 }
 
-fn mr_prefix_walk(body: &str) -> (usize, MrHeadKind) {
+/// Skips `!` and assignments. As in bash, `!` is a command name after a redirect.
+fn mr_prefix_walk(body: &str, first_redirect: usize) -> (usize, MrHeadKind) {
     let mut i = 0usize;
     let mut prefix_end = 0usize;
     loop {
@@ -1723,7 +1752,7 @@ fn mr_prefix_walk(body: &str) -> (usize, MrHeadKind) {
             return (prefix_end, MrHeadKind::Command);
         }
         let tok = &body[i..e];
-        if tok == "!"
+        if (tok == "!" && i < first_redirect)
             || (!tok.starts_with('\'')
                 && !tok.starts_with('"')
                 && is_valid_var_assign_prefix(tok))
@@ -1739,21 +1768,112 @@ fn mr_prefix_walk(body: &str) -> (usize, MrHeadKind) {
 fn parse_redirect_target_word(raw_target: &str) -> Result<parser::Word, String> {
     let p = preprocess_param_expansions(raw_target)?;
     let a = preprocess_arithmetic(&p)?;
-    let dummy = format!("__r >{a}");
-    let mut parsed = parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+    let mut parsed = parse_lowered(&format!("__r >{a}"))?;
     uppercase_var_names(&mut parsed);
-    let Some(item) = parsed.items.pop() else {
-        return Err("shell parse error: invalid redirect target".to_string());
+    let target = match parsed.items.pop().map(|item| item.sequence) {
+        Some(Sequence::Pipeline(Pipeline { inner: PipelineInner::Command(cmd), .. })) => {
+            cmd.redirect.map(|r| r.io_file)
+        }
+        _ => None,
     };
-    let Sequence::Pipeline(pipe) = item.sequence else {
-        return Err("shell parse error: invalid redirect target".to_string());
-    };
-    let PipelineInner::Command(cmd) = pipe.inner else {
-        return Err("shell parse error: invalid redirect target".to_string());
-    };
-    match cmd.redirect.map(|r| r.io_file) {
+    match target {
         Some(IoFile::Word(w)) => Ok(w),
         _ => Err("shell parse error: invalid redirect target".to_string()),
+    }
+}
+
+/// Every rewrite of command text that the parser needs, after `lift_heredocs`.
+pub(super) fn lower_command(cmd: &str, table: &RewriteTable) -> Result<String, String> {
+    let cmd = preprocess_multiple_redirects(&preprocess_command(cmd), table)?;
+    let cmd = preprocess_param_expansions(&cmd)?;
+    Ok(preprocess_arithmetic(&cmd)?.into_owned())
+}
+
+/// Refuses a `$(...)` or `$((...))` that cannot be evaluated.
+pub(super) fn check_substitution(text: &str) -> Result<(), String> {
+    let lowered = lower_command(text, &RewriteTable::default())?;
+    parse_lowered(&format!("__w \"{lowered}\"")).map(drop)
+}
+
+/// Parses `text`, which went through every rewrite of the command line.
+pub(super) fn parse_lowered(text: &str) -> Result<SequentialList, String> {
+    let list = parser::parse(text).map_err(|e| {
+        // The message names a line, and `LIST_END` adds some.
+        let e = parser::parse(&text.replace(LIST_END, ";")).err().unwrap_or(e);
+        format_shell_parse_error(e)
+    })?;
+    check_list(&list)?;
+    Ok(list)
+}
+
+/// Refuses what the parser takes for commands and bash does not: a command that
+/// follows another without a separator (see `LIST_END`), and shell keywords that
+/// the parser does not know. `cd x && { a; b; }` would run `b` in any case.
+fn check_list(list: &SequentialList) -> Result<(), String> {
+    let last = list.items.len().saturating_sub(1);
+    for (i, item) in list.items.iter().enumerate() {
+        if i < last && !item.is_async && !item.ends_line {
+            return Err("shell parse error: unexpected `(` inside a command, or text after `( ... )`; quote or escape `(` and `)` that are text, and put `;`, `&&` or `|` between commands (shell functions are not supported)".into());
+        }
+        check_sequence(&item.sequence)?;
+    }
+    Ok(())
+}
+
+fn check_sequence(seq: &Sequence) -> Result<(), String> {
+    match seq {
+        Sequence::ShellVar(ev) => check_parts(ev.value.parts()),
+        Sequence::Pipeline(p) => check_pipeline(&p.inner),
+        Sequence::BooleanList(b) => {
+            check_sequence(&b.current)?;
+            check_sequence(&b.next)
+        }
+    }
+}
+
+fn check_pipeline(inner: &PipelineInner) -> Result<(), String> {
+    match inner {
+        PipelineInner::Command(c) => check_command(c),
+        PipelineInner::PipeSequence(ps) => {
+            check_command(&ps.current)?;
+            check_pipeline(&ps.next)
+        }
+    }
+}
+
+fn check_command(cmd: &parser::Command) -> Result<(), String> {
+    if let Some(parser::Redirect { io_file: IoFile::Word(w), .. }) = &cmd.redirect {
+        check_parts(w.parts())?;
+    }
+    let simple = match &cmd.inner {
+        CommandInner::Simple(simple) => simple,
+        CommandInner::Subshell(sub) => return check_list(sub),
+    };
+    let lowered = simple.args.first().and_then(plain_word) == Some(MULTI_REDIR_INTERNAL);
+    if let Some(name) = simple.args.get(if lowered { 2 } else { 0 }).and_then(plain_word) {
+        if UNSUPPORTED_KEYWORDS.contains(&name) {
+            return Err(format!("shell parse error: `{name}` is not supported as a command; use `( ... )` for a group, `[ ... ]` or `test` for a condition, and `run_batch` (`cmds`) for several commands"));
+        }
+    }
+    for ev in &simple.env_vars {
+        check_parts(ev.value.parts())?;
+    }
+    simple.args.iter().try_for_each(|w| check_parts(w.parts()))
+}
+
+fn check_parts(parts: &[WordPart]) -> Result<(), String> {
+    parts.iter().try_for_each(|part| match part {
+        WordPart::Command(list) => check_list(list),
+        WordPart::Quoted(inner) => check_parts(inner),
+        WordPart::Brace(words) => words.iter().try_for_each(|w| check_parts(w.parts())),
+        _ => Ok(()),
+    })
+}
+
+fn plain_word(word: &parser::Word) -> Option<&str> {
+    match word.parts().as_slice() {
+        [WordPart::Text(text)] => Some(text),
+        _ => None,
     }
 }
 
@@ -1765,21 +1885,35 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         .redirs
         .iter()
         .any(|r| r.raw_target.as_deref().is_some_and(|raw| here_marker(raw).is_some()));
-    if (scan.redirs.len() <= 1 && !has_here) || scan.redirs.len() > MAX_MULTI_REDIRECTS {
+    let code_end = scan.comment_start.unwrap_or(seg.len());
+    let parser_takes_it = match scan.redirs.as_slice() {
+        [] => true,
+        [only] => {
+            !has_here
+                && !seg[only.start..].starts_with("0<")
+                // `echo a>f`; `echo $((2))>f` must not become `echo 2>f`.
+                && !seg[..only.start].ends_with(|c: char| !c.is_whitespace())
+                && seg[only.end..code_end].trim().is_empty()
+        }
+        redirs => redirs.len() > MAX_MULTI_REDIRECTS,
+    };
+    if parser_takes_it {
         return Ok(seg.to_string());
     }
     if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
         return Err(err);
     }
-    let code_end = scan.comment_start.unwrap_or(seg.len());
     let comment = &seg[code_end..];
     let code_part = &seg[..code_end];
     let lead_ws = &code_part[..code_part.len() - code_part.trim_start().len()];
-    let trail_ws = if comment.is_empty() {
-        &code_part[code_part.trim_end().len()..]
-    } else {
-        ""
-    };
+    let mut code_len = code_part.trim_end().len();
+    if code_len < code_part.len()
+        && code_part[..code_len].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+    {
+        // `\ ` is part of the last word.
+        code_len += mr_next_len(code_part, code_len);
+    }
+    let (code_part, trail_ws) = code_part.split_at(code_len);
 
     let mut body = String::with_capacity(code_part.len());
     let mut last = 0usize;
@@ -1789,7 +1923,7 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         last = r.end;
     }
     body.push_str(&code_part[last..]);
-    let (prefix_end, head_kind) = mr_prefix_walk(&body);
+    let (prefix_end, head_kind) = mr_prefix_walk(&body, scan.redirs[0].start);
     if has_here
         && (matches!(head_kind, MrHeadKind::None)
             || matches!(body[prefix_end..].split_whitespace().next(), Some("{" | "}")))
@@ -1801,6 +1935,13 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
     match head_kind {
         MrHeadKind::None => Ok(seg.to_string()),
         MrHeadKind::Subshell => {
+            let open = mr_skip_ws(&body, prefix_end);
+            // The parser reports words after the group and redirects before it.
+            if open >= scan.redirs[0].start
+                || mr_matching_paren(&body, open).is_none_or(|close| !body[close + 1..].trim().is_empty())
+            {
+                return Ok(seg.to_string());
+            }
             let mut wrapped = body.trim().to_string();
             for r in scan.redirs.iter().rev() {
                 wrapped = format!("({wrapped}) {}", r.canonical);
@@ -1829,8 +1970,8 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
                 });
             }
             let idx = table.push(RewriteEntry::MultiRedir(specs));
-            let prefix = body[..prefix_end].trim();
-            let rest = body[prefix_end..].trim();
+            let prefix = body[..prefix_end].trim_start();
+            let rest = body[prefix_end..].trim_start();
             let mut out = String::with_capacity(seg.len() + 32);
             out.push_str(lead_ws);
             if !prefix.is_empty() {
@@ -1853,10 +1994,6 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
     }
 }
 
-fn mr_at_comment_boundary(seg: &str) -> bool {
-    seg.is_empty() || seg.ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
-}
-
 fn mr_flush_segment(out: &mut String, seg: &mut String, table: &RewriteTable) -> Result<(), String> {
     if !seg.is_empty() {
         out.push_str(&mr_process_segment(seg, table)?);
@@ -1877,30 +2014,40 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
     let mut out = String::with_capacity(input.len() + 16);
     let mut seg = String::new();
     let mut i = 0usize;
+    // The byte before `i`, or `None` after something quoted or an expansion.
+    let mut prev = Some(b'\n');
     while i < bytes.len() {
         let b = bytes[i];
+        let before = prev.replace(b);
         if b == b'\'' {
+            prev = None;
             let e = mr_skip_sq(input, i);
             seg.push_str(&input[i..e]);
             i = e;
             continue;
         }
         if b == b'"' {
+            prev = None;
             let (t, e) = mr_transform_dq(input, i, table)?;
             seg.push_str(&t);
             i = e;
             continue;
         }
         if let Some(e) = mr_try_transform_subst(input, i, false, &mut seg, table)? {
+            prev = None;
             i = e;
             continue;
         }
         if b == b'(' {
             if let Some(close) = mr_matching_paren(input, i) {
+                if bytes[i + 1] == b'(' && mr_matching_paren(input, i + 1) == Some(close - 1) {
+                    return Err("shell parse error: `(( ... ))` is not supported; use `[ ... ]`, `x=$((...))` or `( ( ... ) )`".into());
+                }
                 seg.push('(');
                 seg.push_str(&mr_transform_list(&input[i + 1..close], table)?);
                 seg.push(')');
                 i = close + 1;
+                prev = Some(b')');
             } else {
                 seg.push('(');
                 i += 1;
@@ -1909,12 +2056,12 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
         }
         if b == b';' || b == b'\n' {
             mr_flush_segment(&mut out, &mut seg, table)?;
-            out.push(b as char);
+            out.push_str(if b == b';' { LIST_END } else { "\n" });
             i += 1;
             continue;
         }
         if b == b'&' {
-            if seg.ends_with('>') || seg.ends_with('<') || bytes.get(i + 1) == Some(&b'>') {
+            if matches!(before, Some(b'>' | b'<')) || bytes.get(i + 1) == Some(&b'>') {
                 seg.push('&');
                 i += 1;
             } else if bytes.get(i + 1) == Some(&b'&') {
@@ -1928,7 +2075,7 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             }
             continue;
         }
-        if b == b'|' {
+        if b == b'|' && before != Some(b'>') {
             mr_flush_segment(&mut out, &mut seg, table)?;
             if bytes.get(i + 1) == Some(&b'|') {
                 out.push_str("||");
@@ -1942,7 +2089,7 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
             }
             continue;
         }
-        if b == b'#' && mr_at_comment_boundary(&seg) {
+        if b == b'#' && before.is_some_and(is_shell_op_byte) {
             let start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += mr_next_len(input, i);
@@ -4573,6 +4720,15 @@ fn pipeline_has_lowercase_shell_var(inner: &PipelineInner) -> bool {
     }
 }
 
+/// Where a `RewriteEntry::Subshell` writes. See `contain_pipeline`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubshellOutput {
+    Own,
+    /// Hands its output over to the `Contained` part inside.
+    Container,
+    Contained,
+}
+
 #[derive(Clone)]
 pub(super) enum RewriteEntry {
     SetVar(parser::EnvVar),
@@ -4582,8 +4738,9 @@ pub(super) enum RewriteEntry {
     },
     Subshell {
         list: SequentialList,
-        redirect: parser::Redirect,
+        redirect: Option<parser::Redirect>,
         has_async: bool,
+        output: SubshellOutput,
     },
     MultiRedir(Vec<MultiRedirSpec>),
     Here(Vec<HerePart>),
@@ -4816,12 +4973,18 @@ pub(super) fn rewrite_shell_words_into(
     table: &RewriteTable,
     under_root: bool,
 ) {
+    rewrite_words_list(list, table, under_root, false);
+}
+
+/// `piped`: the output goes to another command, which may stop reading, or to a
+/// file, which may be on a full disk.
+fn rewrite_words_list(list: &mut SequentialList, table: &RewriteTable, under_root: bool, piped: bool) {
     for item in &mut list.items {
-        rewrite_words_sequence(&mut item.sequence, table, under_root);
+        rewrite_words_sequence(&mut item.sequence, table, under_root, piped);
     }
 }
 
-fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool) {
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: bool, piped: bool) {
     match seq {
         Sequence::ShellVar(ev) => {
             if word_needs_assign_eval(&ev.value) {
@@ -4836,25 +4999,74 @@ fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable, under_root: 
                 .into();
             }
         }
-        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table, under_root),
+        Sequence::Pipeline(p) => {
+            rewrite_words_pipeline(&mut p.inner, table, under_root, piped);
+            if piped {
+                contain_pipeline(&mut p.inner, table);
+            }
+        }
         Sequence::BooleanList(b) => {
-            rewrite_words_sequence(&mut b.current, table, under_root);
-            rewrite_words_sequence(&mut b.next, table, under_root);
+            rewrite_words_sequence(&mut b.current, table, under_root, piped);
+            rewrite_words_sequence(&mut b.next, table, under_root, piped);
         }
     }
 }
 
-fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool) {
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable, under_root: bool, piped: bool) {
     match inner {
-        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root),
+        PipelineInner::Command(c) => rewrite_words_command(c, table, under_root, piped),
         PipelineInner::PipeSequence(ps) => {
-            rewrite_words_command(&mut ps.current, table, under_root);
-            rewrite_words_pipeline(&mut ps.next, table, under_root);
+            rewrite_words_command(&mut ps.current, table, under_root, true);
+            rewrite_words_pipeline(&mut ps.next, table, under_root, piped);
         }
     }
 }
 
-fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool) {
+/// `deno_task_shell` copies the output of a pipeline to where it belongs and panics
+/// if that fails, as in `(a | b) | head -1`. The whole command was lost. So the last
+/// command of such a pipeline writes there itself, and nothing is left to copy.
+fn contain_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+    fn last_command(inner: &mut PipelineInner) -> &mut parser::Command {
+        match inner {
+            PipelineInner::Command(c) => c,
+            PipelineInner::PipeSequence(ps) => last_command(&mut ps.next),
+        }
+    }
+    let run_apart = |inner: PipelineInner, output| {
+        let sequence = Sequence::Pipeline(Pipeline { negated: false, inner });
+        let mut list = SequentialList {
+            items: vec![parser::SequentialListItem { is_async: false, ends_line: true, sequence }],
+        };
+        let has_async = sequential_list_has_async(&list);
+        rewrite_dynamic_commands(&mut list);
+        table_command(table, RewriteEntry::Subshell { list, redirect: None, has_async, output })
+    };
+    if matches!(inner, PipelineInner::Command(_)) {
+        return;
+    }
+    let placeholder = || parser::Command {
+        inner: CommandInner::Simple(parser::SimpleCommand { env_vars: Vec::new(), args: Vec::new() }),
+        redirect: None,
+    };
+    let last = last_command(inner);
+    let command = std::mem::replace(last, placeholder());
+    last.inner = run_apart(PipelineInner::Command(command), SubshellOutput::Contained);
+    let pipeline = std::mem::replace(inner, PipelineInner::Command(placeholder()));
+    last_command(inner).inner = run_apart(pipeline, SubshellOutput::Container);
+}
+
+fn table_command(table: &RewriteTable, entry: RewriteEntry) -> CommandInner {
+    let idx = table.push(entry);
+    CommandInner::Simple(parser::SimpleCommand {
+        env_vars: Vec::new(),
+        args: vec![
+            parser::Word::new_word(WORD_EXEC_INTERNAL),
+            parser::Word::new_word(&idx.to_string()),
+        ],
+    })
+}
+
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_root: bool, piped: bool) {
     match &mut cmd.inner {
         CommandInner::Simple(simple) => {
             let redir_needs = cmd.redirect.as_ref().is_some_and(|r| {
@@ -4889,7 +5101,7 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
         }
         CommandInner::Subshell(sub) => {
             let has_async = sequential_list_has_async(sub);
-            rewrite_shell_words_into(sub, table, under_root);
+            rewrite_words_list(sub, table, under_root, piped || cmd.redirect.is_some());
             // Files that deno opens are checked against the root only before
             // the whole command starts, and their globs ignore case. It also
             // opens `/dev/stdout`, which a variable can name too, as a file.
@@ -4905,14 +5117,15 @@ fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable, under_
             if let Some(redirect) = redirect {
                 rewrite_dynamic_commands(sub);
                 let list = std::mem::replace(&mut **sub, SequentialList { items: Vec::new() });
-                let idx = table.push(RewriteEntry::Subshell { list, redirect, has_async });
-                cmd.inner = CommandInner::Simple(parser::SimpleCommand {
-                    env_vars: Vec::new(),
-                    args: vec![
-                        parser::Word::new_word(WORD_EXEC_INTERNAL),
-                        parser::Word::new_word(&idx.to_string()),
-                    ],
-                });
+                cmd.inner = table_command(
+                    table,
+                    RewriteEntry::Subshell {
+                        list,
+                        redirect: Some(redirect),
+                        has_async,
+                        output: SubshellOutput::Own,
+                    },
+                );
             }
         }
     }
@@ -5034,6 +5247,9 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
 
 #[cfg(test)]
 mod tests {
+    use crate::shell::heredoc::tests::check_table;
+    use crate::shell::{run_batch, run_command, run_command_with_root, BatchJob};
+
     use super::*;
 
     #[test]
@@ -5071,5 +5287,108 @@ mod tests {
                 advance_lex_state(&mut state, word);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn words_after_a_redirect_are_arguments_as_in_bash() {
+        check_table("words_after_redirect", &[
+            ("echo >> f touch pwned; cat f; ls", "touch pwned\nf\n", 0),
+            ("echo hi >f there; cat f", "hi there\n", 0),
+            (">f echo hi; cat f", "hi\n", 0),
+            (">f echo hi there 2>e; cat f", "hi there\n", 0),
+            ("echo b >f; cat < f -", "b\n", 0),
+            ("echo a >f b 2>e c; cat f", "a b c\n", 0),
+            ("echo a>f b; cat f", "a b\n", 0),
+            ("echo a>f; cat<f", "a\n", 0),
+            ("echo a >|f b; cat f", "a b\n", 0),
+            ("echo a 2>&1 b", "a b\n", 0),
+            ("echo $((2))>f; cat f", "2\n", 0),
+            ("echo z >f; cat 0<f", "z\n", 0),
+            ("printf '%s|' 2>&1 bc 'x y' \"$((1+1))\"", "bc|x y|2|", 0),
+            ("V=1 >f echo $V x; cat f", "x\n", 0),
+            ("! >f echo x; echo $?; cat f", "1\nx\n", 0),
+            (">f ! echo x 2>e; echo $?", "127\n", 0),
+            ("(echo a >f b; echo c); cat f", "c\na b\n", 0),
+            ("(echo a | cat >f -) && cat f", "a\n", 0),
+            ("echo x | cat >f - | cat; cat f", "x\n", 0),
+            ("echo \"$(echo a >f b)$(cat f)\"", "a b\n", 0),
+            ("echo `echo a >f b; cat f`", "a b\n", 0),
+            ("echo $(( $(echo 1 >f; cat <f -) + 1 ))", "2\n", 0),
+            ("echo ${N:-$(echo a >f b; cat f)}", "a b\n", 0),
+            ("cat <<EOF >f -\nx\nEOF\ncat f", "x\n", 0),
+            ("cat <<EOF -\n$(echo a >f b; cat f)\nEOF", "a b\n", 0),
+            ("echo a >f; echo b >>f c; cat f", "a\nb c\n", 0),
+            ("echo a >f b # c ; d\necho e", "e\n", 0),
+            ("echo a\\ #b; echo >f x y; cat f", "a #b\nx y\n", 0),
+            ("echo $(echo a)#b; echo >f x y; cat f", "a#b\nx y\n", 0),
+            ("echo \\>; echo >f x \\ ; cat f", ">\nx  \n", 0),
+            ("echo x >f \\ && cat f", "x  \n", 0),
+            ("echo a \\; b \\( c \\) \\&\\& d; echo e", "a ; b ( c ) && d\ne\n", 0),
+            ("echo '(a) >f b' \"(c) >f d\"", "(a) >f b (c) >f d\n", 0),
+            ("echo }; echo { ; echo a [[ if", "}\n{\na [[ if\n", 0),
+        ])
+        .await;
+    }
+
+    /// The parser would run a part of these as a command of its own.
+    #[tokio::test]
+    async fn text_is_not_taken_for_a_command() {
+        let dir = std::env::temp_dir().join(format!("fastsh_not_a_command_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in [
+            "echo a (echo >pwned)",
+            "echo a(echo >pwned)",
+            r"echo a\$(echo >pwned)",
+            r#"echo "$(echo a\$(echo >pwned))""#,
+            "echo ${N:-x} `echo a (echo >pwned)`",
+            "echo a >f(echo >pwned)",
+            "echo a >f b (echo >pwned)",
+            "echo a 2>&1echo >pwned",
+            "V=1 (echo >pwned)",
+            "V=(echo >pwned)",
+            ">f (echo >pwned)",
+            "(echo a) echo >pwned",
+            "(echo a) >f echo >pwned",
+            "(echo a) >f 2>g echo >pwned",
+            "f() { echo >pwned; }",
+            "cd nowhere && { echo a; echo >pwned; }",
+            "[[ a || echo >pwned ]]",
+            "((a > pwned))",
+            "case a in a) echo >pwned;; esac",
+            "cat <<EOF (echo >pwned)\nx\nEOF",
+            "(cat) <<EOF echo >pwned\nx\nEOF",
+        ] {
+            for cmd in [bad.to_string(), format!("echo >pwned; {bad}"), format!("({bad}\n)")] {
+                let err = run_command(&cmd, dir.to_str(), None).await.unwrap_err().to_string();
+                assert!(err.contains("shell parse error"), "{cmd:?}: {err}");
+                assert!(!dir.join("pwned").exists(), "{cmd:?}");
+            }
+        }
+
+        // The line and the text of an error are those of the command.
+        let err = run_command("echo a; echo b\necho c; if x; then y; fi", None, None).await.unwrap_err();
+        assert!(err.to_string().contains("(line 2)\n  if x; then y; fi\n"), "{err}");
+
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for cmd in ["echo a > ../pwned b", "> ../pwned echo a", "cat < ../secret -n", "(echo a > ../pwned b)"] {
+            let out = run_command_with_root(cmd, root.to_str(), None, Some(&root)).await.unwrap();
+            assert!(out.exit_code != 0 && out.stderr.contains("[blocked by --root"), "{cmd}: {out:?}");
+            assert!(!dir.join("pwned").exists(), "{cmd}");
+        }
+        let out = run_command_with_root("echo a >f b; cat <f -", root.to_str(), None, Some(&root)).await.unwrap();
+        assert_eq!((&*out.stdout, out.exit_code), ("a b\n", 0), "{}", out.stderr);
+
+        let job = BatchJob {
+            id: None,
+            cmd: "echo a >f touch pwned && cat f".into(),
+            after: vec![],
+            cwd: dir.to_str().map(str::to_string),
+            timeout_ms: None,
+            after_any: vec![],
+        };
+        let out = run_batch(vec![job], None).await;
+        assert_eq!(out.results[0].as_ref().unwrap().stdout, "a touch pwned\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

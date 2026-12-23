@@ -1960,6 +1960,18 @@ mod tests {
         assert_eq!(out_u16.exit_code, 0);
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "Hi\n");
+        std::fs::write(base.join("utf16.txt"), b"\xff\xfea\0\xfd\xffb\0\n\0").unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert!(out_u16.raw_stdout_bytes.is_none());
+        assert_eq!(out_u16.stdout, "a\u{fffd}b\n");
+        let lone_surrogate = b"\xff\xfea\0\0\xd8b\0\n\0";
+        std::fs::write(base.join("utf16.txt"), lone_surrogate).unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_u16.raw_stdout_bytes.as_deref(), Some(&lone_surrogate[..]));
 
         // Text in no known encoding must survive too, with or without NUL bytes, and
         // a warning about replaced bytes would be false.

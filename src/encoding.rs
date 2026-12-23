@@ -980,6 +980,17 @@ pub(crate) fn decode_vec_smart(
     decode_vec_smart_keeping_raw(bytes, pref, allow_os_codepage, false).0
 }
 
+/// Whether `raw` is UTF-16 with a BOM that holds exactly `text`. Then a `U+FFFD` in
+/// it was in the file and replaces nothing.
+fn is_utf16_of(text: &str, raw: &[u8]) -> bool {
+    let (units, to_bytes): (_, fn(u16) -> [u8; 2]) = match raw {
+        [0xFF, 0xFE, units @ ..] => (units, u16::to_le_bytes),
+        [0xFE, 0xFF, units @ ..] => (units, u16::to_be_bytes),
+        _ => return false,
+    };
+    text.encode_utf16().flat_map(to_bytes).eq(units.iter().copied())
+}
+
 /// Like `decode_vec_smart`. With `keep_raw` it also returns the untouched bytes if
 /// decoding replaced any with `U+FFFD`, for a redirected CLI stdout to pass on.
 /// Those replacements do not count as loss.
@@ -1001,7 +1012,10 @@ pub(crate) fn decode_vec_smart_keeping_raw(
     }
     let decode = |raw: Vec<u8>| {
         let mut dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
-        let kept = (keep_raw && dec.text.contains(char::REPLACEMENT_CHARACTER)).then_some(raw);
+        let kept = (keep_raw
+            && dec.text.contains(char::REPLACEMENT_CHARACTER)
+            && !is_utf16_of(&dec.text, &raw))
+        .then_some(raw);
         if kept.is_some() {
             dec.invalid_sequences = 0;
         }

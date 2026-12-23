@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use deno_task_shell::parser::{self, WordPart};
 
 use super::preprocess::{
-    check_lifted, find_arith_close, find_backtick_close, is_shell_op_byte, mr_next_len,
-    mr_skip_sq, mr_skip_ws, parse_param_spec, unescape_backtick_body, RewriteEntry, RewriteTable,
-    MAX_SHELL_NEST_DEPTH,
+    check_lifted, check_substitution, drops_backslash, find_arith_close, find_backtick_close,
+    is_shell_op_byte, mr_next_len, mr_skip_sq, mr_skip_ws, native_word_prefix, parse_param_spec,
+    unescape_backtick_body, RewriteEntry, RewriteTable, MAX_SHELL_NEST_DEPTH, PARSER_ESCAPES,
 };
 
 const HERE_MARKER: &str = "__fastsh_here_";
@@ -108,12 +108,15 @@ pub(super) fn read_here_body(
     let mut body = String::new();
     let mut rest = &src[start..];
     while !rest.is_empty() {
-        if delim.strip_tabs {
-            rest = rest.trim_start_matches('\t');
-        }
-        let line_start = src.len() - rest.len();
+        let mut line_start = 0;
         let mut line = Cow::Borrowed("");
         loop {
+            if line.is_empty() {
+                if delim.strip_tabs {
+                    rest = rest.trim_start_matches('\t');
+                }
+                line_start = src.len() - rest.len();
+            }
             let (raw, next) = rest.split_once('\n').unwrap_or((rest, ""));
             let had_newline = raw.len() < rest.len();
             rest = next;
@@ -185,7 +188,7 @@ pub(super) fn lift_heredocs<'a>(cmd: &'a str, table: &RewriteTable) -> Result<Co
         return Ok(Cow::Borrowed(cmd));
     }
     let mut out = String::with_capacity(cmd.len() + 32);
-    lift_list(cmd, 0, false, 0, table, &mut out)?;
+    lift_list(cmd, 0, false, 0, false, table, &mut out)?;
     check_lifted(&out, 0)?;
     Ok(Cow::Owned(out))
 }
@@ -212,11 +215,13 @@ fn copy(src: &str, from: usize, to: usize, out: &mut String) -> usize {
 
 /// Copies the command list at `src[i..]` to `out` without its here texts, up to
 /// the end or, in a substitution, up to its `)`. Returns the index of that end.
+/// `in_text` says that the list is part of a here text.
 fn lift_list(
     src: &str,
     start: usize,
     in_substitution: bool,
     depth: usize,
+    in_text: bool,
     table: &RewriteTable,
     out: &mut String,
 ) -> Result<usize, String> {
@@ -231,8 +236,8 @@ fn lift_list(
         word_start = (!is_shell_op_byte(bytes[i])).then(|| word.unwrap_or(i));
         match bytes[i] {
             b'\'' => i = copy(src, i, mr_skip_sq(src, i), out),
-            b'"' => i = lift_double_quoted(src, i, depth, table, out)?,
-            b'$' | b'`' => i = lift_expansion(src, i, false, depth, table, out)?.0,
+            b'"' => i = lift_double_quoted(src, i, depth, in_text, table, out)?,
+            b'$' | b'`' => i = lift_expansion(src, i, false, depth, in_text, table, out)?.0,
             b'\\' if joined_line(&bytes[i..]) != 0 => {
                 word_start = word;
                 i += joined_line(&bytes[i..]);
@@ -255,7 +260,7 @@ fn lift_list(
                 check_here_fd(word.map_or("", |w| &src[w..i]), out)?;
                 let idx = table.push(RewriteEntry::Here(Vec::new()));
                 if src[i..].starts_with("<<<") {
-                    let (parts, end) = lift_here_string(src, i + 3, depth, table)?;
+                    let (parts, end) = lift_here_string(src, i + 3, depth, table, cfg!(windows))?;
                     table.set_here(idx, parts);
                     i = end;
                 } else {
@@ -265,9 +270,10 @@ fn lift_list(
                 }
                 out.push_str(&format!("<{HERE_MARKER}{idx} "));
             }
-            b'<' => {
-                if src[mr_skip_ws(src, i + 1)..].starts_with(HERE_MARKER) {
-                    return Err(format!("shell parse error: `<{HERE_MARKER}` is reserved for fastsh"));
+            b'<' | b'>' => {
+                let target = i + 1 + usize::from(src[i..].starts_with(">|"));
+                if src[mr_skip_ws(src, target)..].starts_with(HERE_MARKER) {
+                    return Err(format!("shell parse error: the file name `{HERE_MARKER}...` is reserved for fastsh"));
                 }
                 i = copy(src, i, i + 1, out);
             }
@@ -312,6 +318,7 @@ fn lift_double_quoted(
     src: &str,
     start: usize,
     depth: usize,
+    in_text: bool,
     table: &RewriteTable,
     out: &mut String,
 ) -> Result<usize, String> {
@@ -320,7 +327,7 @@ fn lift_double_quoted(
     while i < bytes.len() {
         match bytes[i] {
             b'"' => return Ok(copy(src, i, i + 1, out)),
-            b'$' | b'`' => i = lift_expansion(src, i, true, depth, table, out)?.0,
+            b'$' | b'`' => i = lift_expansion(src, i, true, depth, in_text, table, out)?.0,
             b'\\' if i + 1 < bytes.len() => i = copy(src, i, i + 1 + mr_next_len(src, i + 1), out),
             _ => i = copy(src, i, i + mr_next_len(src, i), out),
         }
@@ -329,12 +336,15 @@ fn lift_double_quoted(
 }
 
 /// Copies one expansion, or a plain `$`. Returns its end and whether it is closed.
-/// The parser reports an unclosed one.
+/// The parser reports an unclosed one. The parser also reports what it does not
+/// support, but not `in_text`: there nothing parses the expansion until it runs,
+/// when earlier commands have run and the target file is empty. So check it here.
 fn lift_expansion(
     src: &str,
     start: usize,
     in_dq: bool,
     depth: usize,
+    in_text: bool,
     table: &RewriteTable,
     out: &mut String,
 ) -> Result<(usize, bool), String> {
@@ -347,23 +357,38 @@ fn lift_expansion(
         let raw = &src[start + 1..close];
         if rewrites_backtick_body(raw) {
             // The text could not be put back between backticks as it is.
+            let from = out.len();
             out.push_str("$( ");
-            lift_list(&unescape_backtick_body(raw, in_dq), 0, false, depth + 1, table, out)?;
+            lift_list(&unescape_backtick_body(raw, in_dq), 0, false, depth + 1, in_text, table, out)?;
             out.push_str("\n)");
+            if in_text {
+                check_substitution(&out[from..])?;
+            }
             return Ok((close + 1, true));
+        }
+        if in_text {
+            check_substitution(&format!("$( {raw}\n)"))?;
         }
         return Ok((copy(src, start, close + 1, out), true));
     }
     if rest.starts_with("$((") {
         if let Some(end) = find_arith_close(src, start) {
+            if in_text {
+                check_substitution(&src[start..end])?;
+            }
             return Ok((copy(src, start, end, out), true));
         }
     }
     if rest.starts_with("$(") {
+        let from = out.len();
         copy(src, start, start + 2, out);
-        let end = lift_list(src, start + 2, true, depth + 1, table, out)?;
+        let end = lift_list(src, start + 2, true, depth + 1, in_text, table, out)?;
         let closed = end < src.len();
-        return Ok((copy(src, end, end + usize::from(closed), out), closed));
+        let end = copy(src, end, end + usize::from(closed), out);
+        if in_text && closed {
+            check_substitution(&out[from..])?;
+        }
+        return Ok((end, closed));
     }
     if !rest.starts_with("${") {
         return Ok((copy(src, start, start + 1, out), true));
@@ -374,8 +399,8 @@ fn lift_expansion(
         match bytes[i] {
             b'}' => return Ok((copy(src, i, i + 1, out), true)),
             b'\'' if !in_dq => i = copy(src, i, mr_skip_sq(src, i), out),
-            b'"' => i = lift_double_quoted(src, i, depth + 1, table, out)?,
-            b'$' | b'`' => i = lift_expansion(src, i, in_dq, depth + 1, table, out)?.0,
+            b'"' => i = lift_double_quoted(src, i, depth + 1, in_text, table, out)?,
+            b'$' | b'`' => i = lift_expansion(src, i, in_dq, depth + 1, in_text, table, out)?.0,
             b'\\' if i + 1 < bytes.len() => i = copy(src, i, i + 1 + mr_next_len(src, i + 1), out),
             _ => i = copy(src, i, i + mr_next_len(src, i), out),
         }
@@ -424,11 +449,18 @@ fn lift_here_string(
     at: usize,
     depth: usize,
     table: &RewriteTable,
+    windows: bool,
 ) -> Result<(Vec<HerePart>, usize), String> {
     let bytes = src.as_bytes();
     let start = mr_skip_ws(src, at);
     let mut parts = Vec::new();
     let mut i = start;
+    // As in `preprocess_command`: outside quotes `C:\dir` becomes `C:/dir`.
+    let native = windows && native_word_prefix(&bytes[start..]);
+    if native && bytes[start] == b'\\' {
+        push_text(&mut parts, "//");
+        i += 2;
+    }
     let mut in_dq = false;
     let mut tilde_at = start;
     while i < bytes.len() && (in_dq || !is_shell_op_byte(bytes[i])) {
@@ -448,6 +480,20 @@ fn lift_here_string(
             b'\\' if i + 1 < bytes.len() => {
                 let len = mr_next_len(src, i + 1);
                 let escaped = &src[i + 1..i + 1 + len];
+                if !in_dq && native && !matches!(escaped, "\\" | "\n") {
+                    push_text(&mut parts, "/");
+                    i += 1;
+                    continue;
+                }
+                // `src\main.rs`, where `preprocess_command` keeps it too.
+                if windows
+                    && !in_dq
+                    && !escaped.starts_with(PARSER_ESCAPES)
+                    && escaped != "\\"
+                    && !drops_backslash(&src[start..i], &src[i + 1..], true)
+                {
+                    push_text(&mut parts, "\\");
+                }
                 if in_dq && !matches!(escaped, "$" | "`" | "\"" | "\\" | "\n") {
                     push_text(&mut parts, "\\");
                 }
@@ -508,15 +554,16 @@ fn split_expansion(
         };
         let mut command = String::from("$( ");
         let inner = unescape_backtick_body(&src[at + 1..close], in_word && quoted);
-        lift_list(&inner, 0, false, depth + 1, table, &mut command)?;
+        lift_list(&inner, 0, false, depth + 1, true, table, &mut command)?;
         command.push_str("\n)");
         check_lifted(&command, depth + 1)?;
+        check_substitution(&command)?;
         parts.push(HerePart::Command(command));
         return Ok(close + 1);
     }
     if rest.starts_with("$(") || rest.starts_with("${") {
         let mut lifted = String::new();
-        let (end, closed) = lift_expansion(src, at, quoted, depth, table, &mut lifted)?;
+        let (end, closed) = lift_expansion(src, at, quoted, depth, true, table, &mut lifted)?;
         if !closed {
             return unclosed(&rest[..2]);
         }
@@ -570,7 +617,7 @@ fn unsupported_parameter<T>(name: &str) -> Result<T, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::shell::{
         run_batch, run_command, run_command_with_root,
@@ -622,12 +669,16 @@ mod tests {
         ("cat <<EOF\n$\n$ x $% a$ $. $/ $)\nEOF", "$\n$ x $% a$ $. $/ $)\n", 0),
         ("cat <<EOF\n$1|$#|$@|$*|$12\nEOF", "|0|||2\n", 0),
         ("false; cat <<EOF\n$?\nEOF", "1\n", 0),
+        ("echo $? ${?:-x}; cat <<< $?", "0 0\n0\n", 0),
         ("cat <<EOF\n$(false)\nEOF\necho $?", "\n0\n", 0),
         ("cat <<EOF\n$(printf 'a\\n\\n')|$(echo b; echo c)\nEOF", "a|b\nc\n", 0),
         ("V='a  *  b'; cat <<EOF\n$V $(echo 'x  y')\nEOF", "a  *  b x  y\n", 0),
         ("cat <<EOF\n/dev/null /c/Users C:\\\\Users C:\\Users ~/x *.txt {a,b} | & ; > f < g # no\nEOF", "/dev/null /c/Users C:\\Users C:\\Users ~/x *.txt {a,b} | & ; > f < g # no\n", 0),
         ("cat <<-EOF\n\t\ta\n\t  b\n\tc\\\n\t\td\n\tEOF", "a\n  b\nc\t\td\n", 0),
         ("cat <<-'E F'\n\ta\n \tb\n\tE F", "a\n \tb\n", 0),
+        ("cat <<-EOF\n\t\\\n\tfoo\n\tEOF", "foo\n", 0),
+        ("cat <<-EOF\n\\\n\t\\\n\t\tfoo\\\n\tb\n\tEOF", "foo\tb\n", 0),
+        ("cat <<-EOF\n\\\n\tEOF\necho z", "z\n", 0),
         ("cat <<- EOF\n\tx\n\tEOF\necho y", "x\ny\n", 0),
         ("cat << EOF\nx\nEOF\necho y", "x\ny\n", 0),
         ("cat <<EOF\nEOF\necho empty", "empty\n", 0),
@@ -641,6 +692,8 @@ mod tests {
         ("cat - <<EOF /dev/null\nx\nEOF", "x\n", 0),
         ("echo old >f; cat <<EOF >>f\nnew\nEOF\ncat f; rm f", "old\nnew\n", 0),
         ("cat <<EOF >f 2>&1\nnew\nEOF\ncat f; rm f", "new\n", 0),
+        ("cat >f 2>&1 <<EOF\n$(echo err >&2)x\nEOF\ncat f; rm f", "err\nx\n", 0),
+        ("cat >g <<'EOF'\nb\na\nEOF\nsort <g <<<\"$(cat)\"; rm g", "a\nb\n", 0),
         ("cat nofile - 2>/dev/null <<EOF\nx\nEOF", "x\n", 1),
         ("cat <<EOF && echo ok\nx\nEOF", "x\nok\n", 0),
         ("cat <<EOF || echo no\nx\nEOF", "x\n", 0),
@@ -711,7 +764,6 @@ mod tests {
         ("cat <<EOF\n$((1<<4)) $(( (1+2)*3 )) $((V+1))\nEOF", "16 9 1\n", 0),
         ("P=a.tar.gz; cat <<EOF\n${#P} ${P%.gz} ${P%%.*} ${P#*.} ${P##*.} ${P:+y} ${N:+y}\nEOF", "8 a.tar a tar.gz gz y \n", 0),
         ("cat <<EOF\n${N:?no}\nEOF\necho after", "after\n", 0),
-        ("cat <<EOF\n$((1/0))\nEOF\necho after", "after\n", 0),
         ("cat <<EOF\n$(echo err >&2)x\nEOF", "x\n", 0),
         ("cat <<<x", "x\n", 0),
         ("cat <<< x", "x\n", 0),
@@ -814,7 +866,7 @@ mod tests {
         Some((String::from_utf8(out.stdout).unwrap(), out.status.code().unwrap()))
     }
 
-    async fn check_table(name: &str, table: &[(&str, &str, i32)]) {
+    pub(in crate::shell) async fn check_table(name: &str, table: &[(&str, &str, i32)]) {
         let base = TempDir::new(name);
         for (i, &(cmd, stdout, code)) in table.iter().enumerate() {
             let cwd = base.sub(&format!("{i}"));
@@ -881,9 +933,34 @@ mod tests {
             ("echo no; { cat; } <<EOF\nx\nEOF", "needs one command"),
             ("echo no; while read l; do echo $l; done <<EOF\nx\nEOF", "reserved word"),
             ("echo no; cat < __fastsh_here_0", "reserved for fastsh"),
+            ("echo no; cat <<<x > __fastsh_here_0", "reserved for fastsh"),
+            ("echo no; echo hi >>__fastsh_here_0", "reserved for fastsh"),
         ] {
             let err = run_command(cmd, base.0.to_str(), None).await.unwrap_err().to_string();
             assert!(err.contains("shell parse error") && err.contains(want), "{cmd:?}: {err}");
+        }
+
+        // A here text that fails to parse must not cost the file that it goes to.
+        std::fs::write(base.0.join("keep"), "old").unwrap();
+        for text in [
+            "$(<keep)",
+            "$(if true; then echo x; fi)",
+            "`if true; then echo x; fi`",
+            "$((x=1))",
+            "$((1/0))",
+            "$(( $(for x in 1; do echo x; done) + 1 ))",
+            "${x:-$(for x in 1; do echo x; done)}",
+            "${x:-\"`for x in 1; do echo x; done`\"}",
+            "$(echo ${x:-$(for x in 1; do echo x; done)})",
+            "$(echo a >$(echo ${x:-$(for x in 1; do echo x; done)}))",
+            "$(cat <<I\n$(for x in 1; do echo x; done)\nI\n)",
+            "$(echo a (echo b))",
+        ] {
+            for cmd in [format!("cat > keep <<EOF\n{text}\nEOF"), format!("rm keep; cat <<< \"{text}\"")] {
+                let err = run_command(&cmd, base.0.to_str(), None).await.unwrap_err().to_string();
+                assert!(err.contains("shell parse error"), "{cmd:?}: {err}");
+                assert_eq!(std::fs::read_to_string(base.0.join("keep")).unwrap(), "old", "{cmd:?}");
+            }
         }
 
         let nested = |levels: usize| {
@@ -927,6 +1004,35 @@ mod tests {
             ]
         );
         assert!(matches!(lift_heredocs("echo a < b", &table).unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn unquoted_windows_paths_keep_their_separators() {
+        for (word, windows, unix) in [
+            (r"C:\Users\me", "C:/Users/me", "C:Usersme"),
+            (r"C:\Users\$N\f.txt", "C:/Users/<N>/f.txt", "C:Users$Nf.txt"),
+            (r#"C:\my" dir"\x"#, "C:/my dir/x", "C:my dirx"),
+            (r"\\srv\share\f", "//srv/share/f", r"\srvsharef"),
+            (r"src\main.rs", r"src\main.rs", "srcmain.rs"),
+            (r"C:\\x", r"C:\x", r"C:\x"),
+            (r"\*.rs", "*.rs", "*.rs"),
+            (r"\$N\ \;", "$N ;", "$N ;"),
+            (r#""C:\x\$N""#, r"C:\x$N", r"C:\x$N"),
+        ] {
+            for (want, on_windows) in [(windows, true), (unix, false)] {
+                let (parts, end) =
+                    lift_here_string(word, 0, 0, &RewriteTable::default(), on_windows).unwrap();
+                let text: String = parts
+                    .iter()
+                    .map(|part| match part {
+                        HerePart::Text(text) => text.clone(),
+                        HerePart::Var(name) => format!("<{name}>"),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                assert_eq!((&*text, end), (&*format!("{want}\n"), word.len()), "{word} {on_windows}");
+            }
+        }
     }
 
     /// One MiB is more than any pipe holds.

@@ -6006,8 +6006,8 @@ mod tests {
         let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
         let ok_sub = format!(
             "{}echo nested_ok{}",
-            "(".repeat(MAX_SHELL_NEST_DEPTH),
-            ")".repeat(MAX_SHELL_NEST_DEPTH)
+            "( ".repeat(MAX_SHELL_NEST_DEPTH),
+            " )".repeat(MAX_SHELL_NEST_DEPTH)
         );
         let dir = std::env::temp_dir().join(format!("fastsh_tight_stack_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -6886,6 +6886,43 @@ mod tests {
         assert!(r_cancel.stderr.contains("watchdog fired"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// deno panicked when the reader of a pipeline in a group had gone.
+    #[tokio::test]
+    async fn pipelines_in_groups_survive_a_reader_that_stops() {
+        let numbers = "awk 'BEGIN { for (i = 1; i <= 100000; i++) print i }'";
+        for (cmd, stdout, code) in [
+            ("(NUMBERS | sort) | head -2; echo after", "1\n10\nafter\n", 0),
+            ("((NUMBERS | sort) | cat; echo z) | head -1; echo after", "1\nafter\n", 0),
+            ("NUMBERS | (cat | cat) | head -1", "1\n", 0),
+            ("echo $( (NUMBERS | sort) | head -1)", "1\n", 0),
+            ("(NUMBERS | cat; false | exit 3) | head -1; echo $?", "1\n0\n", 0),
+            ("(NUMBERS | cat) | true; echo after", "after\n", 0),
+            // What a pipeline in a group did before.
+            ("(V=5; echo $V | cat | tr 5 6; printf '1\n2\n3\n' | (sort -r; echo end)) | cat", "6\n3\n2\n1\nend\n", 0),
+            ("(echo a | cat && echo b | tr b c || echo d) | cat", "a\nc\n", 0),
+            ("(! echo a | cat || echo b) | cat", "a\nb\n", 0),
+            ("(echo e | cat >&2) 2>&1 | cat", "e\n", 0),
+            ("(echo a | $(echo cat); echo b | exit 4) | cat", "a\n", 0),
+            ("set -o pipefail; (exit 3 | cat) | cat; echo $?", "3\n", 0),
+        ] {
+            let cmd = &cmd.replace("NUMBERS", numbers);
+            for _ in 0..3 {
+                let out = run_command(cmd, None, Some(20_000)).await.unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                assert_eq!((&*out.stdout, out.exit_code), (stdout, code), "{cmd}: {}", out.stderr);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = run_command("(echo a | cat) > /dev/full; echo $?", None, None).await.unwrap();
+            assert_eq!(out.stdout, "1\n");
+            assert!(out.stderr.contains("No space left"), "{}", out.stderr);
+        }
+        let sleep = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "/bin/sleep 30" };
+        let start = std::time::Instant::now();
+        let out = run_command(&format!("({sleep} | cat) | head -1"), None, Some(300)).await.unwrap();
+        assert!(out.timed_out && start.elapsed() < Duration::from_secs(15), "{out:?}");
     }
 
     #[tokio::test]
