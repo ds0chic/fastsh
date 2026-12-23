@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -16,6 +16,7 @@ use futures::FutureExt;
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::capture::LineBlocks;
 use crate::encoding::BlockDecoder;
+use crate::local_time::Zone;
 use crate::workspace_cache;
 
 use super::fence::{
@@ -391,6 +392,8 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if s.is_empty() { ".".to_string() } else { s }
 }
 
+/// The lines of all inputs, each with its ending. A last line without one gets the ending
+/// of the line before it.
 pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     files: &[String],
     cwd: &Path,
@@ -398,7 +401,7 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     stdin: &mut R,
     cmd_name: &str,
     stderr: &mut W,
-) -> Result<Vec<String>, i32> {
+) -> Result<Vec<(String, &'static str)>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -416,7 +419,14 @@ pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
         } else {
             read_text_file(&f, cwd, ctx, cmd_name, stderr)?
         };
-        lines.extend(text_lines(&text, false).map(str::to_string));
+        let mut usual = "\n";
+        lines.extend(text.split_inclusive('\n').map(|line| {
+            let (body, ending) = split_line_ending(line);
+            if !ending.is_empty() {
+                usual = ending;
+            }
+            (body.to_string(), usual)
+        }));
     }
     Ok(lines)
 }
@@ -451,6 +461,17 @@ pub(super) fn read_text_file<W: Write + ?Sized>(
             let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
             Err(2)
         }
+    }
+}
+
+/// Splits a line from its ending: CRLF, LF or nothing.
+pub(super) fn split_line_ending(line: &str) -> (&str, &'static str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
     }
 }
 
@@ -708,10 +729,11 @@ impl ShellCommand for LsCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
 
-            let code = tokio::task::spawn_blocking(move || match run_ls_sync(&args, &cwd, &ctx) {
+            let code = tokio::task::spawn_blocking(move || match run_ls_sync(&args, &cwd, &env, &ctx) {
                 Ok((code, out, err)) => {
                     if !out.is_empty() {
                         let _ = stdout.write_all(out.as_bytes());
@@ -734,11 +756,12 @@ impl ShellCommand for LsCommand {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct LsOpts {
+#[derive(Clone, Copy)]
+struct LsOpts<'a> {
     all: bool,
     almost_all: bool,
-    long: bool,
+    /// The time zone of a long listing.
+    long: Option<&'a Zone>,
     human: bool,
     recursive: bool,
     reverse: bool,
@@ -751,6 +774,7 @@ struct LsOpts {
 pub(super) fn run_ls_sync(
     args: &[String],
     cwd: &Path,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), String> {
     let parsed = PosixArgParser::parse("ls", LS_FLAGS, args, ParseOptions::default())
@@ -776,10 +800,11 @@ pub(super) fn run_ls_sync(
         }
         long = last_is_long;
     }
+    let zone = if long { Some(Zone::from_env(env)?) } else { None };
     let opts = LsOpts {
         all: parsed.has("all"),
         almost_all: parsed.has("almost_all"),
-        long,
+        long: zone.as_ref(),
         human: parsed.has("human"),
         recursive: parsed.has("recursive"),
         reverse: parsed.has("reverse"),
@@ -835,7 +860,7 @@ pub(super) fn run_ls_sync(
                 if opts.dir_only || !meta.is_dir() {
                     // Explicit operands use following metadata, so symlink
                     // detection still needs its own lookup (few operands).
-                    let is_sym = (opts.long || opts.classify)
+                    let is_sym = (opts.long.is_some() || opts.classify)
                         && fs::symlink_metadata(&resolved)
                             .map(|sm| is_reparse_or_symlink(&sm))
                             .unwrap_or(false);
@@ -1047,7 +1072,7 @@ fn format_ls_entry(
     entry_is_sym: bool,
     opts: LsOpts,
 ) {
-    let is_sym = (opts.long || opts.classify) && entry_is_sym;
+    let is_sym = (opts.long.is_some() || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
         if is_sym {
             "@"
@@ -1063,10 +1088,10 @@ fn format_ls_entry(
     } else {
         ""
     };
-    if !opts.long {
+    let Some(zone) = opts.long else {
         out.push_str(&format!("{name}{suffix}\n"));
         return;
-    }
+    };
 
     let kind = if meta.is_dir() {
         'd'
@@ -1107,7 +1132,7 @@ fn format_ls_entry(
     let mtime = meta
         .modified()
         .ok()
-        .map(format_system_time)
+        .map(|time| format_system_time(time, zone))
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
     out.push_str(&format!("{kind}{mode} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
@@ -1148,10 +1173,9 @@ pub(crate) fn utc_ymdhms_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) 
     (y, m, d, hour, min, sec)
 }
 
-fn format_system_time(st: SystemTime) -> String {
+fn format_system_time(st: SystemTime, zone: &Zone) -> String {
     let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    let (y, m, d, hour, min, _) = utc_ymdhms_from_secs(secs);
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    zone.at(secs).date_and_minute()
 }
 
 // ============================================================================

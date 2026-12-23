@@ -441,11 +441,11 @@ fn d_ls(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    match run_ls_sync(args, cwd, ctx) {
+    match run_ls_sync(args, cwd, env, ctx) {
         Ok((code, out, err)) => (code, out, err),
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
@@ -872,7 +872,7 @@ fn d_sys_util(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     match name {
-        "date" => run_date_sync(args),
+        "date" => run_date_sync(args, env),
         "hostname" => run_hostname_sync(args, env),
         _ => run_whoami_sync(args, env),
     }
@@ -978,7 +978,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     full!("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
     full!("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
     full!("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
-    full!("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
+    full!("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false).with_env(),
     full!("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
     full!("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
     full!("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
@@ -1002,7 +1002,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     full!("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
     full!("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
     full!("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
-    full!("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
+    full!("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
     full!("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     full!("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     full!("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),

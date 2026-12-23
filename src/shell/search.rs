@@ -39,6 +39,7 @@ use super::fence::{canonicalize_clean, is_null_device, is_stdin, path_starts_wit
 use super::fs_ops::{
     arg_strings, format_path_display, stdin_is_connected, DisplayPrefix, filter_io,
 };
+use super::text_ops::{bracket_to_rust, ere_to_rust};
 use super::ExecStats;
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
@@ -1902,8 +1903,7 @@ const BRE_OPERATORS: [char; 10] = ['(', ')', '{', '}', '+', '?', '|', '^', '$', 
 
 /// Translates a POSIX basic regex (`grep`, `sed`) to Rust regex syntax.
 /// In basic grep a quantifier at a branch start or after an anchor is a
-/// literal, and can itself be repeated. Preserve Rust escapes; an inner
-/// opening bracket in a BRE class is literal except for POSIX subclasses.
+/// literal, and can itself be repeated. Preserve Rust escapes.
 pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
     #[derive(PartialEq)]
     enum Prev {
@@ -1915,7 +1915,6 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
 
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
-    let mut class_depth = 0;
     let mut prev = BranchStart;
     let mut interval = false;
     while let Some(ch) = chars.next() {
@@ -1925,11 +1924,6 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
                     out.push('\\');
                     break;
                 };
-                if class_depth > 0 {
-                    out.push('\\');
-                    out.push(escaped);
-                    continue;
-                }
                 match escaped {
                     '(' | '|' => prev = BranchStart,
                     ')' => prev = Atom,
@@ -1963,40 +1957,10 @@ pub(super) fn basic_regex_to_rust(pattern: &str) -> String {
                     }
                 }
             }
-            '[' if class_depth > 0 => {
-                // Scan only to the next bracket. A malformed subclass must
-                // not repeatedly search the remaining pattern for a closer.
-                let rest = chars.as_str();
-                if let Some(&delim @ (b':' | b'=' | b'.')) = rest.as_bytes().first() {
-                    if let Some(end) = rest.find(['[', ']']) {
-                        let bytes = rest.as_bytes();
-                        if end > 2 && bytes[end] == b']' && bytes[end - 1] == delim {
-                            out.push('[');
-                            out.push_str(&rest[..=end]);
-                            chars = rest[end + 1..].chars();
-                            continue;
-                        }
-                    }
-                }
-                out.push_str(r"\[");
-            }
             '[' => {
-                class_depth += 1;
-                out.push(ch);
-                // A leading ] is a literal, including just after a negating ^.
-                for prefix in ['^', ']'] {
-                    if chars.as_str().starts_with(prefix) {
-                        chars.next();
-                        out.push(prefix);
-                    }
-                }
-            }
-            ']' if class_depth > 0 => {
-                class_depth -= 1;
-                out.push(ch);
+                chars = bracket_to_rust(chars.as_str(), false, &mut out).chars();
                 prev = Atom;
             }
-            _ if class_depth > 0 => out.push(ch),
             '^' if prev == BranchStart => {
                 prev = Anchor;
                 out.push(ch);
@@ -2372,6 +2336,9 @@ pub(super) fn run_search_sync(
             .iter()
             .map(|p| basic_regex_to_rust(p))
             .collect::<Vec<_>>();
+        &translated
+    } else if !is_rg && !fixed_strings && patterns.iter().any(|p| p.contains('[')) {
+        translated = patterns.iter().map(|p| ere_to_rust(p, false)).collect();
         &translated
     } else {
         &patterns

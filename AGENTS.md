@@ -33,6 +33,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
 | `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
+| `src/local_time.rs` | Time zones (`TZ` of a command, C library, Win32) and `strftime` formats for `date` and `ls -l` |
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
 | `src/agents.rs` | Canonical `AgentSpec` registry for all 22 supported coding agents |
 | `src/install.rs` | `AgentSpec`-driven 22-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
