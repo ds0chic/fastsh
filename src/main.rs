@@ -1960,24 +1960,28 @@ mod tests {
         assert_eq!(out_u16.exit_code, 0);
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "Hi\n");
-        std::fs::write(base.join("utf16.txt"), b"\xff\xfea\0\xfd\xffb\0\n\0").unwrap();
-        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+        // A name of its own for every text. On Windows the file cache knows a file by its size
+        // and time, and two writes can get the same time.
+        std::fs::write(base.join("fffd.txt"), b"\xff\xfea\0\xfd\xffb\0\n\0").unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat fffd.txt", Some(&cwd), None, None)
             .await
             .unwrap();
         assert!(out_u16.raw_stdout_bytes.is_none());
         assert_eq!(out_u16.stdout, "a\u{fffd}b\n");
         let lone_surrogate = b"\xff\xfea\0\0\xd8b\0\n\0";
-        std::fs::write(base.join("utf16.txt"), lone_surrogate).unwrap();
-        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+        std::fs::write(base.join("surrogate.txt"), lone_surrogate).unwrap();
+        let out_u16 = shell::run_cli_command_with_root("cat surrogate.txt", Some(&cwd), None, None)
             .await
             .unwrap();
         assert_eq!(out_u16.raw_stdout_bytes.as_deref(), Some(&lone_surrogate[..]));
 
         // Text in no known encoding must survive too, with or without NUL bytes, and
-        // a warning about replaced bytes would be false.
-        for bytes in [&b"\xff\xfe\x80abc\n"[..], b"caf\xe9 \x81\xff\n", b"\xe5\xa5\xbd \x80\xff\n"] {
-            std::fs::write(base.join("odd.txt"), bytes).unwrap();
-            for cmd in ["cat odd.txt", "cat odd.txt; true"] {
+        // a warning about replaced bytes would be false. Windows tries its code page, and some
+        // have a character for every byte, but not after the byte order mark of UTF-16.
+        for (n, bytes) in [&b"\xff\xfe\x80abc\n"[..], b"caf\xff\xfe \x81\n", b"\xe5\xa5\xbd \xff\xfe\x80\n"].into_iter().enumerate() {
+            std::fs::write(base.join(format!("odd{n}.txt")), bytes).unwrap();
+            for cmd in [format!("cat odd{n}.txt"), format!("cat odd{n}.txt; true")] {
+                let cmd = &*cmd;
                 let out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None).await.unwrap();
                 assert_eq!(out.raw_stdout_bytes.as_deref(), Some(bytes), "{cmd}");
                 assert_eq!(out.stderr, "", "{cmd}");
