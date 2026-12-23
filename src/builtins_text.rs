@@ -15,12 +15,12 @@ use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::local_time::Zone;
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
-    raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
-    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, filter_io, PathAccess,
+    raw_implies_dir_target, stdin_is_connected, validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, filter_io, PathAccess,
     ere_to_rust, regex_names_cr, RegexClassState, ShellPipeWriterAdapter, ShellWriteLine, TextBlocks,
 };
 use crate::encoding::PipeReaderAdapter;
@@ -2757,107 +2757,86 @@ impl ShellCommand for SysUtilCommand {
         let args = arg_strings(&context.args);
         let env_map = context.state.env_vars().clone();
         exec_blocking_triple(context, move || match kind {
-            SysUtilKind::Date => run_date_sync(&args),
+            SysUtilKind::Date => run_date_sync(&args, &env_map),
             SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
             SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
         })
     }
 }
 
-fn format_date_pattern(fmt: &str, secs: i64) -> String {
-    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
-    let mut out = String::with_capacity(fmt.len() + 16);
-    let mut chars = fmt.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('Y') => out.push_str(&format!("{y:04}")),
-            Some('m') => out.push_str(&format!("{m:02}")),
-            Some('d') => out.push_str(&format!("{d:02}")),
-            Some('H') => out.push_str(&format!("{hour:02}")),
-            Some('M') => out.push_str(&format!("{min:02}")),
-            Some('S') => out.push_str(&format!("{sec:02}")),
-            Some('s') => out.push_str(&secs.to_string()),
-            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
-            Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
-            Some('Z') => out.push_str("UTC"),
-            Some('z') => out.push_str("+0000"),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
+pub(crate) fn run_date_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    fn iso_format(precision: &str) -> Option<&'static str> {
+        Some(match precision {
+            "" | "date" => "%Y-%m-%d",
+            "hours" => "%Y-%m-%dT%H",
+            "minutes" => "%Y-%m-%dT%H:%M",
+            "seconds" => "%Y-%m-%dT%H:%M:%S",
+            _ => return None,
+        })
     }
-    out
-}
-
-pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
-    #[derive(Clone, Copy)]
-    enum DateFmt {
-        Rfc3339,
-        IsoDate,
-        IsoSeconds,
-    }
-    let mut mode = DateFmt::Rfc3339;
-    let mut custom_fmt: Option<String> = None;
+    let fail = |msg: String| (1, String::new(), format!("date: {msg}\n"));
+    let mut utc = false;
+    let mut iso = "%Y-%m-%dT%H:%M:%S";
+    let mut custom_fmt: Option<&str> = None;
     for a in args {
         if a == "-h" || a == "--help" {
             return (
                 0,
-                "usage: date [-u|--utc] [-I|--iso-8601|-Iseconds] [+FORMAT]\n".to_string(),
+                "usage: date [-u|--utc] [-I[date|hours|minutes|seconds]|--iso-8601[=PRECISION]] [+FORMAT]\n".to_string(),
                 String::new(),
             );
-        } else if a == "-u" || a == "--utc" || a == "--universal" {
-            // Output is always UTC.
-        } else if a == "-I" || a == "--iso-8601" {
-            mode = DateFmt::IsoDate;
-            custom_fmt = None;
-        } else if a == "-Iseconds" || a == "--iso-8601=seconds" {
-            mode = DateFmt::IsoSeconds;
+        } else if a == "--utc" || a == "--universal" {
+            utc = true;
+        } else if let Some(precision) = a.strip_prefix("--iso-8601") {
+            let precision = if precision.is_empty() { Some("") } else { precision.strip_prefix('=') };
+            let Some(format) = precision.and_then(iso_format) else {
+                return fail(format!("unsupported flag '{a}'"));
+            };
+            iso = format;
             custom_fmt = None;
         } else if let Some(f) = a.strip_prefix('+') {
-            custom_fmt = Some(f.to_string());
-        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-            for ch in a[1..].chars() {
+            custom_fmt = Some(f);
+        } else if a.starts_with("--") {
+            return fail(format!("unsupported flag '{a}'"));
+        } else if a.starts_with('-') && a.len() > 1 {
+            let mut flags = a[1..].chars();
+            while let Some(ch) = flags.next() {
                 match ch {
-                    'u' => {}
+                    'u' => utc = true,
                     'I' => {
-                        mode = DateFmt::IsoDate;
+                        let Some(format) = iso_format(flags.as_str()) else {
+                            return fail(format!("unsupported flag '{a}'"));
+                        };
+                        iso = format;
                         custom_fmt = None;
+                        break;
                     }
-                    _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                    _ => return fail(format!("unsupported flag '-{ch}'")),
                 }
             }
-        } else if a.starts_with('-') {
-            return (1, String::new(), format!("date: unsupported flag '{a}'\n"));
         } else {
-            return (1, String::new(), format!("date: unsupported operand '{a}'\n"));
+            return fail(format!("unsupported operand '{a}'"));
         }
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let body = match custom_fmt {
-        Some(ref f) => format_date_pattern(f, secs),
-        None => {
-            let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
-            match mode {
-                DateFmt::IsoDate => format!("{y:04}-{m:02}-{d:02}"),
-                DateFmt::Rfc3339 | DateFmt::IsoSeconds => {
-                    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-                }
-            }
-        }
+    let zone = match if utc { Ok(Zone::utc()) } else { Zone::from_env(env) } {
+        Ok(zone) => zone,
+        Err(msg) => return fail(msg),
     };
-    (0, format!("{body}\n"), String::new())
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let time = zone.at(now.as_secs() as i64);
+    let body = match custom_fmt {
+        Some(format) => time.format(format, now.subsec_nanos()),
+        None if !iso.contains('T') => time.format(iso, 0),
+        None if time.is_utc() => time.format(&format!("{iso}Z"), 0),
+        None => time.format(&format!("{iso}%:z"), 0),
+    };
+    match body {
+        Ok(body) => (0, format!("{body}\n"), String::new()),
+        Err(part) => fail(format!("unsupported format '{part}'")),
+    }
 }
 
 #[cfg(not(unix))]
@@ -7892,7 +7871,7 @@ mod tests {
 
     #[tokio::test]
     async fn date_hostname_whoami_printenv_time_zero_spawn_and_edge_cases() {
-        // 1. date: UTC RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
+        // 1. date: RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
         let r = crate::shell::run_command("date -u", None, None).await.unwrap();
         assert_eq!(r.exit_code, 0, "{}", r.stderr);
         assert!(r.used_builtin && !r.used_external);
@@ -7906,11 +7885,11 @@ mod tests {
         assert_eq!(iso_s.len(), 10, "{iso_s}");
         assert_eq!(&iso_s[4..5], "-");
 
-        let r_isec = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        let r_isec = crate::shell::run_command("TZ=UTC date -Iseconds", None, None).await.unwrap();
         assert_eq!(r_isec.exit_code, 0);
         assert!(r_isec.stdout.trim().ends_with('Z'), "{}", r_isec.stdout);
 
-        let r_esc = crate::shell::run_command("date +%%Y-%Y-%Z", None, None).await.unwrap();
+        let r_esc = crate::shell::run_command("TZ=UTC date +%%Y-%Y-%Z", None, None).await.unwrap();
         assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
         assert!(
             r_esc.stdout.starts_with("%Y-20") && r_esc.stdout.trim_end().ends_with("-UTC"),
@@ -7920,6 +7899,10 @@ mod tests {
 
         let r_bad_date = crate::shell::run_command("date --bogus", None, None).await.unwrap();
         assert_ne!(r_bad_date.exit_code, 0);
+        for bad in ["date +%Q", "date +%F-%Ey", "date -Ins", "TZ=Foo/Bar date"] {
+            let r = crate::shell::run_command(bad, None, None).await.unwrap();
+            assert_eq!((r.exit_code, r.stdout.as_str()), (1, ""), "{bad}: {}", r.stderr);
+        }
 
         // 2. hostname & whoami: zero-spawn, honest flag rejection, env override
         let r_host = crate::shell::run_command("hostname", None, None).await.unwrap();

@@ -10,6 +10,7 @@ mod digest;
 mod encoding;
 mod hash_ops;
 mod install;
+mod local_time;
 mod metrics;
 mod output;
 #[cfg_attr(unix, path = "runner_unix.rs")]
