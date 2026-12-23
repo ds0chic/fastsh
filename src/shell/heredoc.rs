@@ -5,6 +5,8 @@
 //! redirect, `<__fastsh_here_<idx>`, in its place. So no later pass can take the
 //! text for shell syntax, a path, a tilde or a glob, and the command line around
 //! it runs as written. The text is expanded when the redirect is applied.
+//!
+//! It also drops the comments, so that no later pass can take their text for code.
 use std::borrow::Cow;
 
 use deno_task_shell::parser::{self, WordPart};
@@ -167,22 +169,33 @@ fn has_joined_line(src: &str) -> bool {
     memchr::memchr_iter(b'\\', src.as_bytes()).any(|i| joined_line(&src.as_bytes()[i..]) != 0)
 }
 
-/// Whether a backtick body must become `$(...)` here. Its escapes come off once
-/// before it is read as shell; the parser does that for `` \` `` alone. On Windows
-/// they stay, as `\\` can start a UNC path there.
-fn rewrites_backtick_body(raw: &str) -> bool {
-    raw.contains("<<")
+/// Whether `src` may hold a comment: a `#` at the start of a word.
+fn may_have_comment(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    memchr::memchr_iter(b'#', bytes).any(|i| i == 0 || bytes[i - 1] == b'`' || is_shell_op_byte(bytes[i - 1]))
+}
+
+/// The shell text of a backtick body that must become `$(...)` here. Its escapes come
+/// off once before it is read as shell; the parser does that for `` \` `` alone. On
+/// Windows they stay, as `\\` can start a UNC path there.
+fn rewritten_backtick_body(raw: &str, in_dq: bool) -> Option<String> {
+    if raw.contains("<<")
         || raw.contains(HERE_MARKER)
         || has_joined_line(raw)
         || (cfg!(unix) && raw.contains('\\'))
+    {
+        return Some(unescape_backtick_body(raw, in_dq));
+    }
+    may_have_comment(raw).then(|| raw.replace("\\`", "`"))
 }
 
-/// Moves every heredoc and here-string of `cmd` into `table`. Also joins lines
-/// that end in `\`, so that every later pass sees one line.
+/// Moves every heredoc and here-string of `cmd` into `table`. Also drops comments and
+/// joins lines that end in `\`, so that every later pass sees one line of code.
 pub(super) fn lift_heredocs<'a>(cmd: &'a str, table: &RewriteTable) -> Result<Cow<'a, str>, String> {
     if !cmd.contains("<<")
         && !cmd.contains(HERE_MARKER)
         && !has_joined_line(cmd)
+        && !may_have_comment(cmd)
         && !(cfg!(unix) && cmd.contains('`') && cmd.contains('\\'))
     {
         return Ok(Cow::Borrowed(cmd));
@@ -193,8 +206,8 @@ pub(super) fn lift_heredocs<'a>(cmd: &'a str, table: &RewriteTable) -> Result<Co
     Ok(Cow::Owned(out))
 }
 
-/// `cmd` without its here texts, to look at but not to run. A command that would not
-/// parse comes back as it is.
+/// `cmd` without its here texts and comments, to look at but not to run. A command that
+/// would not parse comes back as it is.
 pub(crate) fn without_here_texts(cmd: &str) -> Cow<'_, str> {
     lift_heredocs(cmd, &RewriteTable::default()).unwrap_or(Cow::Borrowed(cmd))
 }
@@ -213,8 +226,8 @@ fn copy(src: &str, from: usize, to: usize, out: &mut String) -> usize {
     to
 }
 
-/// Copies the command list at `src[i..]` to `out` without its here texts, up to
-/// the end or, in a substitution, up to its `)`. Returns the index of that end.
+/// Copies the command list at `src[i..]` to `out` without its here texts and comments,
+/// up to the end or, in a substitution, up to its `)`. Returns the index of that end.
 /// `in_text` says that the list is part of a here text.
 fn lift_list(
     src: &str,
@@ -243,10 +256,7 @@ fn lift_list(
                 i += joined_line(&bytes[i..]);
             }
             b'\\' if i + 1 < bytes.len() => i = copy(src, i, i + 1 + mr_next_len(src, i + 1), out),
-            b'#' if word.is_none() => {
-                let end = src[i..].find('\n').map_or(src.len(), |n| i + n);
-                i = copy(src, i, end, out);
-            }
+            b'#' if word.is_none() => i = src[i..].find('\n').map_or(src.len(), |n| i + n),
             b'(' => {
                 parens += 1;
                 i = copy(src, i, i + 1, out);
@@ -355,11 +365,11 @@ fn lift_expansion(
             return Ok((copy(src, start, src.len(), out), false));
         };
         let raw = &src[start + 1..close];
-        if rewrites_backtick_body(raw) {
+        if let Some(body) = rewritten_backtick_body(raw, in_dq) {
             // The text could not be put back between backticks as it is.
             let from = out.len();
             out.push_str("$( ");
-            lift_list(&unescape_backtick_body(raw, in_dq), 0, false, depth + 1, in_text, table, out)?;
+            lift_list(&body, 0, false, depth + 1, in_text, table, out)?;
             out.push_str("\n)");
             if in_text {
                 check_substitution(&out[from..])?;
@@ -373,10 +383,24 @@ fn lift_expansion(
     }
     if rest.starts_with("$((") {
         if let Some(end) = find_arith_close(src, start) {
-            if in_text {
-                check_substitution(&src[start..end])?;
+            check_depth(depth)?;
+            let from = out.len();
+            let inner = &src[..end - 2];
+            let mut i = copy(src, start, start + 3, out);
+            while i < inner.len() {
+                i = match bytes[i] {
+                    b'$' | b'`' => lift_expansion(inner, i, in_dq, depth + 1, in_text, table, out)?.0,
+                    _ => copy(src, i, i + mr_next_len(src, i), out),
+                };
             }
-            return Ok((copy(src, start, end, out), true));
+            copy(src, i, end, out);
+            if out[from..].contains(HERE_MARKER) {
+                return Err("shell parse error: unsupported heredoc (<<) inside an arithmetic expansion".into());
+            }
+            if in_text {
+                check_substitution(&out[from..])?;
+            }
+            return Ok((end, true));
         }
     }
     if rest.starts_with("$(") {
